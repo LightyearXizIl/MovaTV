@@ -7,10 +7,11 @@ import { AudioSettingsPanel } from "@/components/audio-settings-panel";
 import { audioSettingsSummary } from "@/lib/audio-generation";
 import { canvasThemes } from "@/lib/canvas-theme";
 import { notifyCanvasPopoverOpen, subscribeCanvasPopoverOpen } from "@/lib/canvas/canvas-popover-layer";
+import { resolvedAudioSpeechProfile } from "@/lib/model-selection";
 import { useActiveTheme } from "@/stores/canvas/use-canvas-theme-store";
 import type { AiConfig } from "@/stores/use-config-store";
 
-export type CanvasAudioSettingKey = "audioVoice" | "audioFormat" | "audioSpeed" | "audioPitch" | "audioVolume" | "audioInstructions";
+export type CanvasAudioSettingKey = "audioVoice" | "audioFormat" | "audioSampleRate" | "audioSpeed" | "audioPitch" | "audioVolume" | "audioInstructions";
 
 type CanvasAudioSettingsPopoverProps = {
     config: AiConfig;
@@ -27,7 +28,8 @@ export function CanvasAudioSettingsPopover({ config, onConfigChange, buttonClass
     const panelRef = useRef<HTMLDivElement>(null);
     const [open, setOpen] = useState(false);
     const [buttonRect, setButtonRect] = useState<DOMRect | null>(null);
-    const summary = summaryOverride || audioSettingsSummary(config);
+    const resolvedProfile = resolvedAudioSpeechProfile(config, config.model || config.audioModel);
+    const summary = summaryOverride || audioSettingsSummary(config, resolvedProfile);
 
     useEffect(() => {
         if (!open) return;
@@ -110,6 +112,7 @@ function AudioSettingsPortal({
     return createPortal(
         <div
             ref={panelRef}
+            data-canvas-settings-popover
             className="canvas-image-settings-popover aceternity-floating-panel backdrop-blur-2xl"
             style={style}
             onPointerDown={(event) => event.stopPropagation()}

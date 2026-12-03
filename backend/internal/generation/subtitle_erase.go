@@ -3,9 +3,7 @@ package generation
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"math"
 	"slices"
 	"strings"
 	"time"
@@ -15,160 +13,12 @@ import (
 	"infinite-canvas/backend/internal/model"
 )
 
-const SubtitleEraseModelName = "video-subtitle-erase"
-
-type SubtitleEraseRegion struct {
-	X      *float64 `json:"x,omitempty"`
-	Y      *float64 `json:"y,omitempty"`
-	Width  *float64 `json:"width,omitempty"`
-	Height *float64 `json:"height,omitempty"`
-}
-
-type SubtitleEraseOptions struct {
-	EraseMethod   string               `json:"eraseMethod"`
-	SubtitleModel string               `json:"subtitleModel,omitempty"`
-	Region        *SubtitleEraseRegion `json:"region,omitempty"`
-}
-
-type SubtitleEraseRequest struct {
-	ResourceID        string               `json:"resourceId"`
-	ChannelID         string               `json:"channelId"`
-	EraseMethod       string               `json:"eraseMethod"`
-	SubtitleModel     string               `json:"subtitleModel,omitempty"`
-	Region            *SubtitleEraseRegion `json:"region,omitempty"`
-	ClientOperationID string               `json:"clientOperationId,omitempty"`
-	ProjectID         string               `json:"projectId,omitempty"`
-	NodeID            string               `json:"nodeId,omitempty"`
-}
-
-func validateSubtitleEraseRegion(region *SubtitleEraseRegion, required bool) error {
-	if region == nil {
-		if required {
-			return errors.New("框选字幕区域模式必须指定区域坐标")
-		}
-		return nil
-	}
-	if region.X == nil || region.Y == nil || region.Width == nil || region.Height == nil {
-		return errors.New("字幕区域坐标不完整")
-	}
-	x, y, w, h := *region.X, *region.Y, *region.Width, *region.Height
-	for _, v := range []float64{x, y, w, h} {
-		if math.IsNaN(v) || math.IsInf(v, 0) {
-			return errors.New("字幕区域坐标无效")
-		}
-	}
-	if x < 0 || y < 0 || w <= 0 || h <= 0 || x+w > 1.000001 || y+h > 1.000001 {
-		return errors.New("字幕区域超出视频画面范围")
-	}
-	return nil
-}
-
-func normalizeSubtitleEraseOptions(method, subModel string, region *SubtitleEraseRegion) (SubtitleEraseOptions, error) {
-	m := strings.ToLower(strings.TrimSpace(method))
-	if m == "" {
-		m = "auto"
-	}
-	if m != "auto" && m != "custom" {
-		return SubtitleEraseOptions{}, errors.New("去字幕方式仅支持自动识别或框选区域")
-	}
-	sm := strings.ToLower(strings.TrimSpace(subModel))
-	if sm == "" {
-		sm = "standard"
-	}
-	if sm != "standard" && sm != "area" {
-		return SubtitleEraseOptions{}, errors.New("字幕样式仅支持标准无痕或花字大范围")
-	}
-	if err := validateSubtitleEraseRegion(region, m == "custom"); err != nil {
-		return SubtitleEraseOptions{}, err
-	}
-	return SubtitleEraseOptions{EraseMethod: m, SubtitleModel: sm, Region: region}, nil
-}
-
-func ValidateSubtitleEraseInput(input Input) error {
-	if input.Mode != "video" || strings.TrimSpace(input.Config.Model) == "" || input.SubtitleErase == nil {
-		return errors.New("去字幕任务参数无效")
-	}
-	if len(input.ReferenceVideos) != 1 || len(input.ReferenceImages) != 0 || len(input.ReferenceAudios) != 0 || input.Mask != nil {
-		return errors.New("视频去字幕需要且仅需要一个源视频")
-	}
-	source := input.ReferenceVideos[0]
-	if !upscaleOwnedSource.MatchString(source.StorageKey) || source.URL != "" || source.DataURL != "" {
-		return errors.New("视频去字幕只能使用当前素材库中的视频")
-	}
-	_, err := normalizeSubtitleEraseOptions(input.SubtitleErase.EraseMethod, input.SubtitleErase.SubtitleModel, input.SubtitleErase.Region)
-	return err
-}
-
-func toBeefTVSubtitleRegion(region *SubtitleEraseRegion) *beeftv.SubtitleEraseRegion {
-	if region == nil {
-		return nil
-	}
-	return &beeftv.SubtitleEraseRegion{X: region.X, Y: region.Y, Width: region.Width, Height: region.Height}
-}
-
-func SubtitleEraseCapabilities(ctx context.Context, lookupCred func() (string, string, string, string, error), bindRuntime func(context.Context, CallMeta) context.Context) map[string]any {
-	out := map[string]any{
-		"model":              SubtitleEraseModelName,
-		"eraseMethods":       []string{"auto", "custom"},
-		"subtitleModels":     []string{"standard", "area"},
-		"maxVideoDurationMs": 600000,
-		"cloudProcessing":    true,
-		"available":          false,
-	}
-	if lookupCred == nil {
-		return out
-	}
-	cfg, err := UpscaleConfig(SubtitleEraseModelName, lookupCred)
-	if err != nil {
-		return out
-	}
-	qctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
-	defer cancel()
-	if bindRuntime != nil {
-		qctx = bindRuntime(qctx, CallMeta{RequestKind: "capabilities"})
-	}
-	qctx = WithRequestKind(qctx, "capabilities")
-	caps, err := managedMediaClient(qctx, cfg).GetSubtitleEraseCapabilities(qctx)
-	if err != nil {
-		return out
-	}
-	available := true
-	if caps.Available != nil {
-		available = *caps.Available
-	} else if caps.Enabled != nil {
-		available = *caps.Enabled
-	}
-	out["available"] = available
-	if caps.Model != "" {
-		out["model"] = caps.Model
-	}
-	if len(caps.EraseMethods) > 0 {
-		out["eraseMethods"] = caps.EraseMethods
-	}
-	if len(caps.SubtitleModels) > 0 {
-		out["subtitleModels"] = caps.SubtitleModels
-	}
-	if caps.MaxVideoSeconds > 0 {
-		out["maxVideoDurationMs"] = caps.MaxVideoSeconds * 1000
-	}
-	if strings.TrimSpace(caps.BillingMode) != "" {
-		out["billingMode"] = strings.TrimSpace(caps.BillingMode)
-	}
-	if strings.TrimSpace(caps.BillingSummary) != "" {
-		out["billingSummary"] = strings.TrimSpace(caps.BillingSummary)
-	}
-	if caps.Billing != nil {
-		out["billing"] = caps.Billing
-	}
-	return out
-}
-
 func SubtitleEraseTaskInput(ctx context.Context, user string, request SubtitleEraseRequest, ensureMetadata func(context.Context, string, string) (*model.Resource, error), lookupCred func() (string, string, string, string, error)) (Input, *model.Resource, error) {
 	var input Input
 	if strings.TrimSpace(request.ResourceID) == "" || (request.ChannelID != "" && request.ChannelID != "beeftv") {
 		return input, nil, BadAuthRequest("请选择视频素材与官方算力")
 	}
-	opts, err := normalizeSubtitleEraseOptions(request.EraseMethod, request.SubtitleModel, request.Region)
+	opts, err := normalizeSmartEraseOptions(requestToOptions(request))
 	if err != nil {
 		return input, nil, BadAuthRequest(err.Error())
 	}
@@ -177,15 +27,17 @@ func SubtitleEraseTaskInput(ctx context.Context, user string, request SubtitleEr
 		return input, nil, BadAuthRequest("输入视频不存在或未就绪")
 	}
 	if localasset.NormalizeKind(resource.Kind, resource.MimeType) != "video" {
-		return input, nil, BadAuthRequest("视频去字幕仅支持视频素材")
+		return input, nil, BadAuthRequest("视频智能擦除仅支持视频素材")
 	}
-	config, err := UpscaleConfig(SubtitleEraseModelName, lookupCred)
+	targetModel := smartEraseModelForOptions(opts)
+	config, err := UpscaleConfig(targetModel, lookupCred)
 	if err != nil {
 		return input, nil, err
 	}
+	prompt, _ := smartErasePromptAndStage(&opts, targetModel)
 	input = Input{
 		Mode:          "video",
-		Prompt:        "视频去字幕",
+		Prompt:        prompt,
 		Config:        config,
 		SubtitleErase: &opts,
 		ReferenceVideos: []Media{{
@@ -204,32 +56,23 @@ func prepareOwnedSubtitleEraseSource(ctx context.Context, input Input) (Input, e
 	if err := ValidateSubtitleEraseInput(input); err != nil {
 		return input, err
 	}
+	label := resolveSmartEraseSpec(input.SubtitleErase, input.Config.Model).Prompt
 	if !managedConnection(input.Config) && !IsBeefTVVideoConfig(ctx, input.Config) {
-		return input, errors.New("视频去字幕需要连接官方算力账号")
+		return input, PreparationUserError{Category: CategoryAuth, Reason: fmt.Sprintf("%s需要连接官方算力账号", label), Action: "请先在设置中连接官方算力账号后重试"}
 	}
 	runtime, _ := RuntimeFromContext(ctx)
 	if err := HydrateMedia(ctx, runtime.Call.UserID, &input, MediaHydrationPolicy{KeepLocal: true}); err != nil {
 		return input, err
 	}
 	if len(input.ReferenceVideos) == 0 || input.ReferenceVideos[0].StorageKey == "" {
-		return input, errors.New("请先将视频导入素材库，再开始去字幕")
-	}
-	data, _, skip, err := ownedSeedanceMediaReader(ctx, runtime.Call.UserID)("video", input.ReferenceVideos[0])
-	if err != nil {
-		return input, err
-	}
-	if skip {
-		return input, errors.New("视频素材未通过素材库归属校验")
-	}
-	if len(data) == 0 {
-		return input, errors.New("视频素材内容为空")
+		return input, PreparationUserError{Category: CategoryInputInaccessible, Reason: "请先将视频导入素材库，再开始处理"}
 	}
 	deliveryLimit, err := GeneratedFileLimit(ctx)
 	if err != nil {
 		return input, err
 	}
-	if int64(len(data)) > deliveryLimit {
-		return input, fmt.Errorf("视频大小超过本机单个生成资源上限 %s，请调高资源上限后重试", formatStorageLimit(deliveryLimit))
+	if err := preflightOwnedVideoDelivery(ctx, runtime.Call.UserID, &input.ReferenceVideos[0], mediaToolVideoMaxBytes(ctx, &input), deliveryLimit); err != nil {
+		return input, err
 	}
 	return input, nil
 }
@@ -239,8 +82,7 @@ func PrepareSubtitleErase(ctx context.Context, input Input) (Input, error) {
 	if err != nil {
 		return input, err
 	}
-	runtime, _ := RuntimeFromContext(ctx)
-	if err := PrepareBeefTVVideoReferences(ctx, input.Config, &input, ownedSeedanceMediaReader(ctx, runtime.Call.UserID)); err != nil {
+	if err := PrepareBeefTVVideoReferences(ctx, input.Config, &input, nil); err != nil {
 		return input, err
 	}
 	return input, nil
@@ -249,9 +91,25 @@ func PrepareSubtitleErase(ctx context.Context, input Input) (Input, error) {
 func subtitleEraseInputFromPrepared(input Input) beeftv.SubtitleEraseInput {
 	req := beeftv.SubtitleEraseInput{Model: input.Config.Model}
 	if input.SubtitleErase != nil {
-		req.EraseMethod = input.SubtitleErase.EraseMethod
-		req.SubtitleModel = input.SubtitleErase.SubtitleModel
-		req.Region = toBeefTVSubtitleRegion(input.SubtitleErase.Region)
+		opts := *input.SubtitleErase
+		if normalized, err := normalizeSmartEraseOptions(opts); err == nil {
+			opts = normalized
+		}
+		req.EraseType = opts.EraseType
+		req.EraseMethod = opts.EraseMethod
+		req.SubtitleModel = opts.SubtitleModel
+		req.WatermarkModel = opts.WatermarkModel
+		req.PrivacyModel = opts.PrivacyModel
+		req.PrivacyTargets = append([]string(nil), opts.PrivacyTargets...)
+		req.Region = toBeefTVSubtitleRegion(opts.Region)
+		req.OCRExtract = opts.OCRExtract
+		req.SubtitleLang = opts.SubtitleLang
+		req.SubtitleFormat = opts.SubtitleFormat
+		req.Translate = opts.Translate
+		req.TranslateDstLang = opts.TranslateDstLang
+		req.SubtitleEmbedID = opts.SubtitleEmbedID
+		req.UseOriginalPos = opts.UseOriginalPos
+		req.UseOriginalSize = opts.UseOriginalSize
 	}
 	if len(input.ReferenceVideos) > 0 {
 		v := input.ReferenceVideos[0]
@@ -298,6 +156,7 @@ func EstimateVideoSubtitleErase(ctx context.Context, user string, request Subtit
 	}
 	return map[string]any{
 		"mediaType":           "video",
+		"model":               firstNonEmpty(estimate.Model, input.Config.Model),
 		"source":              map[string]any{"width": resource.Width, "height": resource.Height, "durationMs": resource.DurationMs},
 		"reservation":         estimate.Reservation,
 		"currency":            estimate.Currency,
@@ -333,12 +192,12 @@ func BuildVideoSubtitleEraseTaskPayload(ctx context.Context, user string, reques
 		"clientOperationId": request.ClientOperationID,
 		"nodeId":            request.NodeID,
 		"source":            "canvas",
-		"operation":         "media.video.subtitle_erase",
+		"operation":         input.SmartEraseTaskOperation(),
 	}
 	return input, payload, nil
 }
 
-func useManagedMediaEnvelopeForSubtitleErase(ctx context.Context, config Config) (*beeftv.MediaClient, bool, error) {
+func useManagedMediaEnvelopeForSubtitleErase(ctx context.Context, config Config, managedOp string) (*beeftv.MediaClient, bool, error) {
 	if !managedConnection(config) {
 		return nil, false, nil
 	}
@@ -369,7 +228,7 @@ func useManagedMediaEnvelopeForSubtitleErase(ctx context.Context, config Config)
 		return client, false, nil
 	}
 	videoCap, ok := modelCap.Capabilities["video"]
-	if !ok || !slices.Contains(videoCap.Operations, "subtitle_erase") {
+	if !ok || !slices.Contains(videoCap.Operations, managedOp) {
 		return client, false, nil
 	}
 	return client, true, nil
@@ -379,15 +238,17 @@ func RunSubtitleEraseTask(ctx context.Context, input Input) (map[string]any, err
 	if err := ValidateSubtitleEraseInput(input); err != nil {
 		return nil, RequestPreparationError{Cause: err}
 	}
+	label := resolveSmartEraseSpec(input.SubtitleErase, input.Config.Model).Prompt
 	if !managedConnection(input.Config) && !IsBeefTVVideoConfig(ctx, input.Config) {
-		return nil, RequestPreparationError{Cause: errors.New("视频去字幕需要连接官方算力账号")}
+		return nil, RequestPreparationError{Cause: PreparationUserError{Category: CategoryAuth, Reason: fmt.Sprintf("%s需要连接官方算力账号", label), Action: "请先在设置中连接官方算力账号后重试"}}
 	}
-	client, unified, err := useManagedMediaEnvelopeForSubtitleErase(ctx, input.Config)
+	managedOp := smartEraseManagedOperation(input.SubtitleErase, input.Config.Model)
+	client, unified, err := useManagedMediaEnvelopeForSubtitleErase(ctx, input.Config, managedOp)
 	if err != nil {
 		return nil, err
 	}
 	if unified {
-		return runManagedSubtitleEraseTask(ctx, client, input)
+		return runManagedSubtitleEraseTask(ctx, client, input, managedOp)
 	}
 	id := ResumedProviderRequestID(ctx)
 	if id == "" {
@@ -396,7 +257,7 @@ func RunSubtitleEraseTask(ctx context.Context, input Input) (map[string]any, err
 			return nil, RequestPreparationError{Cause: err}
 		}
 		if SubmissionKeyFromContext(ctx) == "" {
-			return nil, RequestPreparationError{Cause: errors.New("视频去字幕任务缺少持久操作 ID")}
+			return nil, RequestPreparationError{Cause: fmt.Errorf("%s任务缺少持久操作 ID", label)}
 		}
 		createCtx := WithRequestKind(ctx, "create")
 		id, err = managedMediaClient(createCtx, prepared.Config).CreateSubtitleErase(createCtx, SubmissionKeyFromContext(ctx), subtitleEraseInputFromPrepared(prepared))
@@ -408,8 +269,9 @@ func RunSubtitleEraseTask(ctx context.Context, input Input) (map[string]any, err
 	if runtime.ReferenceProgress != nil {
 		runtime.ReferenceProgress.ClearReference()
 	}
+	_, queryStage := smartErasePromptAndStage(input.SubtitleErase, input.Config.Model)
 	policy := DefaultVideoPollPolicy()
-	policy.QueryStage = "正在消除视频字幕"
+	policy.QueryStage = queryStage
 	policy.InitialDelay, policy.Interval = 0, 5*time.Second
 	return RunVideoPollLoop(ctx, id, policy, func(ctx context.Context) (VideoPollOutcome, error) {
 		result, _, err := QuerySubtitleEraseResult(ctx, input, id)
@@ -417,10 +279,11 @@ func RunSubtitleEraseTask(ctx context.Context, input Input) (map[string]any, err
 	})
 }
 
-func runManagedSubtitleEraseTask(ctx context.Context, client *beeftv.MediaClient, input Input) (map[string]any, error) {
+func runManagedSubtitleEraseTask(ctx context.Context, client *beeftv.MediaClient, input Input, managedOp string) (map[string]any, error) {
+	label := resolveSmartEraseSpec(input.SubtitleErase, input.Config.Model).Prompt
 	runtime, _ := RuntimeFromContext(ctx)
 	if runtime.ManagedMedia == nil {
-		return nil, RequestPreparationError{Cause: errors.New("视频去字幕请求缺少持久化提交标识")}
+		return nil, RequestPreparationError{Cause: fmt.Errorf("%s请求缺少持久化提交标识", label)}
 	}
 	sent, err := runtime.ManagedMedia.Sent(ctx)
 	if err != nil {
@@ -434,18 +297,16 @@ func runManagedSubtitleEraseTask(ctx context.Context, client *beeftv.MediaClient
 	}
 	ref := managedReference(input.ReferenceVideos[0], "source")
 	ref.Kind = "video"
-	options := map[string]any{
-		"erase_method":   input.SubtitleErase.EraseMethod,
-		"subtitle_model": defaultString(input.SubtitleErase.SubtitleModel, "standard"),
-	}
-	if input.SubtitleErase.Region != nil {
-		options["region"] = toBeefTVSubtitleRegion(input.SubtitleErase.Region)
-	}
+	ref.MaxBytes = mediaToolVideoMaxBytes(ctx, &input)
+	ref.Purpose = beeftv.UploadPurposeMediaTool
+	options := beeftv.SubtitleEraseBody(subtitleEraseInputFromPrepared(input))
+	delete(options, "model")
+	delete(options, "video_url")
 	request := beeftv.MediaRequest{
 		TaskRef:   SubmissionKeyFromContext(ctx),
 		MediaType: "video",
 		Model:     input.Config.Model,
-		Operation: "subtitle_erase",
+		Operation: managedOp,
 		Options:   options,
 	}
 	client.ExpectedOutputKind = "video"
@@ -453,90 +314,6 @@ func runManagedSubtitleEraseTask(ctx context.Context, client *beeftv.MediaClient
 	if err != nil {
 		return nil, err
 	}
-	if videoMap, ok := result["video"].(map[string]any); ok {
-		if rawDataURL, _ := videoMap["dataUrl"].(string); rawDataURL != "" {
-			if _, binary, decErr := DecodeProviderDataURL(rawDataURL); decErr == nil && len(binary) > 0 {
-				restored, muxErr := RestoreSubtitleEraseSourceAudio(ctx, input, binary)
-				if muxErr != nil {
-					return nil, VideoDownloadError{TaskID: request.TaskRef, Cause: muxErr}
-				}
-				videoMap["dataUrl"] = DataURL("video/mp4", restored)
-				videoMap["mimeType"] = "video/mp4"
-			}
-		}
-	}
+	attachSmartEraseSubtitles(ctx, client, input, client.LastTaskID, result)
 	return result, nil
-}
-
-func RecoverSubtitleEraseResult(ctx context.Context, input Input, id string) (map[string]any, string, error) {
-	return QuerySubtitleEraseResult(ctx, input, id)
-}
-
-func QuerySubtitleEraseStatus(ctx context.Context, config Config, id string) (string, error) {
-	ctx = WithRequestKind(ctx, "poll")
-	task, err := managedMediaClient(ctx, config).QuerySubtitleErase(ctx, id, config.Model)
-	return task.Status, legacyMediaError(err)
-}
-
-func QuerySubtitleEraseResult(ctx context.Context, input Input, id string) (map[string]any, string, error) {
-	queryCtx := WithRequestKind(ctx, "poll")
-	receipt, err := managedMediaClient(queryCtx, input.Config).QuerySubtitleErase(queryCtx, id, input.Config.Model)
-	status := receipt.Status
-	if err != nil {
-		return nil, "", legacyMediaError(err)
-	}
-	switch status {
-	case "queued", "in_progress", "cancelling", "unknown":
-		return nil, status, nil
-	case "failed", "cancelled":
-		if receipt.Error != nil && strings.TrimSpace(receipt.Error.UserMessage) != "" {
-			return nil, status, errors.New(strings.TrimSpace(receipt.Error.UserMessage))
-		}
-		if receipt.Error != nil && strings.TrimSpace(receipt.Error.Message) != "" {
-			return nil, status, errors.New(strings.TrimSpace(receipt.Error.Message))
-		}
-		return nil, status, errors.New("视频去字幕未完成，请查看任务详情")
-	case "completed":
-	default:
-		return nil, status, StatePendingError{TaskID: id, Cause: fmt.Errorf("unknown subtitle erase status")}
-	}
-	ctx = WithRequestKind(ctx, "download")
-	data, mime, err := RunVideoDownload(ctx, id, DefaultVideoPollPolicy(), func(ctx context.Context) ([]byte, string, error) {
-		limit, limitErr := GeneratedFileLimit(ctx)
-		if limitErr != nil {
-			return nil, "", limitErr
-		}
-		return managedMediaClient(ctx, input.Config).SubtitleEraseContent(ctx, id, limit)
-	})
-	if err != nil {
-		return nil, status, VideoDownloadError{TaskID: id, Cause: err}
-	}
-	mime = NormalizedMediaMIMEType(mime, data)
-	if !strings.HasPrefix(mime, "video/") {
-		return nil, status, VideoDownloadError{TaskID: id, Cause: errors.New("去字幕结果不是有效视频")}
-	}
-	data, err = RestoreSubtitleEraseSourceAudio(ctx, input, data)
-	if err != nil {
-		return nil, status, VideoDownloadError{TaskID: id, Cause: err}
-	}
-	return map[string]any{"mode": "video", "video": map[string]any{"dataUrl": DataURL("video/mp4", data), "mimeType": "video/mp4"}}, status, nil
-}
-
-func RestoreSubtitleEraseSourceAudio(ctx context.Context, input Input, data []byte) ([]byte, error) {
-	if input.SubtitleErase == nil || input.Mode != "video" {
-		return data, nil
-	}
-	if len(input.ReferenceVideos) != 1 {
-		return nil, errors.New("缺少原视频，无法检查音轨")
-	}
-	runtime, _ := RuntimeFromContext(ctx)
-	source, _, skip, err := ownedSeedanceMediaReader(ctx, runtime.Call.UserID)("video", Media{StorageKey: input.ReferenceVideos[0].StorageKey})
-	if err != nil || skip {
-		return nil, errors.New("原视频无法读取，暂时不能保留音轨")
-	}
-	return PreserveUpscaleAudio(ctx, source, data)
-}
-
-func CancelSubtitleErase(ctx context.Context, config Config, id string) error {
-	return managedMediaClient(ctx, config).CancelSubtitleErase(ctx, id)
 }

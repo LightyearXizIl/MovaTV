@@ -1,6 +1,6 @@
 import nodeTest from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, cpSync, existsSync, rmSync, mkdirSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, cpSync, existsSync, readFileSync, rmSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
@@ -32,6 +32,16 @@ function resolveTestRuntime() {
   return '';
 }
 
+function resolveTestTarget() {
+  const configured = process.env.BEEFTV_WAILS_PLATFORM?.trim();
+  if (configured) {
+    if (configured === 'darwin/x86_64') return 'darwin/amd64';
+    if (configured === 'linux/x86_64') return 'linux/amd64';
+    return configured;
+  }
+  return `${process.platform === 'win32' ? 'windows' : process.platform}/${process.arch === 'x64' ? 'amd64' : 'arm64'}`;
+}
+
 test('release rejects missing runtime and unsupported target', () => {
   expect(() => verifyRuntime('', 'darwin/arm64')).toThrow('required');
   expect(() => verifyRuntime('/missing', 'linux/arm64')).toThrow('Unsupported');
@@ -47,27 +57,42 @@ test('bundleNpmRuntime copies the npm CLI next to the bundled node on unix and w
     const unixRuntime = path.join(scratch, 'unix-runtime');
     const unixNode = path.join(unixRuntime, 'bin', 'node');
     const unixNpmCli = path.join(unixRuntime, 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js');
+    const unixNpxCli = path.join(unixRuntime, 'lib', 'node_modules', 'npm', 'bin', 'npx-cli.js');
     mkdirSync(path.dirname(unixNode), { recursive: true });
     mkdirSync(path.dirname(unixNpmCli), { recursive: true });
     writeFileSync(unixNode, '#!/bin/sh\n');
     writeFileSync(unixNpmCli, 'console.log("bundled-npm");\n');
+    writeFileSync(unixNpxCli, 'console.log("bundled-npx");\n');
     const unixStage = path.join(scratch, 'unix-stage');
     const copiedUnixCli = bundleNpmRuntime({ runtime: unixRuntime, node: unixNode, target: 'darwin/arm64', stage: unixStage });
     expect(existsSync(copiedUnixCli)).toBe(true);
     expect(existsSync(path.join(unixStage, 'runtime', 'bin', 'npm'))).toBe(true);
+    const unixNpxBin = path.join(unixStage, 'runtime', 'bin', 'npx');
+    expect(existsSync(unixNpxBin)).toBe(true);
+    if (process.platform !== 'win32') {
+      expect((statSync(unixNpxBin).mode & 0o111) !== 0).toBe(true);
+    }
+    expect(readFileSync(unixNpxBin, 'utf8').includes('npx-cli.js')).toBe(true);
     expect(copiedUnixCli).toBe(path.join(unixStage, 'runtime', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'));
 
     // Windows layout
     const winRuntime = path.join(scratch, 'win-runtime');
     const winNode = path.join(winRuntime, 'node.exe');
     const winNpmCli = path.join(winRuntime, 'node_modules', 'npm', 'bin', 'npm-cli.js');
+    const winNpxCli = path.join(winRuntime, 'node_modules', 'npm', 'bin', 'npx-cli.js');
     mkdirSync(path.dirname(winNpmCli), { recursive: true });
     writeFileSync(winNode, '');
     writeFileSync(winNpmCli, 'console.log("bundled-win-npm");\n');
+    writeFileSync(winNpxCli, 'console.log("bundled-win-npx");\n');
     const winStage = path.join(scratch, 'win-stage');
     const copiedWinCli = bundleNpmRuntime({ runtime: winRuntime, node: winNode, target: 'windows/amd64', stage: winStage });
     expect(existsSync(copiedWinCli)).toBe(true);
     expect(existsSync(path.join(winStage, 'runtime', 'npm.cmd'))).toBe(true);
+    const winNpxCmd = path.join(winStage, 'runtime', 'npx.cmd');
+    expect(existsSync(winNpxCmd)).toBe(true);
+    const winNpxContent = readFileSync(winNpxCmd, 'utf8');
+    expect(winNpxContent.includes('%~dp0node.exe')).toBe(true);
+    expect(winNpxContent.includes('npx-cli.js')).toBe(true);
     expect(copiedWinCli).toBe(path.join(winStage, 'runtime', 'node_modules', 'npm', 'bin', 'npm-cli.js'));
   } finally {
     rmSync(scratch, { recursive: true, force: true });
@@ -77,7 +102,7 @@ test('bundleNpmRuntime copies the npm CLI next to the bundled node on unix and w
 test('bundled runtime, locked dependencies, and paths with spaces', () => {
   const runtime = resolveTestRuntime();
   expect(runtime).toBeTruthy();
-  const target = `${process.platform === 'win32' ? 'windows' : process.platform}/${process.arch === 'x64' ? 'amd64' : 'arm64'}`;
+  const target = resolveTestTarget();
   const scratch = mkdtempSync(path.join(tmpdir(), 'beeftv package test '));
   try {
     const runtimeCopy = path.join(scratch, 'runtime source with spaces');
@@ -87,15 +112,24 @@ test('bundled runtime, locked dependencies, and paths with spaces', () => {
     const npmCliRelative = process.platform === 'win32'
       ? path.join('node_modules', 'npm', 'bin', 'npm-cli.js')
       : path.join('lib', 'node_modules', 'npm', 'bin', 'npm-cli.js');
+    const npxCliRelative = process.platform === 'win32'
+      ? path.join('node_modules', 'npm', 'bin', 'npx-cli.js')
+      : path.join('lib', 'node_modules', 'npm', 'bin', 'npx-cli.js');
     mkdirSync(path.dirname(path.join(runtimeCopy, npmCliRelative)), { recursive: true });
     writeFileSync(path.join(runtimeCopy, npmCliRelative), 'console.log("9.9.9-bundled");\n');
+    writeFileSync(path.join(runtimeCopy, npxCliRelative), 'console.log("9.9.9-bundled-npx");\n');
     expect(() => verifyRuntime(runtimeCopy, target === 'darwin/arm64' ? 'darwin/amd64' : 'darwin/arm64')).toThrow();
     const destination = path.join(scratch, 'release with spaces', 'agent-host');
     packageAgentHost({ runtime: runtimeCopy, target, destination });
     const bundled = path.join(destination, 'runtime', relative);
     const bundledNpmCli = path.join(destination, 'runtime', npmCliRelative);
+    const bundledNpxBin = path.join(destination, 'runtime', process.platform === 'win32' ? 'npx.cmd' : path.join('bin', 'npx'));
     expect(existsSync(bundled)).toBe(true);
     expect(existsSync(bundledNpmCli)).toBe(true);
+    expect(existsSync(bundledNpxBin)).toBe(true);
+    expect(existsSync(path.join(destination, 'mcp-security.mjs'))).toBe(true);
+    expect(existsSync(path.join(destination, 'mcp-servers.mjs'))).toBe(true);
+    expect(existsSync(path.join(destination, 'mcp-preview.mjs'))).toBe(true);
     expect(existsSync(path.join(destination, 'model-stream-idle.mjs'))).toBe(true);
     expect(existsSync(path.join(destination, 'model-transport-error.mjs'))).toBe(true);
     expect(existsSync(path.join(destination, 'durable-turn-projection.mjs'))).toBe(true);
@@ -103,11 +137,29 @@ test('bundled runtime, locked dependencies, and paths with spaces', () => {
     expect(existsSync(path.join(destination, 'plugin-packages.mjs'))).toBe(true);
     expect(existsSync(path.join(destination, 'business-progress.mjs'))).toBe(true);
     expect(existsSync(path.join(destination, 'canvas-write-view.mjs'))).toBe(true);
+    expect(existsSync(path.join(destination, 'shared-photon-images.mjs'))).toBe(true);
+    expect(existsSync(path.join(destination, 'extensions', 'pi-creative-media', 'index.mjs'))).toBe(true);
+    expect(existsSync(path.join(destination, 'extensions', 'pi-creative-media', 'compaction.mjs'))).toBe(true);
+    expect(existsSync(path.join(destination, 'extensions', 'pi-creative-media', 'fit-images.mjs'))).toBe(true);
+    expect(existsSync(path.join(destination, 'extensions', 'pi-creative-media', 'media-payload.mjs'))).toBe(true);
+    expect(existsSync(path.join(destination, 'extensions', 'pi-creative-media', 'media-retention.mjs'))).toBe(true);
+    expect(existsSync(path.join(destination, 'extensions', 'pi-creative-media', 'prompt-cache.mjs'))).toBe(true);
+    expect(existsSync(path.join(destination, 'extensions', 'pi-creative-media', 'stream-idle.mjs'))).toBe(true);
+    expect(existsSync(path.join(destination, 'extensions', 'pi-creative-media', 'tool-gate.mjs'))).toBe(true);
+    expect(existsSync(path.join(destination, 'model-outcome-reasons.json'))).toBe(true);
+    expect(JSON.parse(readFileSync(path.join(destination, 'model-outcome-reasons.json'), 'utf8'))).toEqual(
+      JSON.parse(readFileSync(new URL('../backend/internal/assistantdiagnostics/model_outcome_reasons.json', import.meta.url), 'utf8')),
+    );
     expect(existsSync(path.join(destination, 'node_modules/@earendil-works/pi-coding-agent/package.json'))).toBe(true);
     expect(existsSync(path.join(destination, 'run-agent-host.sh'))).toBe(false);
     const result = spawnSync(bundled, ['-p', 'process.versions.node'], { encoding: 'utf8', env: { ...process.env, PATH: '' } });
     expect(result.status).toBe(0);
     expect(result.stdout.trim()).toBe(NODE_VERSION);
+    if (process.platform !== 'win32') {
+      const npxResult = spawnSync(bundledNpxBin, [], { encoding: 'utf8', env: { ...process.env, PATH: '' } });
+      expect(npxResult.status).toBe(0);
+      expect(npxResult.stdout.trim()).toBe('9.9.9-bundled-npx');
+    }
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
@@ -116,7 +168,7 @@ test('bundled runtime, locked dependencies, and paths with spaces', () => {
 test('packaged server starts with local imports and makes zero model requests', async () => {
   const runtime = resolveTestRuntime();
   expect(runtime).toBeTruthy();
-  const target = `${process.platform === 'win32' ? 'windows' : process.platform}/${process.arch === 'x64' ? 'amd64' : 'arm64'}`;
+  const target = resolveTestTarget();
   const scratch = mkdtempSync(path.join(tmpdir(), 'beeftv packaged server '));
   const requests = [];
   let modelRequests = 0;
@@ -130,6 +182,10 @@ test('packaged server starts with local imports and makes zero model requests', 
     response.setHeader('Content-Type', 'application/json');
     if (request.method === 'GET' && request.url === '/api/plugins/packages/enabled' && request.headers['x-beeftv-agent-token'] === 'test-host') {
       response.end(JSON.stringify({ code: 0, data: { packages: [] } }));
+      return;
+    }
+    if (request.method === 'GET' && request.url === '/api/assistant/runtime/mcp-servers' && request.headers['x-beeftv-agent-token'] === 'test-host') {
+      response.end(JSON.stringify({ code: 0, data: { fingerprint: 'empty', servers: [] } }));
       return;
     }
     if (request.method !== 'GET' || request.url !== '/api/ops' || request.headers['x-beeftv-agent-token'] !== 'test-host') {
@@ -167,7 +223,8 @@ test('packaged server starts with local imports and makes zero model requests', 
     child.once('error', (error) => { spawnError = error; });
     exited = new Promise((resolve) => child.once('close', resolve));
     let health;
-    const deadline = Date.now() + 20000;
+    const startupTimeoutMs = Math.max(1000, Number(process.env.BEEFTV_TEST_STARTUP_TIMEOUT_MS) || 60000);
+    const deadline = Date.now() + startupTimeoutMs;
     while (Date.now() < deadline) {
       if (spawnError || child.exitCode !== null || child.signalCode !== null) {
         throw new Error(`Packaged server exited before health: ${spawnError || child.exitCode}\n${output}`);
@@ -178,7 +235,9 @@ test('packaged server starts with local imports and makes zero model requests', 
       } catch { /* Wait only while the packaged child is starting. */ }
       await delay(100);
     }
-    if (!health) throw new Error(`Packaged server did not become healthy\n${output}`);
+    if (!health) {
+      throw new Error(`Packaged server did not become healthy within ${startupTimeoutMs}ms (target=${target}, exit=${child.exitCode}, signal=${child.signalCode})\n${output}`);
+    }
     if (health.operations !== 1) throw new Error(`Packaged server did not discover operations: ${JSON.stringify(requests)}\n${output}`);
     expect(health.ok).toBe(true);
     expect(health.reason).toBeUndefined();
@@ -186,11 +245,12 @@ test('packaged server starts with local imports and makes zero model requests', 
     expect(health.api).toBe('openai-completions');
     expect(health.baseUrl).toBe(providerURL);
     expect(health.operations).toBe(1);
-    expect(health.requests).toEqual({ dispatched: 0, perTurnRequests: 40, perTurnToolSteps: 40, lifetimeBudget: 0, lifetimeUsed: 0 });
+    expect(health.requests).toEqual({ dispatched: 0, perTurnRequests: 0, perTurnToolSteps: 0, lifetimeBudget: 0, lifetimeUsed: 0 });
     expect(modelRequests).toBe(0);
     expect(requests).toEqual([
       { method: 'GET', path: '/api/ops', host: 'test-host' },
       { method: 'GET', path: '/api/plugins/packages/enabled', host: 'test-host' },
+      { method: 'GET', path: '/api/assistant/runtime/mcp-servers', host: 'test-host' },
     ]);
   } finally {
     if (child) {

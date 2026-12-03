@@ -6,14 +6,11 @@ import (
 	"log"
 	"net/http"
 	"strings"
-	"time"
 
 	"infinite-canvas/backend/internal/model"
 	localtask "infinite-canvas/backend/internal/task"
 	"infinite-canvas/backend/internal/taskdelivery"
 )
-
-const generationDeliveryRecoveryInterval = taskdelivery.GenerationDeliveryRecoveryInterval
 
 func (s *Service) DeliverSucceededTask(task model.Task) error {
 	err := s.generationDeliverer().Deliver(task)
@@ -36,10 +33,6 @@ func (s *Service) RecoverIncompleteGenerationDeliveries(limit int) error {
 
 func (s *Service) CanvasBindingIntents(task model.Task) []localtask.CanvasBindingIntent {
 	return taskdelivery.CanvasBindingIntents(s.generationDeliverer(), task, persistedFailureBlocksRetry(task.Error, task.Stage, task.ErrorCode))
-}
-
-func (s *Service) ensureSucceededTaskDelivery(task *model.Task) error {
-	return taskdelivery.EnsureSucceededTaskDelivery(s.generationDeliverer(), task, s.DeliverSucceededTask)
 }
 
 func (s *Service) attachTaskDelivery(task *model.Task) {
@@ -70,28 +63,15 @@ func (s *Service) attachRecoveredProviderTask(task *model.Task) *model.Task {
 
 func (s *Service) startGenerationDeliveryRecovery(context.Context) {
 	s.runWorkerLoop(func(ctx context.Context) {
-		recoverOnce := func() {
-			if ctx.Err() != nil || s.IsDraining() {
-				return
-			}
+		s.deliveryWakeup.RunSplitLoops(ctx, taskdelivery.ProviderAndContinuationPollInterval, taskdelivery.GenerationDeliveryRecoveryInterval, s.IsDraining, func() {
 			s.startImageRecoveryPass(ctx)
 			s.startVideoRecoveryPass(ctx)
+			s.recoverAssistantContinuations(ctx)
+		}, func() {
 			if err := s.RecoverIncompleteGenerationDeliveries(0); err != nil {
 				log.Printf("generation delivery recovery paused: worker_id=%s error=%v", s.workerID, err)
 			}
-			s.recoverAssistantContinuations(ctx)
-		}
-		recoverOnce()
-		ticker := time.NewTicker(generationDeliveryRecoveryInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				recoverOnce()
-			}
-		}
+		})
 	})
 }
 
@@ -119,10 +99,6 @@ func (s *Service) deliveryMedia() taskdelivery.Media {
 
 func modelTaskOutputs(outputs []localtask.CanonicalOutput) []model.TaskOutput {
 	return taskdelivery.ModelTaskOutputs(outputs)
-}
-
-func mapDeliveryStoreErr(err error) error {
-	return taskdelivery.MapDeliveryStoreErr(err)
 }
 
 type generationDeliveryMediaAdapter struct {
@@ -163,11 +139,4 @@ func (a generationDeliveryMediaAdapter) managedArtifact(userID, identity string)
 
 func (a generationDeliveryMediaAdapter) artifactDownloadPartialPath(userID, identity string) string {
 	return localtask.ArtifactDownloadPartialPath(a.service.dataDir, userID, identity)
-}
-
-func (s *Service) generationLocalArtifactPresent(resource *model.Resource) bool {
-	if s == nil {
-		return false
-	}
-	return taskdelivery.GenerationLocalArtifactPresent(s.dataDir, resource)
 }

@@ -18,8 +18,8 @@ var (
 )
 
 const (
-	DefaultFeedURL  = "https://updates.beefapi.com/beeftv/desktop-update-v2.json"
-	LegacyFeedURL   = "https://updates.beefapi.com/beeftv/desktop-update.json"
+	DefaultFeedURL  = "https://updates.beeftv.app/beeftv/desktop-update-v2.json"
+	LegacyFeedURL   = "https://updates.beeftv.app/beeftv/desktop-update.json"
 	helperFlag      = "--beeftv-update-helper"
 	appBundleName   = "BeefTV.app"
 	linuxBundleName = "BeefTV-linux"
@@ -83,26 +83,6 @@ func normalizeFeedURL(raw string) (string, error) {
 		return "", ErrIncompleteConfig
 	}
 	return parsed.String(), nil
-}
-
-func configFromVars() (feed string, key ed25519.PublicKey, enabled bool, reason string) {
-	feedRaw := strings.TrimSpace(FeedURL)
-	keyRaw := strings.TrimSpace(PublicKey)
-	if feedRaw == "" && keyRaw == "" {
-		return "", nil, false, ""
-	}
-	if feedRaw == "" || keyRaw == "" {
-		return "", nil, false, ErrIncompleteConfig.Error()
-	}
-	feed, err := normalizeFeedURL(feedRaw)
-	if err != nil {
-		return "", nil, false, "更新地址无效。"
-	}
-	key, err = ParsePublicKey(keyRaw)
-	if err != nil {
-		return "", nil, false, "更新配置无效。"
-	}
-	return feed, key, true, ""
 }
 
 func preferDomesticSource(locale, timezone string) bool {
@@ -197,7 +177,7 @@ func isDomesticArtifactURL(rawURL string) bool {
 		return false
 	}
 	host := strings.ToLower(parsed.Hostname())
-	return host == "cnb.cool" || host == "asset.cnb.cool" || strings.HasSuffix(host, ".myqcloud.com")
+	return host == "cnb.cool" || host == "asset.cnb.cool"
 }
 
 func orderArtifactURLs(urls []string, preferDomestic bool) []string {

@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 
+	"infinite-canvas/backend/internal/channelurl"
 	"infinite-canvas/backend/internal/kernel"
 )
 
@@ -38,6 +39,8 @@ type catalogPayloadItem struct {
 	DisplayName              string                   `json:"display_name"`
 	ModelType                string                   `json:"model_type"`
 	SupportedEndpointTypes   []string                 `json:"supported_endpoint_types"`
+	InputModalities          []string                 `json:"input_modalities"`
+	InputModalitiesCamel     []string                 `json:"inputModalities"`
 	DefaultParameters        catalogPayloadParameters `json:"default_parameters"`
 	Options                  catalogPayloadOptions    `json:"options"`
 	SupportsImages           *bool                    `json:"supports_images"`
@@ -48,6 +51,7 @@ type catalogPayloadItem struct {
 	VideoCapabilities        json.RawMessage          `json:"video_capabilities"`
 	VideoCapabilitiesVersion string                   `json:"video_capabilities_version"`
 	VideoPricing             json.RawMessage          `json:"video_pricing"`
+	Pricing                  json.RawMessage          `json:"pricing"`
 	MediaCapabilities        json.RawMessage          `json:"media_capabilities"`
 	MediaCapabilitiesVersion string                   `json:"media_capabilities_version"`
 }
@@ -77,7 +81,7 @@ func NormalizeCatalogAPIFormat(apiFormat string) (string, error) {
 
 // CatalogBaseURL 是读取模型目录前对 Base URL 的整理；设置页展示目录地址也先过这一步。
 func CatalogBaseURL(baseURL string) string {
-	return strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	return channelurl.NormalizeBase(baseURL)
 }
 
 func ValidateCatalogRequest(baseURL, apiKey, apiFormat string) (string, string, string, error) {
@@ -154,6 +158,7 @@ func ParseChannelModelCatalog(data []byte, apiFormat string) ([]ChannelModelCata
 			DisplayName:            strings.TrimSpace(item.DisplayName),
 			ModelType:              NormalizeCatalogModelType(item.ModelType),
 			SupportedEndpointTypes: NormalizeCatalogEndpointTypes(item.SupportedEndpointTypes),
+			InputModalities:        NormalizeCatalogInputModalities(item.InputModalities, item.InputModalitiesCamel),
 			DefaultParameters: ChannelModelCatalogDefaultParameters{
 				AspectRatio:     strings.TrimSpace(item.DefaultParameters.AspectRatio),
 				DurationSeconds: strings.TrimSpace(item.DefaultParameters.DurationSeconds),
@@ -170,6 +175,7 @@ func ParseChannelModelCatalog(data []byte, apiFormat string) ([]ChannelModelCata
 			ImageCapabilities: item.ImageCapabilities,
 			VideoCapabilities: item.VideoCapabilities,
 			VideoPricing:      item.VideoPricing,
+			Pricing:           item.Pricing,
 			MediaCapabilities: item.MediaCapabilities,
 		}
 		if version := strings.TrimSpace(item.ImageCapabilitiesVersion); version != "" || len(item.ImageCapabilities) > 0 {

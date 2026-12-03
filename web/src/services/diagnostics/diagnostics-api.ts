@@ -1,6 +1,6 @@
 import { http, ApiError } from "@/services/api/request";
 import type { ClientDiagnosticEvent, ClientDiagnosticCoverage } from "./client-diagnostics";
-import { saveOwnedOrBrowserBlob } from "@/services/desktop-media-save";
+import { saveDiagnosticBundleBlob } from "@/services/desktop-media-save";
 
 export type DiagnosticExportInput = {
     from: string;
@@ -42,13 +42,22 @@ export type DiagnosticDownload = {
     fileName: string;
 };
 
+const DIAGNOSTIC_PREVIEW_TIMEOUT_MS = 60_000;
+const DIAGNOSTIC_EXPORT_TIMEOUT_MS = 120_000;
+
 export function previewDiagnosticBundle(input: DiagnosticExportInput) {
-    return http.post<DiagnosticPreview>("/diagnostics/preview", input);
+    return http.post<DiagnosticPreview>("/diagnostics/preview", input, { timeout: DIAGNOSTIC_PREVIEW_TIMEOUT_MS });
 }
 
 export async function exportDiagnosticBundle(input: DiagnosticExportInput): Promise<DiagnosticDownload> {
     try {
-        const response = await http.raw<Blob>({ method: "post", url: "/diagnostics/export", data: input, responseType: "blob" });
+        const response = await http.raw<Blob>({
+            method: "post",
+            url: "/diagnostics/export",
+            data: input,
+            responseType: "blob",
+            timeout: DIAGNOSTIC_EXPORT_TIMEOUT_MS,
+        });
         return {
             blob: response.data,
             bundleId: readHeader(response.headers, "x-diagnostic-bundle-id") || "",
@@ -91,8 +100,15 @@ async function readErrorBody(data: unknown) {
     return typeof data === "string" ? data : "";
 }
 
-export function downloadDiagnosticBundle(download: DiagnosticDownload) {
-    return saveOwnedOrBrowserBlob(download.fileName, download.blob);
+export async function downloadDiagnosticBundle(
+    download: DiagnosticDownload,
+    onSavedPath?: (savedPath: string) => void,
+) {
+    const outcome = await saveDiagnosticBundleBlob(download.fileName, download.blob);
+    if (outcome.status === "saved") {
+        onSavedPath?.(outcome.savedPath);
+    }
+    return outcome.status;
 }
 
 function readHeader(headers: unknown, name: string) {

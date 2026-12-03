@@ -4,7 +4,6 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { GenerationFailureNotice } from "../src/components/generation/generation-failure-notice";
 import { explainGenerationError, shouldBlockAutomaticRetry } from "../src/lib/generation-error";
 import { isNodeRegenerateBlocked, isTaskRegenerateBlocked } from "../src/lib/task-outcome";
-import { CreationMessageView } from "../src/pages/create/creation-workspace";
 import { selectRetryableImageBatchChildren } from "../src/pages/canvas/canvas-generation-orchestration";
 import { CanvasNodeType, type CanvasNodeData } from "../src/types/canvas";
 import type { GenerationTask } from "../src/services/api/task-center";
@@ -15,22 +14,14 @@ const preparationMessages = [
 ] as const;
 
 function task(error: string, stage = "准备参考素材"): GenerationTask {
-    return { id: "task-reference", type: "canvas_image", status: "failed", errorCode: "provider_unavailable", error, stage, attempts: 1, createdAt: "2026-10-17T10:00:00Z", updatedAt: "2026-10-17T10:00:01Z" };
-}
-
-function creation(error: string, generationStage?: string, generationErrorCode?: string) {
-    return renderToStaticMarkup(<CreationMessageView
-        item={{ id: "message-reference", role: "assistant", mode: "image", content: "", status: "error", error, generationStage, generationErrorCode, createdAt: "2026-10-17T10:00:00Z" }}
-        shotNumber={1} onRetryFailure={() => {}} onCreateVariant={() => {}} onEditUserMessage={() => {}} onContinueCanvas={() => {}} openingCanvas={false}
-    />);
+    return { id: "task-reference", type: "canvas_image", status: "failed", errorCode: "reference_upload_failed", error, stage, attempts: 1, createdAt: "2026-10-17T10:00:00Z", updatedAt: "2026-10-17T10:00:01Z" };
 }
 
 test("local runtime preserves confirmed preparation copy and offers only manual retry", () => {
     for (const [code, message] of preparationMessages) {
-        const structured = { code: "provider_unavailable", message };
+        const structured = { code: "reference_upload_failed", message };
         const explanation = explainGenerationError(structured);
-        expect(explanation.providerCode).toBe(code);
-        expect(explanation.category).toBe("provider_unavailable");
+        expect(explanation.category).toBe("reference_upload_failed");
         expect(explanation.message).toBe(message);
         expect(explanation.retryable).toBe(false);
         expect(explanation.uncertain).toBe(false);
@@ -39,22 +30,21 @@ test("local runtime preserves confirmed preparation copy and offers only manual 
         expect(isTaskRegenerateBlocked(task(message))).toBe(false);
         const notice = renderToStaticMarkup(<GenerationFailureNotice explanation={explanation} onRetry={() => {}} />);
         expect(notice).toContain("重新生成");
-        const html = creation(message, undefined, "provider_unavailable");
-        expect(html).toContain("本次尚未开始生成");
-        expect(html).toContain("重新生成");
-        expect(html).not.toContain("本地资源目录");
-        if (code === "image_reference_upload_failed") expect(html).not.toContain("检查对象存储");
+        expect(notice).toContain("本次尚未开始生成");
+        expect(notice).not.toContain("本地资源目录");
+        if (code === "image_reference_upload_failed") expect(notice).not.toContain("检查对象存储");
     }
 });
 
-test("unknown stage overrides later preparation text in creation and task center", () => {
+test("unknown stage overrides later preparation text in task center", () => {
     for (const [, message] of preparationMessages) {
-        expect(explainGenerationError({ code: "provider_unavailable", message }, { stage: "submission_unknown" }).blockManualRetry).toBe(true);
+        const explanation = explainGenerationError({ code: "reference_upload_failed", message }, { stage: "submission_unknown" });
+        expect(explanation.blockManualRetry).toBe(true);
         expect(isTaskRegenerateBlocked(task(message, "submission_unknown"))).toBe(true);
-        const html = creation(message, "submission_unknown", "provider_unavailable");
-        expect(html).toContain("提交结果尚未确认");
-        expect(html).not.toContain("本次尚未开始生成");
-        expect(html).not.toContain("重新生成");
+        const notice = renderToStaticMarkup(<GenerationFailureNotice explanation={explanation} onRetry={() => {}} />);
+        expect(notice).toContain("提交结果尚未确认");
+        expect(notice).not.toContain("本次尚未开始生成");
+        expect(notice).not.toContain("重新生成");
     }
 });
 
@@ -69,13 +59,14 @@ test("untrusted HTTP echoes and upload short messages do not grant manual retry"
         }
         expect(explainGenerationError({ code, message: "参考图片上传失败" }).blockManualRetry).toBe(true);
     }
+    const shortNotice = renderToStaticMarkup(<GenerationFailureNotice explanation={explainGenerationError("参考图片上传失败")} onRetry={() => {}} />);
     expect(explainGenerationError("参考图片上传失败").blockManualRetry).toBe(true);
-    expect(creation("参考图片上传失败")).not.toContain("重新生成");
+    expect(shortNotice).not.toContain("重新生成");
 });
 
 test("manual canvas and batch retry keep preparation distinct from unknown submission", () => {
     for (const [, message] of preparationMessages) {
-        const node: CanvasNodeData = { id: "prepared", type: CanvasNodeType.Image, title: "镜头", width: 320, height: 180, position: { x: 0, y: 0 }, metadata: { status: "error", generationErrorCode: "provider_unavailable", errorDetails: message } };
+        const node: CanvasNodeData = { id: "prepared", type: CanvasNodeType.Image, title: "镜头", width: 320, height: 180, position: { x: 0, y: 0 }, metadata: { status: "error", generationErrorCode: "reference_upload_failed", errorDetails: message } };
         const unknown = { ...node, id: "unknown", metadata: { ...node.metadata, taskStage: "submission_unknown" } };
         expect(isNodeRegenerateBlocked(node.metadata)).toBe(false);
         expect(isNodeRegenerateBlocked(unknown.metadata)).toBe(true);

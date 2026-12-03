@@ -2,14 +2,18 @@ import { createClientId } from "@/lib/client-id";
 import { getMediaBlob } from "@/services/file-storage";
 import { resolveReferenceMediaDuration } from "@/lib/reference-media-metadata";
 import { getImageBlob } from "@/services/image-storage";
-import { resourceIdFromStorageKey, resourceStorageKey, uploadResourceFile } from "@/services/api/resources";
-import { createGenerationTask, findGenerationTaskByOperation, waitForGenerationTask, type GenerationTask, type CreateTaskInput } from "@/services/api/task-center";
+import { ownedResourceStorageKey, resourceIdFromStorageKey, resourceStorageKey, uploadResourceFile } from "@/services/api/resources";
+import { createGenerationTask, findGenerationTaskByOperation, waitForGenerationTask, type GenerationTask, type GenerationTaskOutput, type CreateTaskInput } from "@/services/api/task-center";
 import { submitGenerationCommand } from "./generation-submission";
 import { modelCapabilityConfigFor } from "@/lib/model-capabilities";
 import { isArkPlanBaseUrl } from "@/lib/seedance-video";
 import { seedreamFamily } from "@/lib/seedream-image";
-import { declaredOrOmniVideoCapability, isBeefTVModelRoute, portraitGenerationError, resolveVideoOperation } from "@/lib/model-selection";
-import { logicalModelIDForConfig, modelOptionName, resolveModelChannel, resolveModelRequestConfig, type AiConfig } from "@/stores/use-config-store";
+import { composeMidjourneyPrompt, isMidjourneyImageModel } from "@/lib/midjourney-image";
+import { declaredOrOmniVideoCapability, isBeefTVModelRoute, resolveVideoOperation } from "@/lib/model-selection";
+import type { PluginInstallation } from "@/lib/plugins/plugin-types";
+import { evaluateProviderExternalAssetCompatibility, parseExternalAssetScheme } from "@/lib/provider-external-assets";
+import { modelOptionName, resolveModelChannel, resolveModelRequestConfig, type AiConfig } from "@/stores/use-config-store";
+import { usePluginStore } from "@/stores/use-plugin-store";
 import type { ReferenceImage } from "@/types/image";
 import type { ReferenceAudio, ReferenceVideo } from "@/types/media";
 import { buildBackendToolRequests, type ResponseFunctionTool, type ResponseInputMessage, type ToolChoice, type ToolResponseResult } from "@/services/api/image";
@@ -17,18 +21,28 @@ import { assertAgentExchangeBudget } from "@/lib/canvas/agent-context-budget";
 import { ApiError } from "@/services/api/request";
 import { isReferenceHTTPSLink, uploadReferenceLinks, type ResolveReferenceLinks, type ReferenceLinkRequest } from "./reference-link-replacement";
 
-export { logicalModelIDForConfig };
-
 export type BackendGenerationMode = "text" | "image" | "video" | "audio";
 
 export type BackendGenerationResult = {
     mode?: BackendGenerationMode;
     images?: Array<{ dataUrl: string; url?: string; storageKey?: string; width?: number; height?: number; bytes?: number; mimeType?: string }>;
-    video?: { dataUrl: string; url?: string; storageKey?: string; previewUrl?: string; width?: number; height?: number; durationMs?: number; bytes?: number; mimeType?: string; lastFrame?: { dataUrl: string; url?: string; storageKey?: string; width?: number; height?: number; bytes?: number; mimeType?: string } };
-    audio?: { dataUrl: string; url?: string; storageKey?: string; durationMs?: number; bytes?: number; mimeType?: string; format?: string };
+    video?: { dataUrl?: string; url?: string; storageKey?: string; resourceId?: string; previewUrl?: string; width?: number; height?: number; durationMs?: number; bytes?: number; mimeType?: string; lastFrame?: { dataUrl: string; url?: string; storageKey?: string; width?: number; height?: number; bytes?: number; mimeType?: string } };
+    audio?: { dataUrl: string; url?: string; storageKey?: string; durationMs?: number; bytes?: number; mimeType?: string; format?: string; stem_type?: string; description?: string; duration?: number; sample_rate?: number; channels?: number };
+    audios?: Array<{ dataUrl: string; url?: string; storageKey?: string; durationMs?: number; bytes?: number; mimeType?: string; format?: string; stem_type?: string; description?: string; duration?: number; sample_rate?: number; channels?: number }>;
     text?: string;
     toolCalls?: Array<{ id: string; type: "function"; function: { name: string; arguments: string }; thoughtSignature?: string }>;
     reasoning?: string;
+    metadata?: {
+        subtitles?: {
+            format?: string;
+            origin_text?: string;
+            originText?: string;
+            translated_text?: string;
+            translatedText?: string;
+            target_lang?: string;
+            targetLang?: string;
+        };
+    };
 };
 
 type BackendGenerationTaskOptions = {
@@ -45,6 +59,8 @@ type BackendGenerationTaskOptions = {
     metadata?: Record<string, unknown>;
     onTaskUpdate?: (task: GenerationTask) => void;
     onTextDelta?: (text: string) => void;
+    useTextEvents?: boolean;
+    timeoutMs?: number;
     resolveReferenceLinks?: ResolveReferenceLinks;
     streamText?: boolean;
     enableThinking?: boolean;
@@ -91,6 +107,8 @@ export async function runBackendGenerationTask(
         metadata,
         onTaskUpdate,
         onTextDelta,
+        useTextEvents,
+        timeoutMs,
         streamText,
         enableThinking,
         clientOperationId,
@@ -105,7 +123,7 @@ export async function runBackendGenerationTask(
     const prepared = await prepareGenerationReferences({ config, mode, referenceImages, referenceVideos, referenceAudios, mask });
     throwIfAborted(signal);
     return createAndWaitGenerationTask(
-        { projectId, mode, prompt, config, referenceImages, referenceVideos, referenceAudios, textHistory, signal, metadata, onTaskUpdate, onTextDelta, streamText, enableThinking, clientOperationId, retryOf, attemptGroupId, resolveReferenceLinks },
+        { projectId, mode, prompt, config, referenceImages, referenceVideos, referenceAudios, textHistory, signal, metadata, onTaskUpdate, onTextDelta, useTextEvents, timeoutMs, streamText, enableThinking, clientOperationId, retryOf, attemptGroupId, resolveReferenceLinks },
         prepared,
         dependencies,
     );
@@ -147,15 +165,13 @@ export function prepareBackendToolGenerationTask(options: BackendToolGenerationO
             imageKeys.add(key);
         }
     }
-    const logicalModelId = logicalModelIDForConfig(options.config);
     const requestConfig = resolveModelRequestConfig(options.config, options.config.model);
-    if (!logicalModelId && !requestConfig.channelId && !requestConfig.interfaceType) throw new Error("当前模型还没选接口格式，请在模型设置里选择");
+    if (!requestConfig.channelId && !requestConfig.interfaceType) throw new Error("当前模型还没选接口格式，请在模型设置里选择");
     const task: CreateTaskInput = {
         type: "canvas_text",
         operation: "text",
         prompt: options.prompt,
         model: options.config.model,
-        ...(logicalModelId ? { logicalModelId } : {}),
         input: {
             mode: "text",
             prompt: options.prompt,
@@ -205,7 +221,17 @@ export async function runBackendGenerationTaskBatch(options: BackendGenerationTa
 }
 
 function generationOperation(options: BackendGenerationTaskOptions) {
-    if (options.mode !== "video") return options.mode;
+    if (options.mode !== "video") {
+        const explicitAudioOp = typeof options.metadata?.audioOperation === "string" ? options.metadata.audioOperation.trim() : "";
+        return options.mode === "audio" && explicitAudioOp ? explicitAudioOp : options.mode;
+    }
+    const explicitVideoOp = typeof options.metadata?.videoOperation === "string" ? options.metadata.videoOperation.trim() : "";
+    if (explicitVideoOp) return explicitVideoOp;
+    const hasExplicitFrame = Boolean(
+        options.metadata?.videoStartFrameNodeId ||
+            options.metadata?.videoEndFrameNodeId ||
+            options.metadata?.videoMiddleFrameNodeId,
+    );
     return resolveVideoOperation(
         {
             textCount: 0,
@@ -216,8 +242,7 @@ function generationOperation(options: BackendGenerationTaskOptions) {
         },
         options.metadata?.videoEditOperation as string | undefined,
         declaredOrOmniVideoCapability(options.config, options.config.model),
-        options.config.model,
-        isBeefTVModelRoute(options.config.model, options.config),
+        { hasExplicitFrame },
     );
 }
 
@@ -226,7 +251,6 @@ export function isGenerationTaskCancelled(error: unknown, signal?: AbortSignal) 
 }
 
 function assertBackendRuntimeConfigured(config: AiConfig) {
-    if (logicalModelIDForConfig(config)) return;
     const requestConfig = resolveModelRequestConfig(config, config.model);
     if (!requestConfig.channelId && !requestConfig.interfaceType) throw new Error("当前模型还没选接口格式，请在模型设置里选择");
 }
@@ -243,14 +267,19 @@ async function prepareGenerationReferences({
     referenceAudios = [],
     mask,
 }: Pick<BackendGenerationTaskOptions, "config" | "mode" | "referenceImages" | "referenceVideos" | "referenceAudios" | "mask">): Promise<PreparedGenerationReferences> {
-    const portraitError = mode === "video" ? portraitGenerationError(config, config.model, config.vquality) : "";
-    if (portraitError) throw new Error(portraitError);
+    const requestConfig = resolveModelRequestConfig(config, config.model);
+    const externalTarget = {
+        interfaceType: requestConfig.interfaceType,
+        model: requestConfig.model,
+        isManagedBeefTV: Boolean(requestConfig.credentialRef) || isBeefTVModelRoute(config.model, config),
+    };
+    const installations = usePluginStore.getState().installations;
     // asset:// 仅视频生成可用；Agent Plan Seedream 与 Seedance 共用 /api/plan/v3，不能按 BaseURL 误判。
     const preferArkAssetUrl = mode === "video" && usesArkVideoAssetReference(config);
-    const preparedImages = await Promise.all(referenceImages.map((image) => prepareBackendImageReference(image, preferArkAssetUrl)));
-    const preparedVideos = await Promise.all(referenceVideos.map(prepareBackendMediaReference));
-    const preparedAudios = await Promise.all(referenceAudios.map(prepareBackendMediaReference));
-    const preparedMask = mask ? await prepareBackendImageReference(mask, false) : undefined;
+    const preparedImages = await Promise.all(referenceImages.map((image) => prepareBackendImageReference(image, preferArkAssetUrl, externalTarget, installations)));
+    const preparedVideos = await Promise.all(referenceVideos.map((video) => prepareBackendMediaReference(video, externalTarget, installations)));
+    const preparedAudios = await Promise.all(referenceAudios.map((audio) => prepareBackendMediaReference(audio, externalTarget, installations)));
+    const preparedMask = mask ? await prepareBackendImageReference(mask, false, externalTarget, installations) : undefined;
     return { referenceImages: preparedImages, referenceVideos: preparedVideos, referenceAudios: preparedAudios, mask: preparedMask };
 }
 
@@ -265,8 +294,15 @@ function usesArkVideoAssetReference(config: AiConfig) {
 
 async function createAndWaitGenerationTask(options: BackendGenerationTaskOptions, prepared: PreparedGenerationReferences, dependencies: GenerationTaskDependencies) {
     const task = await createBackendGenerationTask(options, prepared, dependencies);
-    const { signal, onTaskUpdate, onTextDelta } = options;
-    const completed = await dependencies.waitTask(task.id, { signal, initialTask: task, onTaskUpdate, onTextDelta });
+    const { signal, onTaskUpdate, onTextDelta, useTextEvents, timeoutMs } = options;
+    const completed = await dependencies.waitTask(task.id, {
+        signal,
+        initialTask: task,
+        onTaskUpdate,
+        onTextDelta,
+        ...(useTextEvents !== undefined ? { useTextEvents } : {}),
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    });
     return parseBackendGenerationResult(completed);
 }
 
@@ -294,9 +330,9 @@ async function createBackendGenerationTask(options: BackendGenerationTaskOptions
         const needsURL = (kind: string, index: number, mask = false) => !Array.isArray(required) || required.some((item) => item && typeof item === "object" && item.kind === kind && item.index === index && Boolean(item.mask) === mask);
         groups.forEach((group, kind) => prepared[group].forEach((media, index) => {
             const mediaKind = (["image", "video", "audio"] as const)[kind];
-            if (needsURL(mediaKind, index) && (media.storageKey || !isReferenceHTTPSLink(media.url || ""))) references.push({ key: `${group}:${index}`, label: `${labels[kind]} ${index + 1}`, name: media.name, resourceID: resourceIdFromStorageKey(media.storageKey) || undefined, upload: transport?.[mediaKind] !== "link" });
+            if (needsURL(mediaKind, index) && !parseExternalAssetScheme(media.url) && (media.storageKey || !isReferenceHTTPSLink(media.url || ""))) references.push({ key: `${group}:${index}`, label: `${labels[kind]} ${index + 1}`, name: media.name, resourceID: resourceIdFromStorageKey(media.storageKey) || undefined, upload: transport?.[mediaKind] !== "link" });
         }));
-        if (prepared.mask && needsURL("image", 0, true) && (prepared.mask.storageKey || !isReferenceHTTPSLink(prepared.mask.url || ""))) references.push({ key: "mask:0", label: "遮罩", name: prepared.mask.name, resourceID: resourceIdFromStorageKey(prepared.mask.storageKey) || undefined, upload: transport?.image !== "link" });
+        if (prepared.mask && needsURL("image", 0, true) && !parseExternalAssetScheme(prepared.mask.url) && (prepared.mask.storageKey || !isReferenceHTTPSLink(prepared.mask.url || ""))) references.push({ key: "mask:0", label: "遮罩", name: prepared.mask.name, resourceID: resourceIdFromStorageKey(prepared.mask.storageKey) || undefined, upload: transport?.image !== "link" });
         if (!references.length) throw error;
         const nodeId = options.metadata?.nodeId;
         const target = options.projectId && typeof nodeId === "string" && nodeId ? { projectId: options.projectId, nodeId } : undefined;
@@ -334,20 +370,20 @@ export async function prepareBackendGenerationTask(options: BackendGenerationTas
 
 function backendGenerationTaskInput(options: BackendGenerationTaskOptions, prepared: PreparedGenerationReferences): CreateTaskInput {
     const { projectId, mode, prompt, config, metadata } = options;
-    const videoOperation = generationOperation(options);
-    const logicalModelId = logicalModelIDForConfig(config);
+    const taskOperation = generationOperation(options);
+    const effectivePrompt = mode === "image" && isMidjourneyImageModel(config.model)
+        ? composeMidjourneyPrompt(prompt, config)
+        : prompt;
     return {
         ...(projectId ? { projectId } : {}),
         type: `canvas_${mode}`,
-        operation: mode === "video" ? videoOperation : mode,
+        operation: taskOperation,
         prompt,
         model: config.model,
-        ...(logicalModelId ? { logicalModelId } : {}),
         input: {
             mode,
-            prompt,
+            prompt: effectivePrompt,
             config: backendProviderConfig(config),
-            capabilityOptions: logicalModelId ? logicalCapabilityOptions(config, mode) : undefined,
             textHistory: options.textHistory,
             ...(mode === "text" ? { textOptions: { stream: options.streamText !== false, thinking: options.enableThinking === true } } : {}),
             referenceImages: prepared.referenceImages,
@@ -376,14 +412,34 @@ function generationMetadata(config: AiConfig, metadata?: Record<string, unknown>
     return { ...metadata, providerOptions: { ...existing, [protocol]: { ...defaults, ...namespace } } };
 }
 
-async function prepareBackendMediaReference(media: ReferenceVideo | ReferenceAudio) {
+async function fetchReferenceBlob(url: string, label: string) {
+    const response = await fetch(url);
+    if (!response.ok) {
+        throw new Error(`${label}无法读取（HTTP ${response.status}），请重新上传后再生成`);
+    }
+    return response.blob();
+}
+
+async function prepareBackendMediaReference(
+    media: ReferenceVideo | ReferenceAudio,
+    externalTarget: { interfaceType?: string; model?: string; isManagedBeefTV?: boolean },
+    installations: ReadonlyArray<PluginInstallation>,
+) {
+    const initialUrl = media.url || "";
+    const initialOwnedStorageKey = ownedResourceStorageKey(media.storageKey, initialUrl);
+    if (media.providerAsset && !resourceIdFromStorageKey(initialOwnedStorageKey)) {
+        const compat = evaluateProviderExternalAssetCompatibility(media.providerAsset, externalTarget, installations, media.name);
+        if (!compat.ok) throw new Error(compat.message);
+        return backendMediaReference(media, { url: compat.uri, storageKey: undefined, providerAsset: media.providerAsset });
+    }
     media = await resolveReferenceMediaDuration(media);
-    if (resourceIdFromStorageKey(media.storageKey)) return backendMediaReference(media, { storageKey: media.storageKey });
     const url = media.url || "";
+    const ownedStorageKey = ownedResourceStorageKey(media.storageKey, url);
+    if (resourceIdFromStorageKey(ownedStorageKey)) return backendMediaReference(media, { storageKey: ownedStorageKey });
     if (/^https?:\/\//i.test(url)) return backendMediaReference(media, { url });
     let blob: Blob | null = null;
     if (media.storageKey) blob = await getMediaBlob(media.storageKey);
-    if (!blob && (url.startsWith("blob:") || url.startsWith("data:"))) blob = await (await fetch(url)).blob();
+    if (!blob && (url.startsWith("blob:") || url.startsWith("data:"))) blob = await fetchReferenceBlob(url, "参考媒体");
     if (!blob) throw new Error("参考媒体尚未保存，请重新上传后再生成");
     try {
         const kind: "video" | "audio" | "file" = blob.type.startsWith("video/") ? "video" : blob.type.startsWith("audio/") ? "audio" : "file";
@@ -394,12 +450,23 @@ async function prepareBackendMediaReference(media: ReferenceVideo | ReferenceAud
     }
 }
 
-async function prepareBackendImageReference(image: ReferenceImage, preferArkAssetUrl = false) {
-    if (preferArkAssetUrl && image.arkAssetId) return backendImageReference(image, { url: `asset://${image.arkAssetId}` });
-    if (resourceIdFromStorageKey(image.storageKey)) return backendImageReference(image, { storageKey: image.storageKey });
+async function prepareBackendImageReference(
+    image: ReferenceImage,
+    preferArkAssetUrl = false,
+    externalTarget?: { interfaceType?: string; model?: string; isManagedBeefTV?: boolean },
+    installations: ReadonlyArray<PluginInstallation> = [],
+) {
     const sourceUrl = image.url || image.dataUrl;
+    const ownedStorageKey = ownedResourceStorageKey(image.storageKey, sourceUrl);
+    if (image.providerAsset && !resourceIdFromStorageKey(ownedStorageKey)) {
+        const compat = evaluateProviderExternalAssetCompatibility(image.providerAsset, externalTarget || {}, installations, image.name);
+        if (!compat.ok) throw new Error(compat.message);
+        return backendImageReference(image, { url: compat.uri, storageKey: undefined, providerAsset: image.providerAsset });
+    }
+    if (preferArkAssetUrl && image.arkAssetId) return backendImageReference(image, { url: `asset://${image.arkAssetId}` });
+    if (resourceIdFromStorageKey(ownedStorageKey)) return backendImageReference(image, { storageKey: ownedStorageKey });
     if (/^https?:\/\//i.test(sourceUrl)) return backendImageReference(image, { url: sourceUrl });
-    const blob = image.storageKey ? await getImageBlob(image.storageKey) : sourceUrl ? await (await fetch(sourceUrl)).blob() : null;
+    const blob = image.storageKey ? await getImageBlob(image.storageKey) : sourceUrl ? await fetchReferenceBlob(sourceUrl, "参考图片") : null;
     if (!blob) throw new Error("参考图片尚未保存，请重新上传后再生成");
     try {
         const resource = await uploadResourceFile(blob, "image", { fileName: image.name });
@@ -421,6 +488,7 @@ function backendImageReference(image: ReferenceImage, override: Partial<Referenc
         ...(image.bytes ? { bytes: image.bytes } : {}),
         ...(image.width ? { width: image.width } : {}),
         ...(image.height ? { height: image.height } : {}),
+        ...(override.providerAsset ? { providerAsset: override.providerAsset } : {}),
     };
 }
 
@@ -435,6 +503,7 @@ function backendMediaReference<T extends ReferenceVideo | ReferenceAudio>(media:
         ...("width" in media && media.width ? { width: media.width } : {}),
         ...("height" in media && media.height ? { height: media.height } : {}),
         ...(media.durationMs ? { durationMs: media.durationMs } : {}),
+        ...(override.providerAsset ? { providerAsset: override.providerAsset } : {}),
     } as T;
 }
 
@@ -445,6 +514,8 @@ export function backendProviderConfig(config: AiConfig) {
         size: config.size,
         quality: omittedImageQuality(config.quality, requestConfig),
         transparentBackground: config.transparentBackground,
+        outputFormat: config.outputFormat,
+        imageControls: config.imageControls,
         seedreamMode: config.seedreamMode,
         seedreamMaxImages: config.seedreamMaxImages,
         seedreamOutputFormat: config.seedreamOutputFormat,
@@ -457,16 +528,17 @@ export function backendProviderConfig(config: AiConfig) {
         videoWatermark: config.videoWatermark == null ? undefined : String(config.videoWatermark),
         videoDraft: config.videoDraft == null ? undefined : String(config.videoDraft),
         videoReturnLastFrame: config.videoReturnLastFrame == null ? undefined : String(config.videoReturnLastFrame),
+        videoWebSearch: config.videoWebSearch == null ? undefined : String(config.videoWebSearch),
         videoArkPrivateAssetUpload: config.videoArkPrivateAssetUpload == null ? undefined : String(config.videoArkPrivateAssetUpload),
         audioVoice: config.audioVoice,
         audioFormat: config.audioFormat,
+        audioSampleRate: config.audioSampleRate,
         audioSpeed: config.audioSpeed,
         audioPitch: config.audioPitch,
         audioVolume: config.audioVolume,
         audioInstructions: config.audioInstructions,
         systemPrompt: config.systemPrompt,
     };
-    if (logicalModelIDForConfig(config)) return generationOptions;
     const modelProfile = resolveModelChannel(config, config.model).modelProfiles?.find((item) => item.model === requestConfig.model);
     const hasDeclaredCapability = Boolean(modelProfile?.capabilityConfig || modelProfile?.imageCapabilitiesVersion || modelProfile?.videoCapabilitiesVersion);
     return {
@@ -489,23 +561,6 @@ export function backendProviderConfig(config: AiConfig) {
     };
 }
 
-function logicalCapabilityOptions(config: AiConfig, mode: BackendGenerationMode) {
-    const channel = resolveModelChannel(config, config.model);
-    const spec = channel.modelProfiles?.find((item) => item.model === modelOptionName(config.model))?.logicalCapabilitySpec;
-    const candidates: Record<string, unknown> =
-        mode === "image"
-            ? { size: config.size, quality: omittedImageQuality(config.quality, resolveModelRequestConfig(config, config.model)), transparentBackground: config.transparentBackground === "true", count: Number(config.count) }
-            : mode === "video"
-              ? { size: config.size, videoSeconds: Number(config.videoSeconds), vquality: config.videoDraft === "true" ? "480p" : config.vquality, videoGenerateAudio: config.videoGenerateAudio === "true", videoWatermark: config.videoWatermark === "true" }
-              : mode === "audio"
-                ? { audioVoice: config.audioVoice, audioFormat: config.audioFormat, audioSpeed: Number(config.audioSpeed), audioPitch: Number(config.audioPitch), audioVolume: Number(config.audioVolume) }
-                : {};
-    const filtered = Object.fromEntries(Object.entries(candidates).filter(([key]) => Boolean(spec?.options?.[key])));
-    // 只把前台模型声明过的参数送进能力匹配。未声明的 quality 不能因为画布选了 4K 档位
-    // 而被硬塞进去，否则会报“不支持参数 生成质量”；插件仍从 config.quality 读取档位。
-    return filtered;
-}
-
 function omittedImageQuality(value: string | undefined, request: { model: string; interfaceType?: string }) {
     const normalized = String(value || "")
         .trim()
@@ -514,9 +569,73 @@ function omittedImageQuality(value: string | undefined, request: { model: string
     return normalized === "auto" || normalized === "any" ? undefined : value;
 }
 
+function hasResourceBackedTaskOutputs(outputs?: GenerationTaskOutput[]) {
+    return Boolean(outputs?.some((output) => Boolean(output.resourceId?.trim())));
+}
+
+function mergeTaskOutputResources(result: BackendGenerationResult, outputs?: GenerationTaskOutput[]): BackendGenerationResult {
+    if (!hasResourceBackedTaskOutputs(outputs)) return result;
+    let images = result.images ? [...result.images] : undefined;
+    let video = result.video;
+    let audio = result.audio;
+    let audios = result.audios ? [...result.audios] : undefined;
+    const hasVideoOutput = Boolean(video) || (outputs || []).some((o) => o.mediaType === "video");
+    const audioOutputCount = (outputs || []).filter((o) => o.mediaType === "audio").length;
+    const isMultiAudio = Boolean(audios) || (!hasVideoOutput && audioOutputCount > 1);
+    for (const output of outputs || []) {
+        const resourceId = output.resourceId?.trim();
+        if (!resourceId) continue;
+        const storageKey = resourceStorageKey(resourceId);
+        const index = output.outputIndex ?? 0;
+        if (output.mediaType === "image" && index >= 0) {
+            images ??= [];
+            const existing = images[index];
+            images[index] = {
+                ...existing,
+                dataUrl: existing?.dataUrl || "",
+                storageKey: resourceIdFromStorageKey(existing?.storageKey) ? existing!.storageKey : storageKey,
+            };
+        } else if (output.mediaType === "video" && index === 0) {
+            video = {
+                ...video,
+                dataUrl: video?.dataUrl || "",
+                storageKey: resourceIdFromStorageKey(video?.storageKey) ? video?.storageKey : storageKey,
+            };
+        } else if (output.mediaType === "audio") {
+            if (isMultiAudio && index >= 0) {
+                audios ??= [];
+                const existing = audios[index];
+                audios[index] = {
+                    ...existing,
+                    dataUrl: existing?.dataUrl || "",
+                    storageKey: resourceIdFromStorageKey(existing?.storageKey) ? existing!.storageKey : storageKey,
+                };
+            }
+            if (index === 0 || (hasVideoOutput && index === 1)) {
+                audio = {
+                    ...audio,
+                    dataUrl: audio?.dataUrl || "",
+                    storageKey: resourceIdFromStorageKey(audio?.storageKey) ? audio?.storageKey : storageKey,
+                };
+            }
+        }
+    }
+    return {
+        ...result,
+        ...(images ? { images } : {}),
+        ...(video ? { video } : {}),
+        ...(audio ? { audio } : {}),
+        ...(audios ? { audios } : {}),
+    };
+}
+
 export function parseBackendGenerationResult(task: GenerationTask): BackendGenerationResult {
-    if (!task.resultJson) throw new Error("后端任务没有返回结果");
-    const result = JSON.parse(task.resultJson) as BackendGenerationResult;
-    if (!result || typeof result !== "object") throw new Error("后端任务结果格式错误");
-    return result;
+    const raw = task.resultJson?.trim();
+    if (!raw) {
+        if (!hasResourceBackedTaskOutputs(task.outputs)) throw new Error("后端任务没有返回结果");
+        return mergeTaskOutputResources({}, task.outputs);
+    }
+    const result = JSON.parse(raw) as BackendGenerationResult;
+    if (!result || typeof result !== "object" || Array.isArray(result)) throw new Error("后端任务结果格式错误");
+    return mergeTaskOutputResources(result, task.outputs);
 }

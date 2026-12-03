@@ -1,5 +1,8 @@
 import { buildGenerationConfig } from "@/lib/canvas/canvas-generation-config";
+import { canConvertCanvasVideoDraft, resolveCanvasVideoDraftSeconds } from "@/lib/canvas/canvas-video-draft";
+import { isMidjourneyImageModel, resolveMidjourneyEffectiveSize } from "@/lib/midjourney-image";
 import { normalizeImageValue, normalizeVideoValue, type ImageCapabilityConfig, type VideoCapabilityConfig } from "@/lib/model-capabilities";
+import { mergedImageCapabilityConfig } from "@/lib/model-selection";
 import { estimateGenerationCost, type CostEstimate, type CostEstimateTarget, type GenerationCostEstimate } from "@/services/api/cost-estimate";
 import type { AiConfig } from "@/stores/use-config-store";
 import { CanvasNodeType, type CanvasBatchRow, type CanvasGenerationMode, type CanvasNodeData } from "@/types/canvas";
@@ -51,11 +54,14 @@ export function canvasNodeCostTarget({
         return { modelKey, kind: "audio", parameters: { count: "1" }, text };
     }
     if (mode === "image") {
+        const effectiveSize = isMidjourneyImageModel(modelKey)
+            ? resolveMidjourneyEffectiveSize(prompt, config.size, mergedImageCapabilityConfig(config, modelKey).size.presets) || config.size
+            : config.size;
         return {
             modelKey,
             kind: "image",
             parameters: cleanParameters({
-                size: config.size,
+                size: effectiveSize,
                 quality: config.quality,
                 count: config.count,
                 seedreamMode: config.seedreamMode,
@@ -157,6 +163,28 @@ export function batchTableCostTargets(
             referenceImages: row.inputNodeIds.filter(Boolean).length,
         };
     });
+}
+
+export function draftToFinalCostTarget(
+    node: CanvasNodeData | null | undefined,
+    modelOverride?: string,
+): CostEstimateTarget | null {
+    if (!node || !canConvertCanvasVideoDraft(node)) return null;
+    const modelKey = (modelOverride || node.metadata?.model || "").trim();
+    if (!modelKey) return null;
+    const seconds = resolveCanvasVideoDraftSeconds(node);
+    // 时长未知（如智能时长 -1 且未落 durationMs）时显式传 "0"，避免服务端回退到模型默认 4s/5s 虚报具体金额。
+    return {
+        modelKey,
+        kind: "video",
+        parameters: cleanParameters({
+            vquality: "1080p",
+            seconds: seconds ?? "0",
+            count: "1",
+        }),
+        referenceImages: 0,
+        referenceVideos: 0,
+    };
 }
 
 const BATCH_ESTIMATE_FALLBACK_TEXT = "预计费用：暂时算不出，按所选渠道实际计费";

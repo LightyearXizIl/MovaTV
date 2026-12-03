@@ -37,16 +37,18 @@ func registerVideoSubtitleEraseRoutes(r *gin.RouterGroup, svc videoSubtitleErase
 		ok(c, task)
 	})
 	r.GET("/video-subtitle-erase/capabilities", func(c *gin.Context) {
-		if _, e := currentUser(c, svc); e != nil {
+		user, e := currentUser(c, svc)
+		if e != nil {
 			failService(c, e)
 			return
 		}
-		ok(c, svc.VideoSubtitleEraseCapabilities(c.Request.Context()))
+		ctx := generation.WithCallMeta(c.Request.Context(), generation.CallMeta{UserID: user.ID})
+		ok(c, svc.VideoSubtitleEraseCapabilities(ctx))
 	})
 	for _, path := range []string{"estimate", "tasks"} {
 		action := path
 		r.POST("/video-subtitle-erase/"+action, func(c *gin.Context) {
-			if !requireTrustedDesktopWritePrincipal(c, "视频去字幕只能由当前桌面界面发起") {
+			if !requireTrustedDesktopWritePrincipal(c, "视频智能擦除只能由当前桌面界面发起") {
 				return
 			}
 			user, e := currentUser(c, svc)
@@ -55,13 +57,18 @@ func registerVideoSubtitleEraseRoutes(r *gin.RouterGroup, svc videoSubtitleErase
 				return
 			}
 			policy, available := loadRuntimePolicy(c, svc)
-			if !available || !enforceRateLimit(c, "video-subtitle-erase:"+user.ID, policy.Request.TaskCreatePerMinute, time.Minute) {
+			if !available || !enforcePolicyRateLimit(c, policy, "video-subtitle-erase:"+user.ID, policy.Request.TaskCreatePerMinute, time.Minute) {
 				return
 			}
 			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20)
 			var req generation.SubtitleEraseRequest
 			if e = c.ShouldBindJSON(&req); e != nil {
 				fail(c, http.StatusBadRequest, e)
+				return
+			}
+			capCtx := generation.WithCallMeta(c.Request.Context(), generation.CallMeta{UserID: user.ID})
+			if e = generation.ValidateSmartEraseRequestCapabilities(&req, svc.VideoSubtitleEraseCapabilities(capCtx)); e != nil {
+				failService(c, e)
 				return
 			}
 			if action == "estimate" {

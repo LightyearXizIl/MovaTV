@@ -20,16 +20,41 @@ const (
 
 // Context 是一次操作执行时可用的上下文。Domain 已经绑在当前事务上。
 type Context struct {
-	OperationID string
-	TurnID      string
-	Context     context.Context
-	UserID      string
-	Caller      Caller
-	Domain      Domain
-	// Store、Binder 和 TaskControl 供复用操作记录或任务域的操作使用；业务数据仍走 Domain。
-	Store       *Store
-	Binder      DomainBinder
-	TaskControl TaskController
+	OperationID  string
+	TurnID       string
+	TurnCanvasID string
+	Context      context.Context
+	UserID       string
+	Caller       Caller
+	Domain       Domain
+	// Store、Tx、Binder、TaskControl 和 BusinessGateway 供复用操作记录、任务域或底层工作区接口的操作使用；业务数据仍走 Domain。
+	Store           *Store
+	Tx              *gorm.DB
+	Binder          DomainBinder
+	TaskControl     TaskController
+	BusinessGateway BusinessGateway
+	MediaDeriver    MediaDeriver
+	MediaProcessor  MediaProcessor
+	CanvasUIBridge  *CanvasUIBridge
+	Ecosystem         EcosystemHost
+	WebSearch         WebSearchHost
+	LocalMount        LocalMountHost
+	WorkspaceSettings WorkspaceSettingsHost
+}
+
+// DB returns the active transaction DB when executing inside a write operation,
+// falling back to Store.db for read-only operations so SQLite never deadlocks.
+func (c *Context) DB() *gorm.DB {
+	if c == nil {
+		return nil
+	}
+	if c.Tx != nil {
+		return c.Tx
+	}
+	if c.Store != nil {
+		return c.Store.db
+	}
+	return nil
 }
 
 // Handler 实现一个操作；返回值必须是可 JSON 序列化的业务结果。
@@ -41,6 +66,7 @@ type ReplayProjection func(ctx *Context, params json.RawMessage, stored any) (an
 // Op 是操作的唯一定义，手工 UI、CLI、MCP 与内置助手都由它派生。
 type Op struct {
 	ID                string
+	Category          string
 	Summary           string
 	ReadOnly          bool
 	Scope             Scope
@@ -49,6 +75,9 @@ type Op struct {
 	ProjectReplay     ReplayProjection
 	AssistantCanvas   bool
 	AssistantProposal bool
+	AssistantOnly     bool
+	FullAccessOnly    bool
+	NoTurnCanvas      bool
 	ExternalOnly      bool
 	SubmitsGeneration bool // 执行一次会创建付费生成任务。
 	ReplaySafe        bool
@@ -58,6 +87,7 @@ type Op struct {
 // Descriptor 是给客户端做能力发现用的稳定描述。
 type Descriptor struct {
 	ID                string          `json:"id"`
+	Category          string          `json:"category,omitempty"`
 	Summary           string          `json:"summary"`
 	ReadOnly          bool            `json:"readOnly"`
 	Scope             Scope           `json:"scope"`
@@ -65,17 +95,82 @@ type Descriptor struct {
 	AssistantModes    []string        `json:"assistantModes"`
 	Replay            string          `json:"replay"`
 	SubmitsGeneration bool            `json:"submitsGeneration,omitempty"`
+	NoTurnCanvas      bool            `json:"noTurnCanvas,omitempty"`
 }
 
 // Registry 持有全部操作定义；写操作必须在事务里执行，保证与操作记录同提交。
 type Registry struct {
-	binder DomainBinder
-	store  *Store
-	ops    map[string]*Op
+	binder          DomainBinder
+	store           *Store
+	ops             map[string]*Op
+	businessGateway BusinessGateway
+	mediaDeriver    MediaDeriver
+	mediaProcessor  MediaProcessor
+	canvasUIBridge  *CanvasUIBridge
+	ecosystem         EcosystemHost
+	webSearch         WebSearchHost
+	localMount        LocalMountHost
+	workspaceSettings WorkspaceSettingsHost
 }
 
 func NewRegistry(binder DomainBinder, store *Store) *Registry {
 	return &Registry{binder: binder, store: store, ops: map[string]*Op{}}
+}
+
+func (r *Registry) SetBusinessGateway(gateway BusinessGateway) {
+	if r != nil {
+		r.businessGateway = gateway
+	}
+}
+
+func (r *Registry) SetMediaDeriver(deriver MediaDeriver) {
+	if r != nil {
+		r.mediaDeriver = deriver
+	}
+}
+
+func (r *Registry) SetMediaProcessor(processor MediaProcessor) {
+	if r != nil {
+		r.mediaProcessor = processor
+	}
+}
+
+func (r *Registry) SetCanvasUIBridge(bridge *CanvasUIBridge) {
+	if r != nil {
+		r.canvasUIBridge = bridge
+	}
+}
+
+func (r *Registry) SetEcosystemHost(host EcosystemHost) {
+	if r != nil {
+		r.ecosystem = host
+	}
+}
+
+func (r *Registry) SetWebSearchHost(host WebSearchHost) {
+	if r != nil {
+		r.webSearch = host
+	}
+}
+
+func (r *Registry) SetLocalMountHost(host LocalMountHost) {
+	if r != nil {
+		r.localMount = host
+	}
+}
+
+func (r *Registry) SetWorkspaceSettingsHost(host WorkspaceSettingsHost) {
+	if r != nil {
+		r.workspaceSettings = host
+	}
+}
+
+// PublishCanvasRevision 在事务提交后通知当前订阅该画布的 SSE 流。
+func (r *Registry) PublishCanvasRevision(userID, canvasID string, revision int64) {
+	if r == nil || r.canvasUIBridge == nil {
+		return
+	}
+	r.canvasUIBridge.PublishRevision(userID, canvasID, revision)
 }
 
 func (r *Registry) Register(op Op) {
@@ -95,6 +190,9 @@ func (r *Registry) List(caller Caller) []Descriptor {
 	}
 	out := make([]Descriptor, 0, len(r.ops))
 	for _, op := range r.ops {
+		if op.AssistantOnly && caller.Kind != CallerAssistant {
+			continue
+		}
 		if caller.ReadOnly && !op.ReadOnly {
 			continue
 		}
@@ -126,12 +224,19 @@ func (op *Op) Descriptor() Descriptor {
 	if (op.ReadOnly || op.ReplaySafe) && !op.ReplayUnsafe {
 		replay = "safe"
 	}
-	return Descriptor{ID: op.ID, Summary: op.Summary, ReadOnly: op.ReadOnly, Scope: op.Scope, Params: op.writeAwareParams(), AssistantModes: op.assistantModes(), Replay: replay, SubmitsGeneration: op.SubmitsGeneration}
+	category := strings.TrimSpace(op.Category)
+	if category == "" {
+		category = CategoryForOp(op.ID)
+	}
+	return Descriptor{ID: op.ID, Category: category, Summary: op.Summary, ReadOnly: op.ReadOnly, Scope: op.Scope, Params: op.writeAwareParams(), AssistantModes: op.assistantModes(), Replay: replay, SubmitsGeneration: op.SubmitsGeneration, NoTurnCanvas: op.NoTurnCanvas}
 }
 
 func (op *Op) assistantModes() []string {
 	if op.ExternalOnly {
 		return []string{}
+	}
+	if op.FullAccessOnly {
+		return []string{"full-access"}
 	}
 	modes := []string{}
 	if op.Scope != ScopeConversation {
@@ -208,6 +313,9 @@ func (r *Registry) Execute(req Request) (Result, error) {
 	if op.ExternalOnly && caller.Kind == CallerAssistant {
 		return Result{}, PermissionDenied("scope_denied", "本轮助手权限不允许该操作")
 	}
+	if op.AssistantOnly && caller.Kind != CallerAssistant {
+		return Result{}, PermissionDenied("scope_denied", "该操作仅供内置助手使用")
+	}
 	if caller.ReadOnly && !op.ReadOnly {
 		return Result{}, newError(CodeReadOnly, "read_only_client", "该客户端为只读模式，不能执行写操作: "+op.ID, nil)
 	}
@@ -261,15 +369,26 @@ func (r *Registry) Execute(req Request) (Result, error) {
 			// Binding also reads an asset. Authorize before opening the write
 			// transaction: project membership uses the shared SQLite connection.
 			var asset struct {
-				AssetID string `json:"assetId"`
+				AssetID         string `json:"assetId"`
+				ExternalAssetID string `json:"externalAssetId"`
 			}
 			if err := json.Unmarshal(params, &asset); err != nil {
 				return Result{}, InvalidArg("invalid_params", "参数必须是 JSON 对象")
 			}
-			readParams, _ := json.Marshal(map[string]string{"assetId": asset.AssetID})
-			read := assetGetOperation()
-			if err := caller.Scope.Allows(&read, readParams); err != nil {
-				return Result{}, err
+			if strings.TrimSpace(asset.ExternalAssetID) != "" && strings.TrimSpace(asset.AssetID) == "" {
+				resolver, ok := caller.Scope.(ExternalAssetResolver)
+				if !ok || resolver == nil {
+					return Result{}, PermissionDenied("external_asset_not_authorized", "这个外部素材未在本次对话中验证，请先由用户在界面 @ 引用后再绑定")
+				}
+				if _, found := resolver.ExternalAsset(asset.ExternalAssetID); !found {
+					return Result{}, PermissionDenied("external_asset_not_authorized", "这个外部素材未在本次对话中验证或标识无效，请由用户在界面重新 @ 引用后再绑定")
+				}
+			} else {
+				readParams, _ := json.Marshal(map[string]string{"assetId": asset.AssetID})
+				read := assetGetOperation()
+				if err := caller.Scope.Allows(&read, readParams); err != nil {
+					return Result{}, err
+				}
 			}
 		}
 	}
@@ -292,12 +411,18 @@ func (r *Registry) Execute(req Request) (Result, error) {
 	}
 	if !op.ReadOnly {
 		_ = json.Unmarshal(params, &target)
-		if strings.TrimSpace(req.TurnID) != "" && strings.TrimSpace(target.CanvasID) == "" {
+		requiresTurnCanvas := op.Scope == ScopeCanvas && !op.NoTurnCanvas && op.ID != "skill.script.run"
+		if strings.TrimSpace(req.TurnID) != "" && requiresTurnCanvas && strings.TrimSpace(target.CanvasID) == "" {
 			return Result{}, InvalidArg("missing_turn_canvas", "助手写入必须指定当前画布")
 		}
 	}
+	turnCanvasID := target.CanvasID
+	if op.NoTurnCanvas {
+		turnCanvasID = ""
+	}
 	var beforeCanvasRaw []byte
 	var pendingWrite *ExternalCanvasWrite
+	var externalCanvasSummary *CanvasWriteSummary
 	var activeDomain Domain
 	runReq := RunRequest{
 		UserID:               req.UserID,
@@ -306,7 +431,7 @@ func (r *Registry) Execute(req Request) (Result, error) {
 		PayloadHash:          canonicalHash,
 		AlternatePayloadHash: alternateHash,
 		TurnID:               req.TurnID,
-		CanvasID:             target.CanvasID,
+		CanvasID:             turnCanvasID,
 		CallerKind:           string(caller.Kind),
 		ClientID:             strings.TrimSpace(caller.ClientID),
 		ClientLabel:          caller.EffectiveClientLabel(),
@@ -324,14 +449,14 @@ func (r *Registry) Execute(req Request) (Result, error) {
 			return opErr
 		},
 	}
-	outcome, err := r.store.RunDomain(runCtx, runReq, r.binder, func(domain Domain) ([]byte, error) {
+	outcome, err := r.store.runDomainInTx(runCtx, runReq, r.binder, func(tx *gorm.DB, domain Domain) ([]byte, error) {
 		activeDomain = domain
 		// 撤销外部写入本身是回退动作，不能再记成一次新的外部写入。
 		trackCanvasWrite := !op.ReadOnly && op.ID != "skill.script.run" && op.ID != "canvas.external.write.undo" && strings.TrimSpace(target.CanvasID) != ""
 		if trackCanvasWrite {
 			beforeCanvasRaw, _ = domain.UserCanvasProject(req.UserID, target.CanvasID)
 		}
-		execCtx := &Context{Context: runCtx, UserID: req.UserID, Caller: caller, Domain: domain, OperationID: opID, TurnID: req.TurnID, Store: r.store, Binder: r.binder}
+		execCtx := &Context{Context: runCtx, UserID: req.UserID, Caller: caller, Domain: domain, OperationID: opID, TurnID: req.TurnID, TurnCanvasID: req.TurnCanvasID, Store: r.store, Tx: tx, Binder: r.binder, BusinessGateway: r.businessGateway, MediaDeriver: r.mediaDeriver, MediaProcessor: r.mediaProcessor, CanvasUIBridge: r.canvasUIBridge, Ecosystem: r.ecosystem, WebSearch: r.webSearch, LocalMount: r.localMount, WorkspaceSettings: r.workspaceSettings}
 		if controller, ok := r.binder.(TaskController); ok {
 			execCtx.TaskControl = controller
 		}
@@ -346,6 +471,9 @@ func (r *Registry) Execute(req Request) (Result, error) {
 						if write, changed := BuildCanvasCreateWriteRecord(opID, createdID, req.TurnID, caller, afterCanvasRaw); changed {
 							pendingWrite = write
 						}
+						if caller.Kind == CallerExternal {
+							externalCanvasSummary = buildCanvasWriteSummary(createdID, afterCanvasRaw)
+						}
 					}
 				}
 			}
@@ -353,6 +481,30 @@ func (r *Registry) Execute(req Request) (Result, error) {
 			if afterCanvasRaw, afterErr := domain.UserCanvasProject(req.UserID, target.CanvasID); afterErr == nil {
 				if write, changed := BuildCanvasWriteRecord(opID, op.ID, target.CanvasID, req.TurnID, caller, beforeCanvasRaw, afterCanvasRaw); changed {
 					pendingWrite = write
+				}
+				if caller.Kind == CallerExternal && strings.HasPrefix(op.ID, "canvas.") {
+					externalCanvasSummary = buildCanvasWriteSummary(target.CanvasID, afterCanvasRaw)
+				}
+			}
+		} else if caller.Kind == CallerExternal && op.ID == "canvas.external.write.undo" {
+			undoCanvasID := strings.TrimSpace(target.CanvasID)
+			if undoCanvasID == "" {
+				switch res := value.(type) {
+				case *ExternalCanvasWriteUndoResult:
+					if res != nil {
+						undoCanvasID = strings.TrimSpace(res.CanvasID)
+					}
+				case ExternalCanvasWriteUndoResult:
+					undoCanvasID = strings.TrimSpace(res.CanvasID)
+				case map[string]any:
+					if id, _ := res["canvasId"].(string); strings.TrimSpace(id) != "" {
+						undoCanvasID = strings.TrimSpace(id)
+					}
+				}
+			}
+			if undoCanvasID != "" {
+				if afterCanvasRaw, afterErr := domain.UserCanvasProject(req.UserID, undoCanvasID); afterErr == nil {
+					externalCanvasSummary = buildCanvasWriteSummary(undoCanvasID, afterCanvasRaw)
 				}
 			}
 		}
@@ -392,13 +544,44 @@ func (r *Registry) Execute(req Request) (Result, error) {
 			}
 		}
 	}
+	rev := revisionFromResult(decoded)
+	if !op.ReadOnly && !outcome.Replayed && r.canvasUIBridge != nil {
+		notifyCanvasID := strings.TrimSpace(target.CanvasID)
+		notifyRev := rev
+		if pendingWrite != nil {
+			if notifyCanvasID == "" {
+				notifyCanvasID = strings.TrimSpace(pendingWrite.CanvasID)
+			}
+			if notifyRev <= 0 {
+				notifyRev = pendingWrite.RevisionAfter
+			}
+		}
+		if notifyCanvasID == "" {
+			if resMap, ok := decoded.(map[string]any); ok {
+				if id, ok := resMap["canvasId"].(string); ok {
+					notifyCanvasID = strings.TrimSpace(id)
+				}
+			}
+		}
+		if notifyCanvasID != "" && notifyRev > 0 {
+			r.canvasUIBridge.PublishRevision(req.UserID, notifyCanvasID, notifyRev)
+			if activity, ok := buildWriteAgentActivity(op.ID, notifyCanvasID, req.TurnID, caller, pendingWrite, params, notifyRev); ok {
+				r.canvasUIBridge.PublishActivity(req.UserID, notifyCanvasID, activity)
+			}
+		}
+	} else if op.ReadOnly && r.canvasUIBridge != nil {
+		if activity, ok := buildReadAgentActivity(op.ID, req.TurnID, caller, params); ok {
+			r.canvasUIBridge.PublishActivity(req.UserID, activity.CanvasID, activity)
+		}
+	}
 	return Result{
-		Op:       op.ID,
-		OpID:     opID,
-		Replayed: outcome.Replayed,
-		Result:   decoded,
-		Revision: revisionFromResult(decoded),
-		Caller:   caller.Kind,
+		Op:            op.ID,
+		OpID:          opID,
+		Replayed:      outcome.Replayed,
+		Result:        decoded,
+		Revision:      rev,
+		Caller:        caller.Kind,
+		CanvasSummary: externalCanvasSummary,
 	}, nil
 }
 

@@ -11,6 +11,20 @@ type ModelCapabilityConfig struct {
 	Text    *TextCapabilityConfig  `json:"text,omitempty"`
 	Image   *ImageCapabilityConfig `json:"image,omitempty"`
 	Video   *VideoCapabilityConfig `json:"video,omitempty"`
+	Audio   *AudioCapabilityConfig `json:"audio,omitempty"`
+}
+
+type AudioCapabilityConfig struct {
+	Operations           []string `json:"operations,omitempty"`
+	Voices               []string `json:"voices,omitempty"`
+	DefaultVoice         string   `json:"defaultVoice,omitempty"`
+	Formats              []string `json:"formats,omitempty"`
+	DefaultFormat        string   `json:"defaultFormat,omitempty"`
+	SpeedMin             float64  `json:"speedMin,omitempty"`
+	SpeedMax             float64  `json:"speedMax,omitempty"`
+	SupportsPitch        bool     `json:"supportsPitch,omitempty"`
+	SupportsVolume       bool     `json:"supportsVolume,omitempty"`
+	SupportsInstructions bool     `json:"supportsInstructions,omitempty"`
 }
 
 type TextCapabilityConfig struct {
@@ -27,19 +41,34 @@ type TextReferenceConfig struct {
 	MaxImageBytes  int64 `json:"maxImageBytes"`
 	MaxVideos      int   `json:"maxVideos"`
 	MaxVideoBytes  int64 `json:"maxVideoBytes"`
+	MaxAudios      int   `json:"maxAudios,omitempty"`
+	MaxAudioBytes  int64 `json:"maxAudioBytes,omitempty"`
+}
+
+type ImageControlSpec struct {
+	Type        string         `json:"type,omitempty"`
+	Enum        []any          `json:"enum,omitempty"`
+	Min         *float64       `json:"min,omitempty"`
+	Max         *float64       `json:"max,omitempty"`
+	Step        *float64       `json:"step,omitempty"`
+	MaxChars    int            `json:"max_chars,omitempty"`
+	Default     any            `json:"default,omitempty"`
+	Required    bool           `json:"required,omitempty"`
+	VisibleWhen map[string]any `json:"visible_when,omitempty"`
 }
 
 type ImageCapabilityConfig struct {
-	References            ImageReferenceConfig `json:"references"`
-	Size                  ImageSizeConfig      `json:"size"`
-	Quality               ImageQualityConfig   `json:"quality"`
-	TransparentBackground VideoBooleanConfig   `json:"transparentBackground"`
-	SequentialGeneration  VideoBooleanConfig   `json:"sequentialGeneration"`
-	ResponseFormat        ImageResponseFormat  `json:"responseFormat"`
-	OutputFormat          ParameterSupport     `json:"outputFormat"`
-	MaxOutputs            int                  `json:"maxOutputs"`
-	GenerationOutputs     []int                `json:"generationOutputs,omitempty"`
-	FixedOutputs          int                  `json:"fixedOutputs,omitempty"`
+	References            ImageReferenceConfig        `json:"references"`
+	Size                  ImageSizeConfig             `json:"size"`
+	Quality               ImageQualityConfig          `json:"quality"`
+	TransparentBackground VideoBooleanConfig          `json:"transparentBackground"`
+	SequentialGeneration  VideoBooleanConfig          `json:"sequentialGeneration"`
+	ResponseFormat        ImageResponseFormat         `json:"responseFormat"`
+	OutputFormat          ParameterSupport            `json:"outputFormat"`
+	Controls              map[string]ImageControlSpec `json:"controls,omitempty"`
+	MaxOutputs            int                         `json:"maxOutputs"`
+	GenerationOutputs     []int                       `json:"generationOutputs,omitempty"`
+	FixedOutputs          int                         `json:"fixedOutputs,omitempty"`
 }
 
 type ImageReferenceConfig struct {
@@ -72,7 +101,9 @@ type ImageQualityConfig struct {
 }
 
 type ParameterSupport struct {
-	Supported bool `json:"supported"`
+	Supported bool     `json:"supported"`
+	Values    []string `json:"values,omitempty"`
+	Default   string   `json:"default,omitempty"`
 }
 
 // ImageResponseFormat 是图片接口 response_format 的开关与取值。
@@ -90,6 +121,19 @@ const (
 	ImageResponseFormatURL = "url"
 )
 
+type VideoGenerationControlsCapability struct {
+	Seed                 *bool    `json:"seed,omitempty"`
+	PromptExpansionModes []string `json:"promptExpansionModes,omitempty"`
+	DamageLevels         []string `json:"damageLevels,omitempty"`
+}
+
+func (c *VideoGenerationControlsCapability) HasAny() bool {
+	if c == nil {
+		return false
+	}
+	return (c.Seed != nil && *c.Seed) || len(c.PromptExpansionModes) > 0 || len(c.DamageLevels) > 0
+}
+
 type VideoCapabilityConfig struct {
 	References          VideoReferenceConfig                `json:"references"`
 	OperationReferences map[string]VideoOperationReferences `json:"operationReferences,omitempty"`
@@ -103,10 +147,14 @@ type VideoCapabilityConfig struct {
 	Watermark           VideoBooleanConfig                  `json:"watermark"`
 	Draft               VideoBooleanConfig                  `json:"draft"`
 	ReturnLastFrame     VideoBooleanConfig                  `json:"returnLastFrame"`
+	WebSearch           VideoBooleanConfig                  `json:"webSearch,omitempty"`
 	Operations          []string                            `json:"operations"`
 	DefaultOperation    string                              `json:"defaultOperation"`
 	TaskTypeConstraints bool                                `json:"taskTypeConstraints,omitempty"`
 	MiddleFrame         *bool                               `json:"middleFrame,omitempty"`
+	ReferenceOrder      *bool                               `json:"referenceOrder,omitempty"`
+	PreferReferenceMode *bool                               `json:"preferReferenceMode,omitempty"`
+	Controls            *VideoGenerationControlsCapability  `json:"controls,omitempty"`
 }
 
 // Nil inherits the model-wide count; a declared zero forbids that media kind.
@@ -252,29 +300,10 @@ type PublicChannelModel struct {
 	// Pricing is the managed channel's published price row; other channels have none.
 	Pricing            *pricing.Table          `json:"pricing,omitempty"`
 	AudioOptions       *AudioGenerationOptions `json:"audioOptions,omitempty"`
+	DirectorGuidance   *DirectorGuidance       `json:"directorGuidance,omitempty"`
 	Available          bool                    `json:"available"`
 	CapabilityDeclared *bool                   `json:"-"`
 	ManagedBeefTV      *bool                   `json:"-"`
-}
-
-type ChannelModelRequest struct {
-	ModelKey         string                       `json:"modelKey"`
-	ProviderModelKey string                       `json:"providerModelKey"`
-	DisplayName      string                       `json:"displayName"`
-	Icon             string                       `json:"icon"`
-	Capability       string                       `json:"capability"`
-	Protocol         string                       `json:"protocol"`
-	Enabled          *bool                        `json:"enabled"`
-	CapabilityConfig *ModelCapabilityConfig       `json:"capabilityConfig"`
-	Variants         []ChannelModelVariantRequest `json:"variants"`
-}
-
-type ChannelModelVariantRequest struct {
-	Selector         map[string]string `json:"selector"`
-	Resolution       string            `json:"resolution"`
-	VideoSeconds     int               `json:"videoSeconds"`
-	ProviderModelKey string            `json:"providerModelKey"`
-	Enabled          *bool             `json:"enabled"`
 }
 
 type ChannelModelCatalogOption struct {

@@ -17,6 +17,7 @@ import (
 	"infinite-canvas/backend/internal/canvas"
 	"infinite-canvas/backend/internal/operations"
 	"infinite-canvas/backend/internal/skills"
+	"infinite-canvas/backend/internal/supporttrace"
 	httptransport "infinite-canvas/backend/internal/transport/http"
 )
 
@@ -62,7 +63,7 @@ func RegisterAgentOpsRoutes(r gin.IRouter, svc agentOpsService, store *agentops.
 			return
 		}
 		caller = withRequestScope(caller, scope)
-		ok(c, gin.H{"ops": registry.List(caller), "readOnly": caller.ReadOnly, "client": clientLabel, "caller": caller.Kind, "approvalMode": caller.EffectiveApprovalMode()})
+		ok(c, gin.H{"ops": registry.List(caller), "namespaces": operations.DefaultNamespaces(), "readOnly": caller.ReadOnly, "client": clientLabel, "caller": caller.Kind, "approvalMode": caller.EffectiveApprovalMode()})
 	})
 
 	r.POST("/ops/clients", func(c *gin.Context) {
@@ -165,6 +166,7 @@ func RegisterAgentOpsRoutes(r gin.IRouter, svc agentOpsService, store *agentops.
 		result, execErr := svc.ApproveGenerationOrder(user.ID, c.Param("proposalId"), approvedBy)
 		if execErr != nil {
 			opErr := agentops.AsError(execErr)
+			setSupportTraceReason(c, opErr.Reason)
 			c.JSON(agentops.HTTPStatus(opErr.Code), gin.H{
 				"code": agentops.HTTPStatus(opErr.Code), "reason": opErr.Reason, "msg": opErr.Message,
 				"details": opErr.Details,
@@ -240,10 +242,21 @@ func RegisterAgentOpsRoutes(r gin.IRouter, svc agentOpsService, store *agentops.
 			})
 			return
 		}
+		if result != nil && result.Undone && result.CanvasID != "" && result.Revision > 0 {
+			registry.PublishCanvasRevision(user.ID, result.CanvasID, result.Revision)
+		}
 		ok(c, result)
 	})
 
 	r.POST("/ops/:op", func(c *gin.Context) {
+		if event := activityFor(c); event != nil {
+			if desc, ok := registry.Descriptor(c.Param("op")); ok {
+				event.call.Tool = desc.ID
+				if desc.SubmitsGeneration || desc.ID == "media.review" {
+					event.call.Billing = "unknown"
+				}
+			}
+		}
 		// 本机入口：只接受 loopback 来源，避免被浏览器跨站或外部主机调用。
 		if !isLoopbackRequest(c.Request) {
 			fail(c, http.StatusForbidden, app.BadAuthRequest("操作层只接受本机请求"))
@@ -290,13 +303,28 @@ func RegisterAgentOpsRoutes(r gin.IRouter, svc agentOpsService, store *agentops.
 			return
 		}
 		caller = withRequestScope(caller, scope)
+		turnCanvasID := ""
+		if scope != nil {
+			turnCanvasID = strings.TrimSpace(scope.CanvasID)
+		}
 		result, execErr := registry.Execute(agentops.Request{
 			Context: c.Request.Context(),
 			OpID:    req.OpID, Op: c.Param("op"), UserID: user.ID, Caller: caller, Params: req.Params,
-			TurnID: turnID,
+			TurnID: turnID, TurnCanvasID: turnCanvasID,
 		})
 		if execErr != nil {
 			opErr := agentops.AsError(execErr)
+			setSupportTraceReason(c, opErr.Reason)
+			if tracer, ok := svc.(interface{ SupportTrace() *supporttrace.Recorder }); ok && tracer.SupportTrace() != nil {
+				tracer.SupportTrace().Event(c.Request.Context(), "ops.execute", supporttrace.Fields{
+					UserID:      user.ID,
+					RequestID:   RequestID(c),
+					CanvasID:    turnCanvasID,
+					TurnID:      turnID,
+					OperationID: req.OpID,
+					Reason:      opErr.Reason,
+				})
+			}
 			c.JSON(agentops.HTTPStatus(opErr.Code), gin.H{
 				"code": agentops.HTTPStatus(opErr.Code), "reason": opErr.Reason, "msg": opErr.Message,
 				"details": opErr.Details,

@@ -60,11 +60,7 @@ func (s *Service) assistantTurnsOrInit() *assistantturns.Service {
 }
 
 func (s *Service) BeginAssistantTurn(userID, canvasID, turnID string, input AssistantTurnInput) (int64, error) {
-	revision, err := s.assistantTurnsOrInit().Begin(userID, canvasID, turnID, input)
-	if err == nil {
-		s.SupportTrace().Event(context.Background(), "assistant.turn", supporttrace.Fields{UserID: userID, CanvasID: canvasID, TurnID: turnID, Reason: "turn_opened"})
-	}
-	return revision, err
+	return s.assistantTurnsOrInit().Begin(userID, canvasID, turnID, input)
 }
 
 func (s *Service) FinalizeAssistantTurn(turnID string) error {
@@ -96,24 +92,8 @@ func (s *Service) VerifyOpenAssistantTurnInTx(tx *gorm.DB, userID, turnID, canva
 	return err
 }
 
-func canvasAssociatedReferences(raw json.RawMessage) ([]string, []string) {
-	return assistantturns.AssociatedReferences(raw)
-}
-
 func assistantDocRevision(doc map[string]any) int64 {
 	return assistantturns.DocumentRevision(doc)
-}
-
-func assistantTurnMatchesChange(before, after map[string]any, change *AssistantTurnChange) bool {
-	return assistantturns.MatchesChange(before, after, change)
-}
-
-func (s *Service) assistantTurnChangeFromReceipts(record assistantTurnRecord) (*AssistantTurnChange, error) {
-	return s.assistantTurnsOrInit().ChangeFromReceipts(record)
-}
-
-func (s *Service) loadAssistantTurn(turnID string) (assistantTurnRecord, error) {
-	return s.assistantTurnsOrInit().Load(turnID)
 }
 
 type assistantCanvasFactory struct{ service *Service }

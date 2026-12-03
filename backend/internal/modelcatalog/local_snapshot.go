@@ -5,7 +5,9 @@ import (
 	"strings"
 
 	"infinite-canvas/backend/internal/model"
+	"infinite-canvas/backend/internal/outbound"
 	"infinite-canvas/backend/internal/pricing"
+	"infinite-canvas/backend/internal/protocol"
 	"infinite-canvas/backend/internal/providerpreset"
 )
 
@@ -22,21 +24,38 @@ type LocalChannelModel struct {
 	CapabilityConfig         any
 	ImageCapabilitiesVersion *string
 	VideoCapabilitiesVersion *string
+	MediaCapabilitiesVersion *string
 	VideoPricing             json.RawMessage
 	Pricing                  json.RawMessage
 }
 
+func (item LocalChannelModel) HasVersionedCapability(capability string) bool {
+	if strings.TrimSpace(capability) == "audio" {
+		return item.MediaCapabilitiesVersion != nil && strings.TrimSpace(*item.MediaCapabilitiesVersion) != ""
+	}
+	section, ok := item.CapabilityConfig.(map[string]any)
+	if !ok {
+		return false
+	}
+	switch strings.TrimSpace(capability) {
+	case "image":
+		return section["image"] != nil && item.ImageCapabilitiesVersion != nil && strings.TrimSpace(*item.ImageCapabilitiesVersion) != ""
+	case "video":
+		return section["video"] != nil && item.VideoCapabilitiesVersion != nil && strings.TrimSpace(*item.VideoCapabilitiesVersion) != ""
+	default:
+		return false
+	}
+}
+
 func (item LocalChannelModel) HasDeclaredCapability() bool {
+	if item.HasVersionedCapability(item.Capability) {
+		return true
+	}
 	section, ok := item.CapabilityConfig.(map[string]any)
 	if !ok || section[item.Capability] == nil {
 		return false
 	}
-	version := item.ImageCapabilitiesVersion
-	if item.Capability == "video" {
-		version = item.VideoCapabilitiesVersion
-	}
-	return (version != nil && strings.TrimSpace(*version) != "") ||
-		strings.TrimSpace(item.ChannelScope) == "system" ||
+	return strings.TrimSpace(item.ChannelScope) == "system" ||
 		strings.TrimSpace(item.CapabilitySource) == "user"
 }
 
@@ -49,6 +68,7 @@ func ParseLocalChannelModels(body []byte) []LocalChannelModel {
 			ID            string   `json:"id"`
 			Scope         string   `json:"scope"`
 			BaseURL       string   `json:"baseUrl"`
+			InterfaceType string   `json:"interfaceType"`
 			Enabled       *bool    `json:"enabled"`
 			Models        []string `json:"models"`
 			ModelProfiles []struct {
@@ -60,6 +80,7 @@ func ParseLocalChannelModels(body []byte) []LocalChannelModel {
 				CapabilityConfig         json.RawMessage `json:"capabilityConfig"`
 				ImageCapabilitiesVersion *string         `json:"imageCapabilitiesVersion"`
 				VideoCapabilitiesVersion *string         `json:"videoCapabilitiesVersion"`
+				MediaCapabilitiesVersion *string         `json:"mediaCapabilitiesVersion"`
 				VideoPricing             json.RawMessage `json:"videoPricing"`
 				Pricing                  json.RawMessage `json:"pricing"`
 			} `json:"modelProfiles"`
@@ -75,17 +96,23 @@ func ParseLocalChannelModels(body []byte) []LocalChannelModel {
 		}
 		enabled := channel.Enabled == nil || *channel.Enabled
 		scope := strings.TrimSpace(channel.Scope)
+		channelProtocol := strings.TrimSpace(channel.InterfaceType)
 		profiles := map[string]LocalChannelModel{}
 		for _, profile := range channel.ModelProfiles {
+			proto := strings.TrimSpace(profile.Protocol)
+			if proto == "" {
+				proto = channelProtocol
+			}
 			item := LocalChannelModel{
 				ChannelID: channel.ID, ChannelScope: scope, BaseURL: channel.BaseURL, Enabled: enabled,
 				Model: profile.Model, DisplayName: strings.TrimSpace(profile.DisplayName),
-				Capability: profile.Capability, Protocol: profile.Protocol,
+				Capability: profile.Capability, Protocol: proto,
 				CapabilitySource:         strings.TrimSpace(profile.CapabilitySource),
 				VideoPricing:             profile.VideoPricing,
 				Pricing:                  profile.Pricing,
 				VideoCapabilitiesVersion: profile.VideoCapabilitiesVersion,
 				ImageCapabilitiesVersion: profile.ImageCapabilitiesVersion,
+				MediaCapabilitiesVersion: profile.MediaCapabilitiesVersion,
 			}
 			if len(profile.CapabilityConfig) > 0 {
 				var value any
@@ -102,6 +129,9 @@ func ParseLocalChannelModels(body []byte) []LocalChannelModel {
 			item.BaseURL = channel.BaseURL
 			item.Enabled = enabled
 			item.Model = name
+			if strings.TrimSpace(item.Protocol) == "" && channelProtocol != "" {
+				item.Protocol = channelProtocol
+			}
 			if item.DisplayName == "" {
 				item.DisplayName = name
 			}
@@ -109,41 +139,6 @@ func ParseLocalChannelModels(body []byte) []LocalChannelModel {
 		}
 	}
 	return result
-}
-
-func FilterLocalChannelModels(items []LocalChannelModel, intent *ModelRequestIntent) []LocalChannelModel {
-	result := make([]LocalChannelModel, 0, len(items))
-	for _, item := range items {
-		if !item.Enabled || item.Model == "" || !GenerationModeSupported(item.Capability) {
-			continue
-		}
-		if intent != nil && (item.Protocol == "" || (normalizeCapability(intent.Capability) != "" && normalizeCapability(item.Capability) != normalizeCapability(intent.Capability))) {
-			continue
-		}
-		if intent != nil {
-			cm := localSnapshotChannelModel(item)
-			matched, err := ChannelModelMatchesIntent(&cm, intent)
-			if err != nil || !matched {
-				continue
-			}
-		}
-		result = append(result, item)
-	}
-	return result
-}
-
-func localSnapshotChannelModel(item LocalChannelModel) model.ChannelModel {
-	cm := model.ChannelModel{ModelKey: item.Model, Capability: item.Capability, Protocol: model.ChannelInterfaceType(item.Protocol), Enabled: true}
-	if item.CapabilityConfig != nil {
-		if raw, err := json.Marshal(item.CapabilityConfig); err == nil {
-			cm.CapabilityConfigJSON = string(raw)
-		}
-	} else if defaults := DefaultModelCapabilityConfigForModel(item.Protocol, item.Model); defaults != nil {
-		if raw, err := json.Marshal(defaults); err == nil {
-			cm.CapabilityConfigJSON = string(raw)
-		}
-	}
-	return cm
 }
 
 // PublicPrices returns the validated quotes a public catalog may show: the
@@ -163,7 +158,11 @@ func (item LocalChannelModel) PublicPrices() (map[string]any, *pricing.Table) {
 
 // PublicCatalogFromLocalSnapshot projects a desktop provider snapshot into the
 // sanitized public catalog without leaking upstream URLs, headers or keys.
-func PublicCatalogFromLocalSnapshot(body []byte) (*CatalogResponse, error) {
+func PublicCatalogFromLocalSnapshot(body []byte, workflow ...WorkflowLookup) (*CatalogResponse, error) {
+	var workflowLookup WorkflowLookup
+	if len(workflow) > 0 {
+		workflowLookup = workflow[0]
+	}
 	var snapshot struct {
 		Channels []struct {
 			ID   string `json:"id"`
@@ -193,6 +192,14 @@ func PublicCatalogFromLocalSnapshot(body []byte) (*CatalogResponse, error) {
 		}
 		declared := item.HasDeclaredCapability()
 		capabilityConfig := item.CapabilityConfig
+		if item.Capability == "video" && strings.TrimSpace(item.CapabilitySource) != "user" && !item.HasVersionedCapability("video") && workflowLookup != nil {
+			if wf, ok := workflowLookup(string(cm.Protocol), protocol.CapabilityVideo, item.Model); ok {
+				if projected := DefaultModelCapabilityConfigForModel(string(cm.Protocol), item.Model); projected != nil && projected.Video != nil {
+					applyProtocolWorkflowVideoCapability(projected.Video, wf)
+					capabilityConfig = projected
+				}
+			}
+		}
 		if capabilityConfig == nil {
 			capabilityConfig = DefaultModelCapabilityConfigForModel(string(cm.Protocol), item.Model)
 		}
@@ -239,4 +246,53 @@ func PublicCatalogFromLocalSnapshot(body []byte) (*CatalogResponse, error) {
 	}
 	response := NewCatalogResponse(CatalogSourceSystem, nil, channels)
 	return &response, nil
+}
+
+// LocalChannelConfig extracts a single channel's runtime connection fields from a local model config snapshot.
+// Only the managed system channel carries channelId so custom BYOK channels remain admitted as custom channels.
+func LocalChannelConfig(body []byte, channelID string) (map[string]any, bool, error) {
+	var snapshot struct {
+		Channels []struct {
+			ID                   string                    `json:"id"`
+			BaseURL              string                    `json:"baseUrl"`
+			APIKey               string                    `json:"apiKey"`
+			SecretKey            string                    `json:"secretKey"`
+			CredentialRef        string                    `json:"credentialRef"`
+			APIFormat            string                    `json:"apiFormat"`
+			InterfaceType        string                    `json:"interfaceType"`
+			ReferenceAssetOrigin string                    `json:"referenceAssetOrigin"`
+			Headers              []outbound.OutboundHeader `json:"headers"`
+		} `json:"channels"`
+	}
+	if err := json.Unmarshal(body, &snapshot); err != nil {
+		return nil, false, err
+	}
+	for _, channel := range snapshot.Channels {
+		if channel.ID != channelID {
+			continue
+		}
+		config := map[string]any{
+			"baseUrl":       channel.BaseURL,
+			"apiKey":        channel.APIKey,
+			"apiFormat":     channel.APIFormat,
+			"interfaceType": channel.InterfaceType,
+		}
+		if channel.SecretKey != "" {
+			config["secretKey"] = channel.SecretKey
+		}
+		if channel.CredentialRef != "" {
+			config["credentialRef"] = channel.CredentialRef
+		}
+		if channel.ID == managedChannelID {
+			config["channelId"] = channel.ID
+		}
+		if origin := strings.TrimSpace(channel.ReferenceAssetOrigin); origin != "" {
+			config["referenceAssetOrigin"] = origin
+		}
+		if len(channel.Headers) > 0 {
+			config["headers"] = channel.Headers
+		}
+		return config, true, nil
+	}
+	return nil, false, nil
 }

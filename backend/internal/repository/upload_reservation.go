@@ -37,7 +37,7 @@ func saveResourceSettlingReservation(tx *gorm.DB, resource *model.Resource) erro
 	if err != nil {
 		return err
 	}
-	if held != nil && held.Unattributed() {
+	if held == nil || held.Unattributed() {
 		return nil
 	}
 	switch resource.Status {
@@ -50,6 +50,20 @@ func saveResourceSettlingReservation(tx *gorm.DB, resource *model.Resource) erro
 	}
 }
 
+func (r *Repository) SaveResources(resources []*model.Resource) error {
+	if len(resources) == 0 {
+		return nil
+	}
+	return r.db.Transaction(func(tx *gorm.DB) error {
+		for _, resource := range resources {
+			if err := saveResourceSettlingReservation(tx, resource); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
 func settleDeletedResourceReservation(tx *gorm.DB, resource *model.Resource) error {
 	identity := resourceUploadIdentity(resource)
 	if identity == "" || resource == nil {
@@ -59,7 +73,10 @@ func settleDeletedResourceReservation(tx *gorm.DB, resource *model.Resource) err
 	if err != nil {
 		return err
 	}
-	if held != nil && held.Unattributed() {
+	if held == nil {
+		return nil
+	}
+	if held.Unattributed() {
 		// User delete of the unfinished row is the explicit resolution: drop
 		// the sentinel without refunding anonymous daily bytes.
 		return clearUploadReservationTx(tx, resource.UserID, identity)

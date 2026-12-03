@@ -23,9 +23,9 @@
 </p>
 
 <p align="center">
-  <a href="https://beeftv.app/"><img src="assets/readme/button-website.svg" width="180" alt="Visit the BeefTV website"></a>
+  <a href="https://beeftv.cn/"><img src="assets/readme/button-website.svg" width="180" alt="Visit the BeefTV website"></a>
   <a href="https://github.com/glanderness/BeefTV/releases/latest"><img src="assets/readme/button-download.svg" width="175" alt="Download BeefTV desktop app"></a>
-  <a href="https://beeftv.app/assets/beeftv-wecom-qr.png"><img src="assets/readme/button-community.svg" width="185" alt="Scan to join the BeefTV community"></a>
+  <a href="https://beeftv.cn/assets/beeftv-wecom-qr.png"><img src="assets/readme/button-community.svg" width="185" alt="Scan to join the BeefTV community"></a>
   <a href="https://x.com/beefnoode"><img src="assets/readme/button-x.svg" width="180" alt="Follow @beefnoode on X"></a>
 </p>
 
@@ -43,17 +43,19 @@
 
 ## Recent updates
 
-- **[v2.2.2](https://github.com/glanderness/BeefTV/releases/tag/v2.2.2)** — Add live balances and online top-ups, refine generation cost estimates, and upgrade DeepSeek Harness collaboration and canvas video processing.
-- **[v2.2.1](https://github.com/glanderness/BeefTV/releases/tag/v2.2.1)** — Add the Yinsheng Yunshu Yisuan provider plugin, redesign plugin and account settings, and improve canvas previews, generation errors, and retries.
-- **[v2.2.0](https://github.com/glanderness/BeefTV/releases/tag/v2.2.0)** — Add one-click Claude Code and Codex integration, expand provider presets and skill scripting, and improve the assistant, video generation, and voiceovers.
-- **[v2.1.6](https://github.com/glanderness/BeefTV/releases/tag/v2.1.6)** — Move RunningHub and ComfyUI to marketplace plugins, improve plugin management, and add manual storyboard tables, prompt presets, and script imports.
-- **[v2.1.5](https://github.com/glanderness/BeefTV/releases/tag/v2.1.5)** — Add quick access to plugins and one-click LL2 model service setup.
+- **[v2.8.0](https://github.com/glanderness/BeefTV/releases/tag/v2.8.0)** — Added Seed Audio 1.5 (voice synthesis, stem separation, video dubbing, and 30-language video translation); launched the Agent-first creation page, 3-mode budgeted execution, and Creative Bible visual binding; added a canvas node outline, "/" slash skills, drag-to-chat nodes, and version comparison cards, while fixing Windows right-click black screens and model setup scrolling.
+- **[v2.7.0](https://github.com/glanderness/BeefTV/releases/tag/v2.7.0)** — Upgraded the built-in assistant with director style templates, live canvas follow, 480p trials, and annotation/timestamp rework; added timeline shortcuts, ripple edits, auto-subtitles, FCPXML export, timeline plugin extensions, external asset sources, and 1080P cost confirmation, while fixing 30% render stalls, 3D model crashes, and upload/audio bugs.
+- **[v2.6.3](https://github.com/glanderness/BeefTV/releases/tag/v2.6.3)** — Upgraded canvas model controls and picker with a 4-column aspect ratio grid, custom width/height, pinned favorites and hidden models (preserved across refreshes and restarts), multi-format image output, video web search, and one-click capability templates for custom channels; also fixed blocked retries on failed tasks and repeated stuck checks on missing tasks, with clearer system-clock connection guidance.
+- **[v2.6.2](https://github.com/glanderness/BeefTV/releases/tag/v2.6.2)** — Added built-in assistant web search and web page reading (out of the box with BeefTV official compute, or configurable under Settings → General → Web Search with local and proxy support); also lets the assistant set up third-party channels, plugins, and skills from your API key and docs, and keeps user-installed plugins working across upgrades and storage folder changes.
+- **[v2.6.1](https://github.com/glanderness/BeefTV/releases/tag/v2.6.1)** — Fixed an issue on Mac where external agent edits stopped refreshing the canvas after switching canvases, keeping canvas and asset library changes synced in real time, and fixed storyboard link mismatches; streamlined built-in assistant and external MCP tools with 5 official skills, plus assistant support for media upscaling, smart erase, and focusing canvas nodes or timeline playback.
 
 [All releases and detailed notes](https://github.com/glanderness/BeefTV/releases)
 
 ## Special thanks
 
 Thank you to the partners, sponsors, and customers supporting BeefTV's continued development.
+
+If you would also like to sponsor the BeefTV open source project and contribute to the AIGC open source community, see [Commercial licensing and sponsorship](#commercial-licensing-and-sponsorship).
 
 <table>
   <tr><th width="26%" align="center">Acknowledgements</th><th align="center">About</th></tr>
@@ -64,6 +66,20 @@ Thank you to the partners, sponsors, and customers supporting BeefTV's continued
   <tr>
     <td align="center" valign="middle"><img src="assets/readme/partner-ysdui.png" width="32" height="32" alt="Yinsheng Yunshu Yisuan icon"><br><strong>银盛·云枢壹算</strong></td>
     <td><a href="https://www.ysdui.cn/">Yinsheng Yunshu Yisuan</a> is a one-stop enterprise AI services platform under Yinsheng Communications Co., Ltd., providing compute resources and AI product solutions for businesses. Special thanks to Yinsheng Yunshu Yisuan for its compute resources and ecosystem support for this project.</td>
+  </tr>
+  <tr>
+    <td align="center" valign="middle"><img src="assets/readme/partner-infistar.png" width="32" alt="Infistar.cc Infinite Star logo"><br><strong>Infistar.cc 无限星河</strong></td>
+    <td>
+      Thanks to <a href="https://www.infistar.cc/register?aff=KBR9PG8Z&amp;ref_source=link">Infistar.cc Infinite Star</a> for sponsoring BeefTV! Its multi-model API service supports AI image, video, short drama, and multimedia creation workflows.<br>
+      <strong>⚙ One-click setup:</strong> Select <strong>Infistar AI (无限星河 AI)</strong> under BeefTV Settings → Model Services → Connect Your Model Service → Partners and enter your API key to use 38 built-in text, image, and video presets.<br>
+      <strong>✨ Model selection:</strong> Access Claude, GPT, Gemini, DeepSeek, and a range of image and video generation models for scripts, storyboards, assets, and finished productions.<br>
+      <strong>🏷 Pricing and service:</strong> Some models are available for as little as 1% of official pricing, with CNY settlement and technical support. Refer to the platform for available models and current pricing.<br>
+      <strong>🎁 BeefTV exclusive offer:</strong> <a href="https://www.infistar.cc/register?aff=KBR9PG8Z&amp;ref_source=link">Register through the exclusive referral link</a> to receive CNY 5 in trial credits, subject to the campaign's eligibility terms.
+    </td>
+  </tr>
+  <tr>
+    <td align="center" valign="middle"><img src="assets/readme/partner-compshare-transparent.png" width="96" alt="CompShare by UCloud logo"><br><strong>CompShare by UCloud</strong></td>
+    <td><a href="https://www.compshare.cn/video-studio?ytag=GPU_YY_YX_git_BeefTV">CompShare by UCloud</a> offers affordable H3 video generation with text-to-video, first- and last-frame controls, and all-in-one references. It supports videos up to 30 seconds long and up to 4K resolution, with 768p generation at CNY 0.08 per second. The service offers API access, high concurrency for enterprises, and self-service invoicing. <a href="https://www.compshare.cn/video-studio?ytag=GPU_YY_YX_git_BeefTV">Register through the exclusive referral link</a> to claim free credits.</td>
   </tr>
   <tr>
     <td align="center" valign="middle"><img src="assets/readme/partner-tencent-cloud.png" width="32" height="32" alt="Tencent Cloud icon"><br><strong>Tencent Cloud</strong></td>
@@ -175,6 +191,14 @@ BeefTV also includes project and personal asset libraries, asynchronous tasks, m
 - Manage projects, canvases, assets, and tasks in one workspace, with data that can be saved and migrated locally.
 - Built for desktop with React, Go, and Wails, with extensible model protocols and workspace capabilities.
 
+### Building plugins and skills
+
+Extend BeefTV with custom model providers, canvas nodes, timeline toolbar actions and export formats (such as subtitle batch processing or external NLE draft exporters), or reusable creative assistant skills:
+
+- **Scaffold in one command:** Run `beeftv plugin init <name> --template timeline|canvas-node|provider`, validate with `beeftv plugin validate <dir>`, and load locally in BeefTV via Plugins → Install → Local Folder.
+- **Plugin docs & SDK:** [Build your first plugin](docs/content/docs/plugins/plugin-development.mdx) · [Plugin slots & host API reference](docs/content/docs/plugins/plugin-reference.mdx) · [Integrate a generation provider](docs/content/docs/plugins/plugin-generation.mdx) · [`@beeftv/plugin-sdk`](packages/plugin-sdk/README.md) · [Timeline plugin reference example](plugin-packages/beeftv-plugin-timeline-subtitle-tools/README.md).
+- **Skills & ecosystem:** [Skill authoring & publishing guide](docs/content/docs/plugins/skills.mdx) · [Full documentation index](docs/index.md) · [Plugin marketplace registry](https://github.com/Sunnyender-org/beeftv-plugins).
+
 ## Get started
 
 1. [Download the desktop app](https://github.com/glanderness/BeefTV/releases/latest) and follow the [first-launch instructions](QUICKSTART.md#下载与首次打开). Enter your local workspace without signing up.
@@ -183,15 +207,37 @@ BeefTV also includes project and personal asset libraries, asynchronous tasks, m
 
 See [Quick Start](QUICKSTART.md) for model setup and building from source, and the [desktop release guide](docs/desktop-release.md) for packaging requirements.
 
+## Commercial licensing and sponsorship
+
+For commercial use or derivative development based on BeefTV, please obtain official authorization from the BeefTV team. To learn about commercial licensing options, scan the QR code below to add me on WeCom and include **“BeefTV 授权”** in your contact request.
+
+BeefTV is also open to sponsorship. If you would like more people to discover and use your compute service or product through BeefTV, scan the WeCom QR code below and include “BeefTV 赞助” in your contact request.
+
+BeefTV has grown to over 2.5K stars, 480 forks, and a community of more than 2,000 members. The team has also established close partnerships with several sponsors.
+
+<p align="center">
+  <img src="assets/readme/commercial-license-wecom.jpg" width="200" alt="WeCom QR code for BeefTV commercial licensing and sponsorship inquiries">
+</p>
+
 ## Contributing and license
 
 Issues and pull requests are welcome. See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the development workflow and testing requirements.
 
 The repository uses licenses with different scopes. Original content added under the new license, starting with the commit that first introduced it and subject to its terms, is covered by the [`BeefTV Source Available License 1.0`](LICENSE). Historical content released under MIT remains under the MIT terms retained in the same file. Upstream and third-party materials keep their respective licenses.
 
-The new license permits self-hosting, internal customization, and creating and selling works with BeefTV. Written authorization is required for commercial resale, rebranding and resale, paid deployment or custom delivery of covered software, and providing hosted features to third parties, whether free or paid. Independent tutorials, training, and general technical consulting may be paid services, but must not be used to deliver the software system indirectly. Contact us about authorization at [lucas@bf-labs.cn](mailto:lucas@bf-labs.cn).
+The new license permits self-hosting, internal customization, and creating and selling works with BeefTV. Written authorization is required for commercial resale, rebranding and resale, paid deployment or custom delivery of covered software, and providing hosted features to third parties, whether free or paid. Independent tutorials, training, and general technical consulting may be paid services, but must not be used to deliver the software system indirectly.
 
 The new restrictions do not apply retroactively to historical MIT content or override independently licensed third-party materials. This is a source-available license; the entire repository should not be treated as standard MIT or as an open source project under the OSI definition. See the [license guide](docs/content/docs/overview/licensing.mdx) for covered scenarios and boundaries, and [`NOTICE`](NOTICE) for upstream sources and third-party attributions.
+
+## Open source acknowledgments
+
+BeefTV builds on and draws from the following open source projects and technologies:
+
+- **[影策 Open AI Canvas (Yingce Open AI Canvas)](https://github.com/ddcat-ai/open-ai-canvas)**: A workspace for AI filmmaking and short drama creation. BeefTV is developed on top of this project. Foundational capabilities such as canvas node workflows, model provider integration, task and asset management, and community-contributed built-in plugins come from this project and continue to be refined and optimized into a local desktop app. Thanks again to [ddcat](https://github.com/ddcat-ai) and all Open AI Canvas contributors for their contributions to the open source AIGC community.
+- **[basketikun's infinite-canvas](https://github.com/basketikun/infinite-canvas)**: An open source workspace combining an infinite canvas with AI image creation. BeefTV draws on its overall infinite canvas architecture and reuses parts of its canvas code and capabilities, including node dragging and zooming, connections, undo/redo, and canvas import/export. Thanks to [basketikun](https://github.com/basketikun) and all contributors.
+- **[Pi (Pi Agent)](https://github.com/earendil-works/pi)**: A lightweight, extensible agent framework providing the agent execution loop, tool calling, and session management. BeefTV's built-in Agent is built on Pi, with adaptations and extensions for video creation, including canvas operations, creative planning, and skill management. Thanks to Pi's authors, [maintainers](https://github.com/earendil-works), and all contributors.
+
+We thank these projects' authors, maintainers, and contributors for their foundations and inspiration. BeefTV continues independent development and extensive optimization on top of this work. Upstream and third-party code, copyright notices, and licenses retain their respective terms. See [`NOTICE`](NOTICE), [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md), and [`LICENSE`](LICENSE) for attribution and license scope.
 
 ## ⭐ Star History
 

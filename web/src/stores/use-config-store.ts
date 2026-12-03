@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import { isDedicatedMediaToolCapability, type MediaCapabilities } from "@/lib/media-capabilities";
+import { isDedicatedMediaToolCapability, sanitizeMediaCapabilities, type MediaCapabilities } from "@/lib/media-capabilities";
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 import { nanoid } from "nanoid";
@@ -7,12 +7,12 @@ import { nanoid } from "nanoid";
 import { scopedLocalStorage } from "@/lib/user-scope";
 import { beefTVVideoContract, isBeefTVEndpoint } from "@/lib/beeftv-video-contracts";
 import { beefTVImageContract } from "@/lib/beeftv-image-contracts";
-import { defaultProtocolForCapability, defaultProtocolForModel, inferProtocolCapabilityFromModel, modelProtocolCapability, normalizeModelProtocol, usesOpenAICompatibleProtocolDefault, type ModelProtocol } from "@/lib/model-protocols";
+import { defaultProtocolForCapability, defaultProtocolForModel, inferProtocolCapabilityFromModel, isMiniMaxVideoModelName, modelProtocolCapability, normalizeModelProtocol, usesOpenAICompatibleProtocolDefault, type ModelProtocol } from "@/lib/model-protocols";
 import { normalizeVideoBoolean, normalizeVideoDuration, normalizeVideoResolution } from "@/lib/video-generation-options";
 import { defaultModelCapabilityConfig, upgradeGPTImageCapability, type ModelCapabilityConfig } from "@/lib/model-capabilities";
 import { useUserStore } from "@/stores/use-user-store";
-import type { CapabilitySpec } from "@/services/api/logical-models";
-import { seedancePortraitLabel, seedancePortraitModel, type VideoPriceQuote } from "@/lib/seedance-portrait";
+import type { VideoPriceQuote } from "@/lib/video-pricing";
+import type { UserModelPreferences } from "@/lib/user-model-preferences";
 import { upgradeBuiltinModelProfile } from "@/lib/builtin-service-presets";
 export { buildApiUrl, isSystemProxyBaseUrl, resolveBackendApiUrl, systemProxyChannelId } from "@/lib/channel-url";
 
@@ -46,6 +46,7 @@ export type ModelChannel = {
     legacyIds?: string[];
     presetVersion?: number;
     credentialRef?: string;
+    ownerPluginId?: string;
     hasApiKey?: boolean;
     hasSecretKey?: boolean;
     concurrencyLimit?: number;
@@ -56,6 +57,7 @@ export type ModelChannel = {
         icon?: string;
         capability: ModelCapability;
         protocol?: ModelProtocol;
+        inputModalities?: string[];
         referenceMediaTransport?: ReferenceMediaTransport;
         authType?: string;
         capabilityConfig?: ModelCapabilityConfig;
@@ -66,9 +68,6 @@ export type ModelChannel = {
         mediaCapabilities?: MediaCapabilities;
         mediaCapabilitiesVersion?: string;
         videoPricing?: VideoPriceQuote | null;
-        logicalModelId?: string;
-        logicalCapabilitySpec?: CapabilitySpec;
-        logicalCapabilityProfiles?: CapabilitySpec[];
         defaultOptions?: Record<string, unknown>;
     }>;
 };
@@ -90,6 +89,7 @@ export type AiConfig = {
     mediaReviewModel: string;
     audioVoice: string;
     audioFormat: string;
+    audioSampleRate?: string;
     audioSpeed: string;
     audioPitch: string;
     audioVolume: string;
@@ -98,7 +98,7 @@ export type AiConfig = {
     vquality: string;
     videoGenerateAudio: string;
     videoWatermark: string;
-    videoArkPrivateAssetUpload: string; videoDraft: string; videoReturnLastFrame?: string;
+    videoArkPrivateAssetUpload: string; videoDraft: string; videoReturnLastFrame?: string; videoWebSearch?: string;
     systemPrompt: string;
     models: string[];
     imageModels: string[];
@@ -108,13 +108,22 @@ export type AiConfig = {
     quality: string;
     size: string;
     transparentBackground: string;
+    outputFormat?: string;
+    imageControls?: Record<string, string | number | boolean>;
     seedreamMode?: string;
     seedreamMaxImages?: string;
     seedreamOutputFormat?: string;
     seedreamOptimize?: string;
     seedreamWatermark?: string;
+    mjRaw?: string;
+    mjQuality?: string;
+    mjStylize?: string;
+    mjChaos?: string;
+    mjNo?: string;
+    mjStyleCode?: string;
     count: string;
     canvasImageCount: string;
+    userModelPreferences?: UserModelPreferences;
 };
 
 export const CONFIG_STORE_KEY = "open_ai_canvas:ai_config_store";
@@ -199,7 +208,7 @@ function isVideoModelName(model: string) {
         value.includes("animatediff") ||
         value.includes("ltx-video") ||
         value.includes("ltxvideo") ||
-        /minimax-(?:video|h3)/.test(value) ||
+        isMiniMaxVideoModelName(value) ||
         value.includes("abab-video")
     );
 }
@@ -493,7 +502,7 @@ function reconcileChannelModelProfiles(channel: ModelChannel): ModelChannel {
     if (!channel.modelProfiles?.length) return channel;
     let changed = false;
     const modelProfiles = channel.modelProfiles.map((raw) => {
-        const profile = (upgradeBuiltinModelProfile(raw) as typeof raw) || raw, capability = modelProtocolCapability(profile.protocol);
+        const profile = (upgradeBuiltinModelProfile(raw, channel) as typeof raw) || raw, capability = modelProtocolCapability(profile.protocol);
         if (profile !== raw) changed = true;
         return !capability || capability === profile.capability ? profile : ((changed = true), { ...profile, capability });
     });
@@ -509,7 +518,6 @@ function beefTVVideoCapabilityConfig(model: string, protocol: ModelProtocol, cur
     const resolved = profile || defaultModelCapabilityConfig(protocol, model);
     if (!resolved.video) return resolved;
     const operations = contract.operations || resolved.video.operations;
-    const contractOpRefs = contract.operationReferences ? Object.fromEntries(Object.entries(contract.operationReferences).filter(([op]) => operations.includes(op))) : undefined;
     return { ...resolved, video: { ...resolved.video,
         resolutions: contract.resolutions || resolved.video.resolutions,
         defaultResolution: contract.resolutions?.includes(resolved.video.defaultResolution) ? resolved.video.defaultResolution : contract.resolutions?.[0] || resolved.video.defaultResolution,
@@ -518,10 +526,8 @@ function beefTVVideoCapabilityConfig(model: string, protocol: ModelProtocol, cur
         duration: contract.duration ? { ...resolved.video.duration, selection: "range", min: contract.duration.min, max: contract.duration.max, default: contract.duration.default } : resolved.video.duration,
         generateAudio: contract.generateAudio ? { ...resolved.video.generateAudio, supported: true } : resolved.video.generateAudio,
         references: { ...resolved.video.references, maxImages: Math.min(resolved.video.references.maxImages, limits.image ?? Infinity), maxVideos: Math.min(resolved.video.references.maxVideos, limits.video ?? Infinity), maxAudios: Math.min(resolved.video.references.maxAudios, limits.audio ?? Infinity) },
-        operationReferences: resolved.video.operationReferences !== undefined ? resolved.video.operationReferences : contractOpRefs && Object.keys(contractOpRefs).length ? contractOpRefs : undefined,
         operations,
         defaultOperation: contract.operations?.includes(resolved.video.defaultOperation) ? resolved.video.defaultOperation : contract.operations?.[0] || resolved.video.defaultOperation,
-        ...(contract.middleFrame && resolved.video.middleFrame === undefined ? { middleFrame: true } : {}),
     } };
 }
 
@@ -584,6 +590,7 @@ function enrichBeefTVMediaChannel(channel: ModelChannel): ModelChannel {
     }
     for (const model of models.filter(isAudioModelName)) {
         const current = existing.get(model);
+        if (isDedicatedMediaToolCapability(current?.mediaCapabilities)) continue;
         if (current?.capability && current.capability !== "audio" && current.capability !== "text") continue;
         existing.set(model, {
             ...(current || {}),
@@ -619,10 +626,7 @@ function enrichBeefTVMediaChannel(channel: ModelChannel): ModelChannel {
 function normalizeSelectedModel(value: string, channels: ModelChannel[], options: string[]) {
     const model = normalizeModelOptionValue(value, channels);
     if (model && options.includes(model)) return model;
-    // Keep an explicit paid-tier choice visible when the catalog removes it.
-    // An ordinary/default choice must never select the paid tier implicitly.
-    if (seedancePortraitModel(value)) return value;
-    return options.find((option) => !seedancePortraitModel(option)) || "";
+    return options[0] || "";
 }
 
 export function useEffectiveConfig() {
@@ -644,6 +648,7 @@ export function createModelChannel(channel?: Partial<ModelChannel>): ModelChanne
     return {
         id: channel?.id?.trim() || nanoid(),
         name: channel?.name?.trim() || "新渠道",
+        publicAlias: channel?.publicAlias,
         sortOrder: channel?.sortOrder ?? 0,
         baseUrl: providedBaseUrl || (interfaceType ? defaultBaseUrlForChannelInterface(interfaceType) : defaultBaseUrlForApiFormat(apiFormat)),
         referenceAssetOrigin: channel?.referenceAssetOrigin?.trim() || undefined,
@@ -653,15 +658,29 @@ export function createModelChannel(channel?: Partial<ModelChannel>): ModelChanne
         apiFormat,
         interfaceType,
         models: uniqueRawModels(channel?.models || []),
+        modelAliases: channel?.modelAliases,
         scope: channel?.scope === "system" ? "system" : "user",
         enabled: channel?.enabled !== false,
         pinned: channel?.pinned === true,
         legacyIds: Array.isArray(channel?.legacyIds) ? channel.legacyIds.filter((id) => typeof id === "string" && id.trim()) : undefined,
         presetVersion: channel?.presetVersion,
         credentialRef: channel?.credentialRef,
+        ownerPluginId: typeof channel?.ownerPluginId === "string" && channel.ownerPluginId.trim() ? channel.ownerPluginId.trim() : undefined,
+        concurrencyLimit: typeof channel?.concurrencyLimit === "number" ? channel.concurrencyLimit : undefined,
         hasApiKey: channel?.hasApiKey,
         hasSecretKey: channel?.hasSecretKey,
-        modelProfiles: channel?.modelProfiles?.map((item) => ({ ...item, protocol: normalizeModelProtocol(item.protocol) })),
+        modelProfiles: channel?.modelProfiles?.map((item) => {
+            const mediaCapabilities = item.mediaCapabilities !== undefined ? sanitizeMediaCapabilities(item.mediaCapabilities) : undefined;
+            const inputModalities = Array.isArray(item.inputModalities)
+                ? Array.from(new Set(item.inputModalities.map((v) => String(v || "").trim().toLowerCase()).filter(Boolean)))
+                : undefined;
+            return {
+                ...item,
+                protocol: normalizeModelProtocol(item.protocol),
+                ...(inputModalities?.length ? { inputModalities } : {}),
+                ...(item.mediaCapabilities !== undefined ? { mediaCapabilities } : {}),
+            };
+        }),
     };
 }
 
@@ -691,8 +710,6 @@ export function modelOptionName(value: string) {
 }
 
 export function modelDisplayName(config: AiConfig, value: string) {
-    const portrait = seedancePortraitLabel(value);
-    if (portrait) return portrait;
     const model = modelOptionName(value);
     const channel = resolveModelChannel(config, value);
     const displayName = channelModelProfile(channel, model)?.displayName?.trim();
@@ -742,11 +759,11 @@ export function normalizeModelOptionValue(value: unknown, channels: ModelChannel
     if (decoded) {
         const channel = channelLookup(channels).byId.get(decoded.channelId);
         const resolved = channel?.modelAliases?.[decoded.model] || decoded.model;
-        return channel && seedancePortraitModel(decoded.model) === seedancePortraitModel(resolved) && channel.models.includes(resolved) ? encodeChannelModel(channel.id, resolved) : "";
+        return channel && channel.models.includes(resolved) ? encodeChannelModel(channel.id, resolved) : "";
     }
     const channel = channels.find((item) => item.models.includes(model) || Boolean(item.modelAliases?.[model])) || channels[0];
     const resolved = channel?.modelAliases?.[model] || model;
-    return channel && seedancePortraitModel(model) === seedancePortraitModel(resolved) && channel.models.includes(resolved) ? encodeChannelModel(channel.id, resolved) : "";
+    return channel && channel.models.includes(resolved) ? encodeChannelModel(channel.id, resolved) : "";
 }
 
 export function resolveModelChannel(config: AiConfig, value: string) {
@@ -756,11 +773,6 @@ export function resolveModelChannel(config: AiConfig, value: string) {
     const lookup = channelLookup(channels);
     const matched = decoded ? lookup.byId.get(decoded.channelId) : lookup.byModel.get(model);
     return matched || channels[0] || createModelChannel({ id: "default", name: "默认渠道", baseUrl: config.baseUrl, apiKey: config.apiKey, apiFormat: config.apiFormat, models: (config.models || []).map(modelOptionName) });
-}
-
-export function logicalModelIDForConfig(config: AiConfig) {
-    const channel = resolveModelChannel(config, config.model);
-    return channel.modelProfiles?.find((item) => item.model === modelOptionName(config.model))?.logicalModelId || "";
 }
 
 export function channelConnectionSignature(channel: ModelChannel) {

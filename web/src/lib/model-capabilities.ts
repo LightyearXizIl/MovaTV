@@ -1,8 +1,11 @@
 import { beefTVImageContract } from "@/lib/beeftv-image-contracts";
 import { channelForId } from "@/lib/channel-identity";
+import { isManagedGatewayEndpoint } from "@/lib/channel-url";
 import { modelProtocolDefinition, modelProtocolDefinitionFor, type ModelProtocol, type ModelProtocolDefinition, type ModelProtocolWorkflow } from "@/lib/model-protocols";
 import {
     defaultImageCapabilityConfig,
+    imageCapabilityAllowsEmptyPrompt,
+    imageCapabilitySupportsDirectMatting,
     imageResponseFormatSelectable,
     imageSizeRequest,
     mergeConfiguredImageCapability,
@@ -15,6 +18,8 @@ import {
     STANDARD_IMAGE_SIZE_VALUES,
     upgradeGPTImageCapability,
     type ImageCapabilityConfig,
+    type ImageControlSpec,
+    type ImageOutputFormatConfig,
     type ImageResponseFormat,
     type ImageResponseFormatConfig,
     type ImageSizeParameter,
@@ -25,6 +30,8 @@ import {
     defaultVideoCapabilityConfig,
     isSeedance25Model,
     isSeedance2Family,
+    isVideoReferenceMode,
+    normalizeVideoGenerationControls,
     normalizeVideoValue,
     resolveVideoRatioValue,
     resolveVideoResolutionValue,
@@ -34,22 +41,34 @@ import {
     videoDurationAllowed,
     videoDurationOptions,
     videoDurationRequirement,
+    videoPrefersReferenceMode,
     videoReferencesForOperation,
     videoResolutionRequest,
+    videoSupportsAdvancedControls,
+    videoSupportsMiddleFrame,
+    videoSupportsReferenceOrder,
     videoSupportsTaskTypeConstraints,
     type VideoCapabilityConfig,
+    type VideoDamageLevel,
+    type VideoGenerationControls,
+    type VideoGenerationControlsCapability,
+    type VideoPromptExpansionMode,
 } from "./model-capabilities-video";
 
 export {
     DEFAULT_VIDEO_PROMPT_MAX_CHARS,
     defaultImageCapabilityConfig,
+    imageCapabilityAllowsEmptyPrompt,
+    imageCapabilitySupportsDirectMatting,
     imageResponseFormatSelectable,
     imageSizeRequest,
     isSeedance25Model,
     isSeedance2Family,
+    isVideoReferenceMode,
     normalizeCapabilityString,
     normalizeImageSizeSetting,
     normalizeImageValue,
+    normalizeVideoGenerationControls,
     normalizeVideoValue,
     resolveImageResponseFormat,
     resolveVideoRatioValue,
@@ -63,14 +82,37 @@ export {
     videoDurationAllowed,
     videoDurationOptions,
     videoDurationRequirement,
+    videoPrefersReferenceMode,
     videoReferencesForOperation,
     videoResolutionRequest,
+    videoSupportsAdvancedControls,
+    videoSupportsMiddleFrame,
+    videoSupportsReferenceOrder,
     videoSupportsTaskTypeConstraints,
     type ImageCapabilityConfig,
+    type ImageControlSpec,
+    type ImageOutputFormatConfig,
     type ImageResponseFormat,
     type ImageResponseFormatConfig,
     type ImageSizeParameter,
     type VideoCapabilityConfig,
+    type VideoDamageLevel,
+    type VideoGenerationControls,
+    type VideoGenerationControlsCapability,
+    type VideoPromptExpansionMode,
+};
+
+export type AudioCapabilityConfig = {
+    operations?: string[];
+    voices?: string[];
+    defaultVoice?: string;
+    formats?: string[];
+    defaultFormat?: string;
+    speedMin?: number;
+    speedMax?: number;
+    supportsPitch?: boolean;
+    supportsVolume?: boolean;
+    supportsInstructions?: boolean;
 };
 
 export type ModelCapabilityConfig = {
@@ -78,6 +120,7 @@ export type ModelCapabilityConfig = {
     text?: TextCapabilityConfig;
     image?: ImageCapabilityConfig;
     video?: VideoCapabilityConfig;
+    audio?: AudioCapabilityConfig;
     /** Local display state; never a supplier capability or request option. */
 };
 
@@ -93,6 +136,8 @@ export type TextCapabilityConfig = {
         maxImageBytes: number;
         maxVideos: number;
         maxVideoBytes: number;
+        maxAudios?: number;
+        maxAudioBytes?: number;
     };
 };
 
@@ -223,12 +268,90 @@ export function applyProtocolWorkflowVideoCapability(video: VideoCapabilityConfi
             video.duration = { selection: "enum", values: [defDuration], default: defDuration };
         }
     }
+
+    const imagesParam = findParam("images", "image");
+    const videosParam = findParam("videos", "video");
+    const audiosParam = findParam("audios", "audio");
+    if (imagesParam || videosParam || audiosParam) {
+        const mediaBounds = (param: ModelProtocolWorkflow["parameters"][number] | undefined, defaultMax: number): [number, number] => {
+            if (!param) return [0, 0];
+            let maxCount = param.type.trim().toLowerCase() !== "array" ? 1 : defaultMax;
+            if (typeof param.max === "number" && Number.isFinite(param.max) && param.max >= 0) {
+                maxCount = Math.trunc(param.max);
+            }
+            let minCount = 0;
+            if (typeof param.min === "number" && Number.isFinite(param.min) && param.min > 0) {
+                minCount = Math.trunc(param.min);
+            } else if (param.required && maxCount > 0) {
+                minCount = 1;
+            }
+            if (minCount > maxCount) minCount = maxCount;
+            return [minCount, maxCount];
+        };
+        const [imgMin, imgMax] = mediaBounds(imagesParam, 9);
+        const [, vidMax] = mediaBounds(videosParam, 3);
+        const [, audMax] = mediaBounds(audiosParam, 3);
+        video.references.minImages = imgMin;
+        video.references.maxImages = imgMax;
+        if (videosParam) {
+            video.references.maxVideos = vidMax;
+            if (vidMax > 0 && video.references.maxVideoBytes === 0) {
+                video.references.maxVideoBytes = 200 * 1024 * 1024;
+                video.references.maxVideoDurationSeconds = 15;
+            }
+        }
+        if (audiosParam) {
+            video.references.maxAudios = audMax;
+            if (audMax > 0 && video.references.maxAudioBytes === 0) {
+                video.references.maxAudioBytes = 15 * 1024 * 1024;
+                video.references.maxAudioDurationSeconds = 15;
+            }
+        }
+        const promptParam = findParam("prompt");
+        const ops: string[] = [];
+        const allowsTextToVideo =
+            imgMin === 0 &&
+            !videosParam?.required &&
+            !audiosParam?.required &&
+            (Boolean(promptParam) || (imgMax === 0 && vidMax === 0 && audMax === 0));
+        if (allowsTextToVideo) ops.push("text_to_video");
+        if (imgMax > 0) ops.push("image_to_video");
+        if (imgMax > 1 || vidMax > 0 || audMax > 0) ops.push("reference_to_video");
+        if (ops.length === 0) ops.push("text_to_video");
+        video.operations = ops;
+        if (!video.operations.includes(video.defaultOperation)) {
+            video.defaultOperation = video.operations[0]!;
+        }
+    }
 }
 
 export function hasUserModelCapability(
     profile?: { capabilitySource?: "user"; capabilityConfig?: ModelCapabilityConfig } | null,
 ): boolean {
     return profile?.capabilitySource === "user" && Boolean(profile.capabilityConfig);
+}
+
+export function hasVersionedModelCapability(
+    profile?: {
+        capability?: string;
+        capabilityConfig?: ModelCapabilityConfig;
+        imageCapabilitiesVersion?: string;
+        videoCapabilitiesVersion?: string;
+        mediaCapabilitiesVersion?: string;
+    } | null,
+    capability?: string,
+): boolean {
+    const cap = (capability || profile?.capability || "").trim();
+    if (cap === "image") {
+        return Boolean(profile?.imageCapabilitiesVersion?.trim() && sanitizeServerImageCapability(profile.capabilityConfig?.image));
+    }
+    if (cap === "video") {
+        return Boolean(versionedVideoCapability(profile?.capabilityConfig?.video, profile?.videoCapabilitiesVersion));
+    }
+    if (cap === "audio") {
+        return Boolean(profile?.mediaCapabilitiesVersion?.trim());
+    }
+    return false;
 }
 
 export function capabilityForAssignedProtocol(
@@ -253,7 +376,7 @@ export function defaultModelCapabilityConfig(protocol?: ModelProtocol, model = "
     const text: TextCapabilityConfig = {
         streaming: true,
         // 文本模型的视觉能力必须由管理员明确开启，不能根据模型名猜测。
-        references: { promptMaxChars: 32000, maxImages: 0, maxImageBytes: 0, maxVideos: 0, maxVideoBytes: 0 },
+        references: { promptMaxChars: 32000, maxImages: 0, maxImageBytes: 0, maxVideos: 0, maxVideoBytes: 0, maxAudios: 0, maxAudioBytes: 0 },
     };
     const video = defaultVideoCapabilityConfig(protocol, model);
     const separator = model.lastIndexOf("::");
@@ -290,9 +413,9 @@ export function modelCapabilityConfigFor(
     if (sourcedVideo) return { ...defaultModelCapabilityConfig(), video: sourcedVideo };
     const fallback = defaultModelCapabilityConfig(protocol, modelName);
     // Official gateway contracts also upgrade capabilities cached by older installs.
-    try {
-        if (protocol === "openai-image" && beefTVImageContract(modelName)?.fixedOutputs && ["beeftv.app", "whatstoken.ai", "www.whatstoken.ai"].includes(new URL(channel?.baseUrl || "").hostname.toLowerCase())) return fallback;
-    } catch { /* Config without a public endpoint uses its stored capabilities. */ }
+    if (protocol === "openai-image" && beefTVImageContract(modelName)?.fixedOutputs && isManagedGatewayEndpoint(channel?.baseUrl)) {
+        return fallback;
+    }
     if (!profile?.capabilityConfig) {
         alignDocumentedVideoRouteLimits(fallback.video, protocol, modelName, channel);
         return fallback;

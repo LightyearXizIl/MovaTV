@@ -3,6 +3,7 @@ package modelcatalog
 import (
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -45,7 +46,12 @@ func DefaultImageCapabilityConfig(protocol string, modelName string) *ImageCapab
 		} else if family == "4.0" {
 			sizes = []string{"1K", "2K", "4K"}
 		}
-		return &ImageCapabilityConfig{References: ImageReferenceConfig{PromptMaxChars: 32000, MaxImages: refs, MaxImageBytes: 30 * 1024 * 1024}, Size: ImageSizeConfig{Parameter: "size", Values: sizes, Default: "2K", AllowCustom: true}, Quality: ImageQualityConfig{Default: "auto"}, TransparentBackground: VideoBooleanConfig{Supported: modern}, SequentialGeneration: VideoBooleanConfig{Supported: !modern}, ResponseFormat: ImageResponseFormat{Supported: true}, OutputFormat: ParameterSupport{Supported: modern || family == "lite"}, MaxOutputs: 15}
+		outputFormat := ParameterSupport{Supported: modern || family == "lite"}
+		if outputFormat.Supported {
+			outputFormat.Values = []string{"png", "jpeg"}
+			outputFormat.Default = "png"
+		}
+		return &ImageCapabilityConfig{References: ImageReferenceConfig{PromptMaxChars: 32000, MaxImages: refs, MaxImageBytes: 30 * 1024 * 1024}, Size: ImageSizeConfig{Parameter: "size", Values: sizes, Default: "2K", AllowCustom: true}, Quality: ImageQualityConfig{Default: "auto"}, TransparentBackground: VideoBooleanConfig{Supported: modern}, SequentialGeneration: VideoBooleanConfig{Supported: !modern}, ResponseFormat: ImageResponseFormat{Supported: true}, OutputFormat: outputFormat, MaxOutputs: 15}
 	}
 	if contract, ok := providerpreset.BeefTVImageContract(modelName); ok && protocol == "openai-image" {
 		values := make([]string, 0, len(contract.Sizes))
@@ -64,7 +70,7 @@ func DefaultImageCapabilityConfig(protocol string, modelName string) *ImageCapab
 		}
 		return &ImageCapabilityConfig{
 			References: ImageReferenceConfig{PromptMaxChars: contract.PromptMaxChars, MaxImages: contract.MaxImages, MaxImageBytes: contract.MaxImageBytes},
-			Size:       ImageSizeConfig{Parameter: "size", Values: values, Default: "1:1", AllowCustom: contract.MinSide != contract.MaxSide, Presets: presets},
+			Size:       ImageSizeConfig{Parameter: "size", Values: values, Default: "1:1", AllowCustom: len(presets) == 0 && contract.MinSide != contract.MaxSide, Presets: presets},
 			Quality:    ImageQualityConfig{Default: "auto"}, MaxOutputs: max(1, contract.FixedOutputs), FixedOutputs: contract.FixedOutputs, GenerationOutputs: contract.GenerationOutputs,
 			ResponseFormat: ImageResponseFormat{Supported: contract.FixedOutputs > 0},
 		}
@@ -117,7 +123,11 @@ func DefaultImageCapabilityConfig(protocol string, modelName string) *ImageCapab
 		image.OutputFormat.Supported = false
 		image.MaxOutputs = 4
 	case "agnes-image":
-		agnesImage25Pro := strings.EqualFold(strings.TrimSpace(modelName), "agnes-image-2.5-pro")
+		normalizedAgnesImage := strings.ToLower(strings.TrimSpace(modelName))
+		if idx := strings.LastIndex(normalizedAgnesImage, "/"); idx >= 0 {
+			normalizedAgnesImage = strings.TrimSpace(normalizedAgnesImage[idx+1:])
+		}
+		agnesImage25Pro := normalizedAgnesImage == "agnes-image-2.5-pro"
 		values := []string{"auto", "1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9"}
 		maxImages := 14
 		if agnesImage25Pro {
@@ -150,7 +160,7 @@ func defaultImageSizeValues() []string {
 	return []string{
 		"auto", "1:1", "3:2", "2:3", "4:3", "3:4", "16:9", "21:9", "9:16",
 		"1024x1024", "1360x1024", "1024x1360", "1536x1024", "1024x1536", "1024x1280", "1280x1024", "2048x880", "1824x1024", "1024x1824",
-		"2048x2048", "2304x1728", "1728x2304", "2496x1664", "1664x2496", "1792x2240", "2240x1792", "3136x1344", "2752x1536", "1536x2752",
+		"2048x2048", "2304x1728", "1728x2304", "2496x1664", "1664x2496", "1792x2240", "2240x1792", "3024x1296", "2560x1440", "1440x2560",
 		"2880x2880", "3264x2448", "2448x3264", "3504x2336", "2336x3504", "2560x3200", "3200x2560", "3808x1632", "3840x2160", "2160x3840",
 	}
 }
@@ -279,8 +289,10 @@ func validateImageCapabilityConfig(value *ImageCapabilityConfig) error {
 	}
 	seenPresets := make(map[string]bool)
 	for _, preset := range value.Size.Presets {
-		if preset.Tier != "1k" && preset.Tier != "2k" && preset.Tier != "4k" {
-			return kernel.BadAuthRequest("图片分辨率档位仅支持 1K、2K、4K")
+		switch strings.ToLower(strings.TrimSpace(preset.Tier)) {
+		case "0.5k", "1k", "1.5k", "2k", "3k", "4k":
+		default:
+			return kernel.BadAuthRequest("图片分辨率档位仅支持 0.5K、1K、1.5K、2K、3K、4K")
 		}
 		parts := strings.Split(preset.Ratio, ":")
 		if len(parts) != 2 {
@@ -288,10 +300,11 @@ func validateImageCapabilityConfig(value *ImageCapabilityConfig) error {
 		}
 		w, ew := strconv.Atoi(parts[0])
 		h, eh := strconv.Atoi(parts[1])
-		if ew != nil || eh != nil || w <= 0 || h <= 0 || w > 100000 || h > 100000 || max(w, h) > min(w, h)*3 {
+		if ew != nil || eh != nil || w <= 0 || h <= 0 || w > 100000 || h > 100000 || max(w, h) > min(w, h)*16 {
 			return kernel.BadAuthRequest("图片预设比例无效")
 		}
-		if preset.Width <= 0 || preset.Height <= 0 || max(preset.Width, preset.Height) > 3840 || max(preset.Width, preset.Height) > min(preset.Width, preset.Height)*3 || preset.Width*preset.Height < 655360 || preset.Width*preset.Height > 8294400 || preset.Size != fmt.Sprintf("%dx%d", preset.Width, preset.Height) {
+		pixels := int64(preset.Width) * int64(preset.Height)
+		if preset.Width <= 0 || preset.Height <= 0 || max(preset.Width, preset.Height) > 65536 || max(preset.Width, preset.Height) > min(preset.Width, preset.Height)*16 || pixels < 65536 || pixels > 16777216 || preset.Size != fmt.Sprintf("%dx%d", preset.Width, preset.Height) {
 			return kernel.BadAuthRequest("图片预设像素尺寸无效")
 		}
 		// 容许像素取整误差，但不能将横屏尺寸标记成竖屏或其他比例。
@@ -306,7 +319,7 @@ func validateImageCapabilityConfig(value *ImageCapabilityConfig) error {
 		for b != 0 {
 			a, b = b, a%b
 		}
-		key := fmt.Sprintf("%s:%d:%d", preset.Tier, w/a, h/a)
+		key := fmt.Sprintf("%s:%d:%d", strings.ToLower(strings.TrimSpace(preset.Tier)), w/a, h/a)
 		if seenPresets[key] {
 			return kernel.BadAuthRequest("图片尺寸预设重复")
 		}
@@ -315,7 +328,7 @@ func validateImageCapabilityConfig(value *ImageCapabilityConfig) error {
 		if value.Size.Parameter == "aspect_ratio" {
 			requestValue = preset.Ratio
 		}
-		if !containsCapabilityString(value.Size.Values, requestValue) {
+		if !value.Size.AllowCustom && !containsCapabilityString(value.Size.Values, requestValue) {
 			return kernel.BadAuthRequest("图片预设必须包含在尺寸支持值中")
 		}
 	}
@@ -333,7 +346,94 @@ func validateImageCapabilityConfig(value *ImageCapabilityConfig) error {
 	if !value.TransparentBackground.Supported {
 		value.TransparentBackground.Default = false
 	}
+	if err := validateImageOutputFormat(&value.OutputFormat); err != nil {
+		return err
+	}
+	if err := validateImageControlSpecs(value.Controls); err != nil {
+		return err
+	}
 	return nil
+}
+
+func validateImageOutputFormat(format *ParameterSupport) error {
+	if format == nil {
+		return nil
+	}
+	if len(format.Values) > 0 {
+		cleaned := make([]string, 0, len(format.Values))
+		for _, item := range format.Values {
+			trimmed := strings.ToLower(strings.TrimSpace(item))
+			if trimmed == "" {
+				return kernel.BadAuthRequest("图片输出格式值不能为空")
+			}
+			cleaned = appendUniqueString(cleaned, trimmed)
+		}
+		format.Values = cleaned
+	}
+	format.Default = strings.ToLower(strings.TrimSpace(format.Default))
+	if format.Default != "" && len(format.Values) > 0 && !containsCapabilityString(format.Values, format.Default) {
+		return kernel.BadAuthRequest("默认图片输出格式必须属于支持值")
+	}
+	return nil
+}
+
+func validateImageControlSpecs(controls map[string]ImageControlSpec) error {
+	for rawKey, spec := range controls {
+		if strings.TrimSpace(rawKey) == "" {
+			return kernel.BadAuthRequest("图片控制项名称不能为空")
+		}
+		kind := strings.ToLower(strings.TrimSpace(spec.Type))
+		switch kind {
+		case "", "string", "integer", "number", "boolean":
+		default:
+			return kernel.BadAuthRequest("图片控制项类型不受支持")
+		}
+		if spec.Min != nil && (math.IsNaN(*spec.Min) || math.IsInf(*spec.Min, 0)) {
+			return kernel.BadAuthRequest("图片控制项最小值无效")
+		}
+		if spec.Max != nil && (math.IsNaN(*spec.Max) || math.IsInf(*spec.Max, 0)) {
+			return kernel.BadAuthRequest("图片控制项最大值无效")
+		}
+		if spec.Min != nil && spec.Max != nil && *spec.Min > *spec.Max {
+			return kernel.BadAuthRequest("图片控制项最小值不能大于最大值")
+		}
+		if spec.Step != nil {
+			if math.IsNaN(*spec.Step) || math.IsInf(*spec.Step, 0) || *spec.Step <= 0 {
+				return kernel.BadAuthRequest("图片控制项步长必须大于 0")
+			}
+			if kind == "integer" && math.Trunc(*spec.Step) != *spec.Step {
+				return kernel.BadAuthRequest("整数类型控制项步长必须是正整数")
+			}
+		}
+		if spec.MaxChars < 0 {
+			return kernel.BadAuthRequest("图片控制项最大字符数无效")
+		}
+		for _, item := range spec.Enum {
+			if !isImageControlScalar(item) {
+				return kernel.BadAuthRequest("图片控制项可选值必须是基础标量类型")
+			}
+		}
+		if spec.Default != nil && !isImageControlScalar(spec.Default) {
+			return kernel.BadAuthRequest("图片控制项默认值必须是基础标量类型")
+		}
+		for depKey, depVal := range spec.VisibleWhen {
+			if strings.TrimSpace(depKey) == "" || !isImageControlScalar(depVal) {
+				return kernel.BadAuthRequest("图片控制项显示条件无效")
+			}
+		}
+	}
+	return nil
+}
+
+func isImageControlScalar(value any) bool {
+	switch typed := value.(type) {
+	case string, bool, int, int64:
+		return true
+	case float64:
+		return !math.IsNaN(typed) && !math.IsInf(typed, 0)
+	default:
+		return false
+	}
 }
 
 func isExtendedGPTImageModel(protocol, modelName string) bool {
@@ -347,8 +447,17 @@ func isExtendedGPTImageModel(protocol, modelName string) bool {
 
 // Upgrade only the old built-in GPT image choices; keep other stored limits.
 func applyModelSpecificImageCapability(profile *ImageCapabilityConfig, protocol string, modelName string, _ string) *ImageCapabilityConfig {
-	if providerpreset.SeedreamFamily(modelName) != "" || isMossImageModel(modelName) {
-		return DefaultImageCapabilityConfig(protocol, modelName)
+	if providerpreset.SeedreamFamily(modelName) != "" {
+		if profile == nil {
+			return DefaultImageCapabilityConfig(protocol, modelName)
+		}
+		return profile
+	}
+	if isMossImageModel(modelName) {
+		if profile == nil {
+			return DefaultImageCapabilityConfig(protocol, modelName)
+		}
+		return profile
 	}
 	name := strings.ToLower(strings.TrimSpace(modelName))
 	if profile == nil || protocol != "openai-image" || (name != "gpt-image-2" && !isExtendedGPTImageModel(protocol, name)) {
@@ -375,6 +484,23 @@ func applyModelSpecificImageCapability(profile *ImageCapabilityConfig, protocol 
 		}
 	}
 	return &result
+}
+
+// ImageCapabilityAllowsEmptyPrompt 判断服务端声明的图片模型是否属于纯参考图转换（如智能抠图）：
+// 不接受尺寸参数（size.parameter == "none"）、支持参考图输入且提示词上限为 0。
+func ImageCapabilityAllowsEmptyPrompt(profile *ImageCapabilityConfig) bool {
+	return profile != nil &&
+		strings.EqualFold(strings.TrimSpace(profile.Size.Parameter), "none") &&
+		profile.References.MaxImages > 0 &&
+		profile.References.PromptMaxChars == 0
+}
+
+// ImageTaskAllowsEmptyPrompt 判断单次图片任务在服务端能力声明下是否允许空提示词。
+func ImageTaskAllowsEmptyPrompt(profile *ImageCapabilityConfig, input TaskInput) bool {
+	return input.Mode == "image" &&
+		len(input.ReferenceImages) > 0 &&
+		strings.TrimSpace(metadataString(input.Metadata, "maskEditMode")) == "" &&
+		ImageCapabilityAllowsEmptyPrompt(profile)
 }
 
 func validateImageTask(profile *ImageCapabilityConfig, input TaskInput) error {
@@ -407,6 +533,9 @@ func validateImageTask(profile *ImageCapabilityConfig, input TaskInput) error {
 	}
 	modelName := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(input.Config.Model)), "models/")
 	if len(input.ReferenceImages) > profile.References.MaxImages {
+		if profile.References.MaxImages == 0 {
+			return kernel.BadAuthRequest("当前图片模型仅支持文生图，不支持图片重绘")
+		}
 		return kernel.BadAuthRequest(fmt.Sprintf("当前图片模型最多支持 %d 张参考图", profile.References.MaxImages))
 	}
 	for _, media := range input.ReferenceImages {
@@ -414,19 +543,24 @@ func validateImageTask(profile *ImageCapabilityConfig, input TaskInput) error {
 			return kernel.BadAuthRequest("参考图片文件超过当前模型大小限制")
 		}
 	}
-	if input.Mask != nil && !profile.References.MaskSupported {
+	localComposite := metadataString(input.Metadata, "maskEditMode") == "local-composite"
+	if localComposite && (input.Mask == nil || len(input.ReferenceImages) != 1) {
+		return kernel.BadAuthRequest("局部融合需要一张原图和一张蒙版")
+	}
+	if input.Mask != nil && !profile.References.MaskSupported && !localComposite {
 		return kernel.BadAuthRequest("当前图片模型不支持蒙版编辑")
 	}
-	if profile.Size.Parameter != "none" && !profile.Size.AllowCustom && strings.TrimSpace(input.Config.Size) != "" && !containsCapabilityString(profile.Size.Values, input.Config.Size) {
+	sizeValue := canonicalCatalogImageSize(profile.Size.Values, input.Config.Size)
+	if profile.Size.Parameter != "none" && !profile.Size.AllowCustom && strings.TrimSpace(sizeValue) != "" && !containsCapabilityString(profile.Size.Values, sizeValue) {
 		return kernel.BadAuthRequest("图片尺寸不在当前模型支持范围内")
 	}
-	if !sourced && profile.Size.Parameter == "size" && profile.Size.AllowCustom && strings.HasPrefix(modelName, "gpt-image-2") && !containsCapabilityString(profile.Size.Values, input.Config.Size) {
-		if err := validateGPTImage2CustomSize(input.Config.Size); err != nil {
+	if !sourced && profile.Size.Parameter == "size" && profile.Size.AllowCustom && strings.HasPrefix(modelName, "gpt-image-2") && !containsCapabilityString(profile.Size.Values, sizeValue) {
+		if err := validateGPTImage2CustomSize(sizeValue); err != nil {
 			return kernel.BadAuthRequest(err.Error())
 		}
 	}
-	if !sourced && profile.Size.Parameter == "size" && profile.Size.AllowCustom && isMossImageModel(modelName) && !containsCapabilityString(profile.Size.Values, input.Config.Size) {
-		if err := validateMossImageCustomSize(input.Config.Size); err != nil {
+	if !sourced && profile.Size.Parameter == "size" && profile.Size.AllowCustom && isMossImageModel(modelName) && !containsCapabilityString(profile.Size.Values, sizeValue) {
+		if err := validateMossImageCustomSize(sizeValue); err != nil {
 			return kernel.BadAuthRequest(err.Error())
 		}
 	}
@@ -434,7 +568,7 @@ func validateImageTask(profile *ImageCapabilityConfig, input TaskInput) error {
 	if profile.Quality.Supported && quality != "" && !strings.EqualFold(quality, "auto") && !strings.EqualFold(quality, "any") && !imageQualityValueAllowed(profile.Quality.Values, quality) {
 		return kernel.BadAuthRequest("图片质量不在当前模型支持范围内")
 	}
-	if err := validateImagePresetSelection(profile, qualityForImageValidation(quality, profile.Quality.Default), kernel.FirstNonEmpty(input.Config.Size, profile.Size.Default)); err != nil {
+	if err := validateImagePresetSelection(profile, qualityForImageValidation(quality, profile.Quality.Default), kernel.FirstNonEmpty(sizeValue, profile.Size.Default)); err != nil {
 		return err
 	}
 	count, err := strconv.Atoi(strings.TrimSpace(input.Config.Count))
@@ -452,6 +586,14 @@ func qualityForImageValidation(quality string, fallback string) string {
 		return fallback
 	}
 	return kernel.FirstNonEmpty(quality, fallback)
+}
+
+func canonicalCatalogImageSize(values []string, raw string) string {
+	trimmed := strings.TrimSpace(strings.ReplaceAll(raw, "×", "x"))
+	if strings.EqualFold(trimmed, "3360x1440") && containsCapabilityString(values, "3376x1440") && !containsCapabilityString(values, "3360x1440") {
+		return "3376x1440"
+	}
+	return raw
 }
 
 func validateImagePresetSelection(profile *ImageCapabilityConfig, quality, ratio string) error {

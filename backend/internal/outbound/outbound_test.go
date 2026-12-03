@@ -9,9 +9,13 @@ import (
 	"net/url"
 	"testing"
 	"time"
+
+	"infinite-canvas/backend/internal/desktopnet"
 )
 
 func TestOutboundTransportUsesEnvironmentProxyAndHonorsNoProxy(t *testing.T) {
+	t.Cleanup(func() { _ = desktopnet.SetMode(desktopnet.DefaultMode) })
+	_ = desktopnet.SetMode(desktopnet.ModeSystem)
 	t.Setenv("HTTP_PROXY", "http://172.24.176.1:10808")
 	t.Setenv("HTTPS_PROXY", "http://172.24.176.1:10808")
 	t.Setenv("NO_PROXY", ".se7endot.top,100.64.0.0/10")
@@ -38,6 +42,8 @@ func TestOutboundTransportUsesEnvironmentProxyAndHonorsNoProxy(t *testing.T) {
 }
 
 func TestConfiguredProxyHostIsTrustedAsDeploymentEgress(t *testing.T) {
+	t.Cleanup(func() { _ = desktopnet.SetMode(desktopnet.DefaultMode) })
+	_ = desktopnet.SetMode(desktopnet.ModeSystem)
 	t.Setenv("HTTPS_PROXY", "http://172.24.176.1:10808")
 	if !configuredProxyAddress("172.24.176.1:10808") {
 		t.Fatal("configuredProxyHost() rejected the configured private proxy")
@@ -48,7 +54,11 @@ func TestConfiguredProxyHostIsTrustedAsDeploymentEgress(t *testing.T) {
 }
 
 func TestNormalizeOutboundHeadersAllowsCustomUserAgent(t *testing.T) {
-	headers, err := NormalizeOutboundHeaders([]OutboundHeader{{Name: "user-agent", Value: "Custom Gateway/2.0"}, {Name: "X-Gateway-Tenant", Value: "tenant-a"}})
+	headers, err := NormalizeOutboundHeaders([]OutboundHeader{
+		{Name: "user-agent", Value: "Custom Gateway/2.0"},
+		{Name: "X-Gateway-Tenant", Value: "tenant-a"},
+		{Name: "cf-aig-authorization", Value: "Bearer gw-token"},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,11 +71,17 @@ func TestNormalizeOutboundHeadersAllowsCustomUserAgent(t *testing.T) {
 	if got := request.Header.Get("X-Gateway-Tenant"); got != "tenant-a" {
 		t.Fatalf("X-Gateway-Tenant = %q", got)
 	}
+	if got := request.Header.Get("Cf-Aig-Authorization"); got != "Bearer gw-token" {
+		t.Fatalf("Cf-Aig-Authorization = %q", got)
+	}
 }
 
 func TestNormalizeOutboundHeadersRejectsUnsafeAndDuplicateValues(t *testing.T) {
 	tests := [][]OutboundHeader{
 		{{Name: "Authorization", Value: "Bearer attacker"}},
+		{{Name: "x-api-key", Value: "sk-ant-override"}},
+		{{Name: "X-Beeftv-Agent-Token", Value: "internal-override"}},
+		{{Name: "X-Title", Value: "牛肉TV"}},
 		{{Name: "X-Test", Value: "safe\r\ninjected: true"}},
 		{{Name: "X-Test", Value: "one"}, {Name: "x-test", Value: "two"}},
 	}

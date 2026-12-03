@@ -1,10 +1,14 @@
 import React, { useLayoutEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { App, Button, ConfigProvider, Select } from "antd";
 import { MemoryRouter } from "react-router";
+import { WorkspaceSettingsModalHost } from "@/components/account-settings/account-settings-modal";
+import { AppWorkspaceShell } from "@/components/layout/app-top-nav";
 import { BeefTVConnectionProvider } from "@/components/layout/beeftv-connection-provider";
+import { WorkspaceSidebarNav } from "@/components/layout/workspace-sidebar-nav";
 import { WorkspaceSidebarAccount } from "@/components/layout/workspace-sidebar-account";
-import { WorkspaceSidebarSocialLinks } from "@/components/layout/workspace-sidebar-social-links";
+import { WorkspaceSidebarHelp } from "@/components/layout/workspace-sidebar-help";
 import { AppModal } from "@/components/ui/product/app-modal";
 import { getAntThemeConfig, getWorkspaceAntThemeConfig } from "@/lib/app-theme";
 import { applySkinTheme, DEFAULT_CLASSIC_SKIN, duplicateSkinDefinition, type SkinModeTokens } from "@/lib/skin-themes";
@@ -12,6 +16,9 @@ import { PluginCard } from "@/pages/plugins/plugin-card";
 import { normalizePublicAppearance, useAppearanceStore } from "@/stores/use-appearance-store";
 import { useThemeStore } from "@/stores/use-theme-store";
 import rawGlobalsCss from "@/styles/globals.css?raw";
+import rawTokensCss from "@/styles/theme-tokens.css?raw";
+import rawTailwindThemeCss from "@/styles/tailwind-theme.css?raw";
+import { inlineLocalCssImports } from "../helpers/app-style-source";
 import { activate } from "../../../plugin-packages/beeftv-plugin-market/client/index.js";
 import type { PluginCenterSectionContribution } from "@/lib/plugins/plugin-types";
 import "@/styles/workspace-product.css";
@@ -19,10 +26,16 @@ import "@/pages/plugins/plugins.css";
 
 const globalsStyle = document.createElement("style");
 globalsStyle.dataset.globalsBase = "true";
-globalsStyle.textContent = rawGlobalsCss
+const localStyles: Record<string, string> = { "./theme-tokens.css": rawTokensCss, "./tailwind-theme.css": rawTailwindThemeCss };
+globalsStyle.textContent = inlineLocalCssImports(rawGlobalsCss, (specifier) => {
+    if (!Object.hasOwn(localStyles, specifier)) throw new Error(`Missing fixture CSS import: ${specifier}`);
+    return { id: specifier, css: localStyles[specifier] };
+})
     .replace(/^@(?:import|source|custom-variant)\b[^\n]*$/gm, "")
     .replace(/^@theme\s+[^{]*\{[\s\S]*?\n\}/gm, "")
     .replace(/@apply\b[^;\n]*;/g, "");
+// The raw fixture CSS does not compile Tailwind utilities.
+globalsStyle.textContent += ".sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }";
 document.head.prepend(globalsStyle);
 
 const workspaceTheme = getWorkspaceAntThemeConfig();
@@ -50,11 +63,15 @@ activate({
 
 const SimpleMarkdown = ({ source, className }: { source: string; className?: string }) => <div className={className}>{source}</div>;
 
+const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
 function Harness() {
     const [collapsed, setCollapsed] = useState(false);
     const activeTheme = useThemeStore((state) => state.theme);
     const appearance = useAppearanceStore((state) => state.appearance);
     const dark = activeTheme === "dark";
+    const showFullSidebar = new URLSearchParams(location.search).has("utility");
+    const showWorkspaceShell = new URLSearchParams(location.search).has("shell");
     const showMarket = location.pathname === "/market";
 
     useLayoutEffect(() => {
@@ -68,37 +85,46 @@ function Harness() {
     }, [activeTheme, appearance.activeSkin, dark]);
 
     return (
-        <ConfigProvider theme={getAntThemeConfig(dark, appearance.activeSkin)}>
-            <ConfigProvider theme={workspaceTheme}>
-                <App>
-                    <MemoryRouter>
-                        <BeefTVConnectionProvider>
-                            <main className="app-user-workspace app-product-workspace" style={{ padding: 20, width: "100%", maxWidth: 960, boxSizing: "border-box" }}>
-                                {showMarket && MarketSection ? (
-                                    <MarketSection
-                                        pluginId="beeftv-plugin-market"
-                                        Card={PluginCard}
-                                        Button={Button}
-                                        DetailsModal={AppModal}
-                                        Markdown={SimpleMarkdown}
-                                        RegistrySelect={Select}
-                                        installedPlugins={[]}
-                                    />
-                                ) : (
-                                    <>
-                                        <Button onClick={() => setCollapsed((value) => !value)}>切换侧栏收起</Button>
-                                        <div style={{ width: collapsed ? 56 : 240 }}>
-                                            <WorkspaceSidebarSocialLinks collapsed={collapsed} onExpand={() => setCollapsed(false)} />
-                                            <WorkspaceSidebarAccount collapsed={collapsed} />
+        <QueryClientProvider client={queryClient}>
+            <ConfigProvider theme={getAntThemeConfig(dark, appearance.activeSkin)}>
+                <ConfigProvider theme={workspaceTheme}>
+                    <App>
+                        <MemoryRouter>
+                            <BeefTVConnectionProvider>
+                                {showWorkspaceShell ? <AppWorkspaceShell><main>工作区</main></AppWorkspaceShell> : <>
+                                <main className="app-user-workspace app-product-workspace" style={{ padding: 20, width: "100%", maxWidth: 960, boxSizing: "border-box" }}>
+                                    {showMarket && MarketSection ? (
+                                        <MarketSection
+                                            pluginId="beeftv-plugin-market"
+                                            Card={PluginCard}
+                                            Button={Button}
+                                            DetailsModal={AppModal}
+                                            Markdown={SimpleMarkdown}
+                                            RegistrySelect={Select}
+                                            installedPlugins={[]}
+                                        />
+                                    ) : showFullSidebar ? (
+                                        <div style={{ width: 236, height: 680, display: "flex" }}>
+                                            <WorkspaceSidebarNav collapsed={collapsed} onNavigate={() => {}} onOpenSearch={() => {}} onExpand={() => setCollapsed(false)} onCollapse={() => setCollapsed(true)} />
                                         </div>
-                                    </>
-                                )}
-                            </main>
-                        </BeefTVConnectionProvider>
-                    </MemoryRouter>
-                </App>
+                                    ) : (
+                                        <>
+                                            <Button onClick={() => setCollapsed((value) => !value)}>切换侧栏收起</Button>
+                                            <div style={{ width: collapsed ? 64 : 236 }}>
+                                                <WorkspaceSidebarHelp collapsed={collapsed} />
+                                                <WorkspaceSidebarAccount collapsed={collapsed} />
+                                            </div>
+                                        </>
+                                    )}
+                                </main>
+                                <WorkspaceSettingsModalHost />
+                                </>}
+                            </BeefTVConnectionProvider>
+                        </MemoryRouter>
+                    </App>
+                </ConfigProvider>
             </ConfigProvider>
-        </ConfigProvider>
+        </QueryClientProvider>
     );
 }
 

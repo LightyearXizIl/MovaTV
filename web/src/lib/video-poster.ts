@@ -1,4 +1,5 @@
 import { videoFrameSeekSeconds, waitForPresentedVideoFrame } from "@/lib/canvas/canvas-video-frame";
+import { isUndecodableVideoTrack } from "@/lib/video-player-policy";
 
 export type CapturedVideoPoster = {
     width: number;
@@ -80,10 +81,17 @@ function captureVideoPosterNow(source: string, options: CaptureVideoPosterOption
         video.muted = true;
         video.playsInline = true;
         if (isCrossOriginHttpUrl(source)) video.crossOrigin = "anonymous";
-        video.onloadedmetadata = readMetadata;
+        video.onloadedmetadata = () => {
+            readMetadata();
+            if (isUndecodableVideoTrack(video)) finish(metadata);
+        };
         video.onerror = () => finish(metadata);
         video.onloadeddata = () => {
             readMetadata();
+            if (isUndecodableVideoTrack(video)) {
+                finish(metadata);
+                return;
+            }
             if (signal?.aborted) {
                 fail(abortError());
                 return;
@@ -199,7 +207,7 @@ function isCrossOriginHttpUrl(source: string) {
 }
 
 /** Audio track inspection is not standardized across browsers. */
-export function detectVideoAudioTrack(video: HTMLMediaElement): boolean | undefined {
+export function detectVideoAudioTrack(video: HTMLMediaElement, options?: { allowCaptureStream?: boolean }): boolean | undefined {
     const tracks = (video as HTMLVideoElement & { audioTracks?: { length: number } }).audioTracks;
     if (tracks && typeof tracks.length === "number") {
         // A zero-length list before media data is loaded can mean that the
@@ -219,11 +227,15 @@ export function detectVideoAudioTrack(video: HTMLMediaElement): boolean | undefi
     const webkitAudioDecodedByteCount = (video as HTMLVideoElement & { webkitAudioDecodedByteCount?: number }).webkitAudioDecodedByteCount;
     if (typeof webkitAudioDecodedByteCount === "number" && video.readyState >= 3 && webkitAudioDecodedByteCount > 0) return true;
 
+    if (options?.allowCaptureStream === false) return undefined;
+
     const captureStream = (video as HTMLVideoElement & { captureStream?: () => MediaStream }).captureStream;
     if (typeof captureStream === "function") {
         try {
-            const audioTracks = captureStream.call(video).getAudioTracks();
-            if (audioTracks.length > 0) return true;
+            const stream = captureStream.call(video);
+            const hasTrack = stream.getAudioTracks().length > 0;
+            stream.getTracks?.().forEach((track) => track.stop());
+            if (hasTrack) return true;
         } catch {
             // Some browsers expose captureStream but reject it for remote media.
         }

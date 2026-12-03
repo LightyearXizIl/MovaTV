@@ -1,7 +1,25 @@
+import { isManagedGatewayEndpoint } from "@/lib/channel-url";
 import { isVolcengineArkVideoProtocol, type ModelProtocol } from "@/lib/model-protocols";
 
 /** 0 means no documented local character limit; the supplier still validates. */
 export const DEFAULT_VIDEO_PROMPT_MAX_CHARS = 0;
+
+export type VideoPromptExpansionMode = "disabled" | "fast" | "balanced" | "quality";
+export type VideoDamageLevel = "light" | "medium" | "heavy";
+
+export type VideoGenerationControlsCapability = {
+    seed?: boolean;
+    promptExpansionModes?: VideoPromptExpansionMode[];
+    damageLevels?: VideoDamageLevel[];
+};
+
+export type VideoGenerationControls = {
+    seed?: number;
+    prompt_expansion_mode?: VideoPromptExpansionMode;
+    enable_safety_checker?: boolean;
+    sync_mode?: boolean;
+    damage_level?: VideoDamageLevel;
+};
 
 export type VideoCapabilityConfig = {
     references: {
@@ -50,6 +68,9 @@ export type VideoCapabilityConfig = {
     durationSupported?: boolean;
     taskTypeConstraints?: boolean;
     middleFrame?: boolean;
+    referenceOrder?: boolean;
+    preferReferenceMode?: boolean;
+    controls?: VideoGenerationControlsCapability;
     ratios: string[];
     defaultRatio: string;
     resolutions: string[];
@@ -58,6 +79,7 @@ export type VideoCapabilityConfig = {
     watermark: { supported: boolean; default: boolean };
     draft?: { supported: boolean; default: boolean };
     returnLastFrame?: { supported: boolean; default: boolean };
+    webSearch?: { supported: boolean; default: boolean };
     operations: string[];
     defaultOperation: string;
     operationReferences?: Record<string, Partial<Pick<VideoCapabilityConfig["references"], "minImages" | "maxImages" | "maxVideos" | "maxAudios">>>;
@@ -198,6 +220,30 @@ function sanitizeCatalogDuration(input: Record<string, unknown>): VideoCapabilit
     return { selection, values, default: defaultValue };
 }
 
+const VALID_PROMPT_EXPANSION_MODES = new Set<VideoPromptExpansionMode>(["disabled", "fast", "balanced", "quality"]);
+const VALID_DAMAGE_LEVELS = new Set<VideoDamageLevel>(["light", "medium", "heavy"]);
+
+function sanitizeCatalogControls(value: unknown): VideoGenerationControlsCapability | null {
+    const raw = catalogObject(value);
+    if (!raw) return null;
+    const controls: VideoGenerationControlsCapability = {};
+    if ("seed" in raw && raw.seed !== undefined) {
+        if (typeof raw.seed !== "boolean") return null;
+        controls.seed = raw.seed;
+    }
+    if ("promptExpansionModes" in raw && raw.promptExpansionModes !== undefined) {
+        const modes = catalogStringList(raw.promptExpansionModes, true);
+        if (!modes || modes.some((mode) => !VALID_PROMPT_EXPANSION_MODES.has(mode as VideoPromptExpansionMode))) return null;
+        controls.promptExpansionModes = modes as VideoPromptExpansionMode[];
+    }
+    if ("damageLevels" in raw && raw.damageLevels !== undefined) {
+        const levels = catalogStringList(raw.damageLevels, true);
+        if (!levels || levels.some((level) => !VALID_DAMAGE_LEVELS.has(level as VideoDamageLevel))) return null;
+        controls.damageLevels = levels as VideoDamageLevel[];
+    }
+    return controls;
+}
+
 export function sanitizeServerVideoCapability(value: unknown): VideoCapabilityConfig | null {
     const object = catalogObject(value);
     if (!object || !catalogNumbersFinite(object)) return null;
@@ -255,9 +301,22 @@ export function sanitizeServerVideoCapability(value: unknown): VideoCapabilityCo
         if (typeof object.taskTypeConstraints !== "boolean") return null;
         video.taskTypeConstraints = object.taskTypeConstraints;
     }
-    if ("middleFrame" in object) {
+    if ("middleFrame" in object && object.middleFrame !== undefined) {
         if (typeof object.middleFrame !== "boolean") return null;
         video.middleFrame = object.middleFrame;
+    }
+    if ("referenceOrder" in object && object.referenceOrder !== undefined) {
+        if (typeof object.referenceOrder !== "boolean") return null;
+        video.referenceOrder = object.referenceOrder;
+    }
+    if ("preferReferenceMode" in object && object.preferReferenceMode !== undefined) {
+        if (typeof object.preferReferenceMode !== "boolean") return null;
+        video.preferReferenceMode = object.preferReferenceMode;
+    }
+    if ("controls" in object && object.controls !== undefined) {
+        const controls = sanitizeCatalogControls(object.controls);
+        if (!controls) return null;
+        video.controls = controls;
     }
     if ("draft" in object) {
         const draft = catalogBooleanConfig(object.draft);
@@ -272,6 +331,11 @@ export function sanitizeServerVideoCapability(value: unknown): VideoCapabilityCo
         if (!returnLastFrame) return null;
         video.returnLastFrame = returnLastFrame;
     }
+    if ("webSearch" in object) {
+        const webSearch = catalogBooleanConfig(object.webSearch);
+        if (!webSearch) return null;
+        video.webSearch = webSearch;
+    }
     return video;
 }
 
@@ -279,6 +343,86 @@ export function videoSupportsTaskTypeConstraints(video?: VideoCapabilityConfig |
     if (!video) return false;
     if (typeof video.taskTypeConstraints === "boolean") return video.taskTypeConstraints;
     return Boolean(video.operations?.includes("inpaint") || video.operations?.includes("extend"));
+}
+
+export function videoSupportsAdvancedControls(video?: VideoCapabilityConfig | null): boolean {
+    const controls = video?.controls;
+    if (!controls) return false;
+    return Boolean(controls.seed || controls.promptExpansionModes?.length || controls.damageLevels?.length);
+}
+
+export function normalizeVideoGenerationControls(
+    controlsCap: VideoGenerationControlsCapability | null | undefined,
+    value: VideoGenerationControls | undefined,
+): VideoGenerationControls | undefined {
+    if (!controlsCap || !value) return undefined;
+    const next: VideoGenerationControls = {};
+    if (controlsCap.seed && typeof value.seed === "number" && Number.isSafeInteger(value.seed)) {
+        next.seed = value.seed;
+    }
+    if (
+        controlsCap.promptExpansionModes?.length &&
+        value.prompt_expansion_mode &&
+        controlsCap.promptExpansionModes.includes(value.prompt_expansion_mode)
+    ) {
+        next.prompt_expansion_mode = value.prompt_expansion_mode;
+    }
+    if (
+        controlsCap.damageLevels?.length &&
+        value.damage_level &&
+        controlsCap.damageLevels.includes(value.damage_level)
+    ) {
+        next.damage_level = value.damage_level;
+    }
+    if (typeof value.enable_safety_checker === "boolean") {
+        next.enable_safety_checker = value.enable_safety_checker;
+    }
+    if (typeof value.sync_mode === "boolean") {
+        next.sync_mode = value.sync_mode;
+    }
+    return Object.keys(next).length ? next : undefined;
+}
+
+export function videoSupportsMiddleFrame(video?: VideoCapabilityConfig | null): boolean {
+    return video?.middleFrame === true;
+}
+
+export function videoSupportsReferenceOrder(video?: VideoCapabilityConfig | null): boolean {
+    return video?.referenceOrder === true;
+}
+
+export function videoPrefersReferenceMode(video?: VideoCapabilityConfig | null): boolean {
+    return video?.preferReferenceMode === true;
+}
+
+export function isVideoReferenceMode(
+    video: VideoCapabilityConfig | null | undefined,
+    input: { imageCount: number; characterCount?: number; videoCount: number; audioCount: number },
+    options: { videoEditOperation?: string; videoStartFrameNodeId?: string; videoEndFrameNodeId?: string; videoMiddleFrameNodeId?: string } = {},
+): boolean {
+    if (video && !video.operations.includes("reference_to_video")) return false;
+    const hasExplicitOpRefs = video?.operationReferences !== undefined;
+    const frameRefs = video ? videoReferencesForOperation(video, "image_to_video") : undefined;
+    const maxFrameImages = frameRefs ? Math.min(2, frameRefs.maxImages) : 2;
+    const maxFrameAudios = hasExplicitOpRefs && frameRefs ? frameRefs.maxAudios : 0;
+    const visualCount = input.imageCount + (input.characterCount || 0);
+    const hasFrame = Boolean(options.videoStartFrameNodeId || options.videoEndFrameNodeId || options.videoMiddleFrameNodeId);
+    const audioExceedsDirectMode = visualCount > 0
+        ? input.audioCount > maxFrameAudios
+        : input.audioCount > 0 && (
+              video?.operations.includes("audio_to_video")
+                  ? input.audioCount > (video.operationReferences?.audio_to_video?.maxAudios ?? 1)
+                  : true
+          );
+    return (
+        options.videoEditOperation === "reference_to_video" ||
+        (videoSupportsMiddleFrame(video) && Boolean(options.videoMiddleFrameNodeId)) ||
+        input.videoCount > 0 ||
+        (input.characterCount || 0) > 0 ||
+        visualCount > maxFrameImages ||
+        audioExceedsDirectMode ||
+        (videoPrefersReferenceMode(video) && input.imageCount > 0 && !hasFrame && options.videoEditOperation !== "image_to_video")
+    );
 }
 
 export function versionedVideoCapability(value: unknown, version: string | undefined): VideoCapabilityConfig | null {
@@ -331,6 +475,76 @@ export function defaultVideoCapabilityConfig(protocol?: ModelProtocol, model = "
         video.resolutions = is25 ? ["480p", "720p"] : ["480p", "720p", "1080p"];
         video.defaultResolution = "480p";
         video.operations = ["text_to_video", "image_to_video", "reference_to_video"];
+    }
+    if (protocol === "comfyui" || protocol === "runninghub") {
+        video.references.maxVideos = 3;
+        video.references.maxVideoBytes = 200 * 1024 * 1024;
+        video.references.maxVideoDurationSeconds = 15;
+        video.references.maxAudios = 3;
+        video.references.maxAudioBytes = 15 * 1024 * 1024;
+        video.references.maxAudioDurationSeconds = 15;
+        video.operations = ["text_to_video", "image_to_video", "reference_to_video"];
+    }
+    if (protocol === "vllm-omni-videos") {
+        video.references.maxVideos = 3;
+        video.references.maxVideoBytes = 200 * 1024 * 1024;
+        video.references.maxVideoDurationSeconds = 15;
+        video.references.maxAudios = 3;
+        video.references.maxAudioBytes = 15 * 1024 * 1024;
+        video.references.maxAudioDurationSeconds = 15;
+        video.duration = { selection: "range", min: 1, max: 15, step: 1, default: 5 };
+        video.resolutions = ["480p", "720p", "768p", "1080p", "1440p"];
+        video.defaultResolution = "768p";
+        video.operations = ["text_to_video", "image_to_video", "reference_to_video"];
+    }
+    if (protocol === "openai-videos-media-json") {
+        video.references.maxVideos = 3;
+        video.references.maxVideoBytes = 200 * 1024 * 1024;
+        video.references.maxVideoDurationSeconds = 15;
+        video.references.maxAudios = 3;
+        video.references.maxAudioBytes = 15 * 1024 * 1024;
+        video.references.maxAudioDurationSeconds = 15;
+        video.duration = { selection: "range", min: 1, max: 15, step: 1, default: 5 };
+        video.resolutions = ["768P"];
+        video.defaultResolution = "768P";
+        video.operations = ["text_to_video", "image_to_video", "reference_to_video"];
+    }
+    if (protocol === "dashscope-wan-video") {
+        const wanBase = String(model || "").trim().toLowerCase().split("/").pop() || "";
+        const wanTokens = new Set(wanBase.split(/[-_]+/).filter(Boolean));
+        const isWan3 = /^wan3(?:\.0)?(?:-|$)/.test(wanBase);
+        const isMediaArray = isWan3 || /^wan2\.7(?:-|$)/.test(wanBase);
+        const isR2V = wanTokens.has("r2v");
+        const isT2V = wanTokens.has("t2v") || wanTokens.has("text2video");
+        const isI2V = wanTokens.has("i2v") || wanTokens.has("kf2v") || wanTokens.has("it2v");
+
+        video.duration = isWan3
+            ? { selection: "range", min: 2, max: 30, step: 1, default: 5 }
+            : { selection: "range", min: 1, max: 15, step: 1, default: 5 };
+        video.resolutions = ["480p", "720p", "1080p"];
+        video.defaultResolution = "720p";
+        video.watermark = { supported: true, default: false };
+        if (isMediaArray) {
+            video.ratios = ["adaptive", "16:9", "9:16", "1:1", "4:3", "3:4", "21:9"];
+            video.defaultRatio = "16:9";
+            video.generateAudio = { supported: true, default: false };
+        }
+        if (isT2V) {
+            video.references.maxImages = 0;
+            video.generateAudio = { supported: false, default: false };
+            video.operations = ["text_to_video"];
+        } else if (isR2V || (isMediaArray && !isI2V)) {
+            video.references.maxVideos = 3;
+            video.references.maxVideoBytes = 200 * 1024 * 1024;
+            video.references.maxVideoDurationSeconds = 15;
+            video.references.maxAudios = 3;
+            video.references.maxAudioBytes = 15 * 1024 * 1024;
+            video.references.maxAudioDurationSeconds = 15;
+            video.generateAudio = { supported: true, default: false };
+            video.operations = ["text_to_video", "image_to_video", "reference_to_video"];
+        } else {
+            video.operations = ["text_to_video", "image_to_video"];
+        }
     }
     if (protocol === "volcengine-jimeng-video") {
         video.duration = { selection: "enum", values: [5, 10], default: 5 };
@@ -400,18 +614,15 @@ export function defaultVideoCapabilityConfig(protocol?: ModelProtocol, model = "
         video.watermark = { supported: true, default: false };
         video.operations.push("reference_to_video");
     }
-    if (
-        protocol === "agnes-video" &&
-        ["agnes-video-2.5", "agnes-video-2.5-flash"].includes(
-            String(model ?? "")
-                .trim()
-                .toLowerCase(),
-        )
-    ) {
-        const flash =
-            String(model ?? "")
-                .trim()
-                .toLowerCase() === "agnes-video-2.5-flash";
+    const agnesBaseModel =
+        String(model ?? "")
+            .trim()
+            .toLowerCase()
+            .split("/")
+            .pop()
+            ?.trim() || "";
+    if (protocol === "agnes-video" && ["agnes-video-2.5", "agnes-video-2.5-flash"].includes(agnesBaseModel)) {
+        const flash = agnesBaseModel === "agnes-video-2.5-flash";
         video.references.maxImages = flash ? 5 : 9;
         video.references.maxVideos = flash ? 0 : 3;
         video.references.maxAudios = 3;
@@ -475,9 +686,7 @@ export function alignDocumentedVideoRouteLimits(video: VideoCapabilityConfig | u
         return;
     }
     if (!isSeedance2Family(protocol, modelName)) return;
-    let host = "";
-    try { host = new URL(channel?.baseUrl || "").hostname.toLowerCase(); } catch { /* no public URL */ }
-    const materialHost = ["beeftv.app", "whatstoken.ai", "www.whatstoken.ai"].includes(host) || channel?.id === "beeftv";
+    const materialHost = isManagedGatewayEndpoint(channel?.baseUrl) || channel?.id === "beeftv";
     if ((isVolcengineArkVideoProtocol(protocol) || materialHost) && video.references.minVideoPixels === 409600 && video.references.maxVideoPixels === 8295044) video.references.minVideoPixels = 407696;
     // 输出时长下限官方 4 秒：区间、连续（fractionalMin）和枚举三种配置都要收紧，枚举里的 -1（自动）保留。
     video.duration = tightenDocumentedOutputDuration(video.duration);
@@ -490,7 +699,7 @@ export function isSeedance2Family(protocol: ModelProtocol | undefined, modelName
 
 export function isSeedance25Model(modelName: string) {
     const base = String(modelName).trim().toLowerCase().split("/").pop() || "";
-    return /^seedance-2\.5(?:-|$)/.test(base) || /^(?:doubao|dreamina)-seedance-2[.-]5(?:-|$)/.test(base);
+    return /^(?:(?:doubao|dreamina)-)?seedance-2[.-]5(?:-|$)/.test(base);
 }
 
 export function isSeedance2FastOrMiniModel(modelName: string) {

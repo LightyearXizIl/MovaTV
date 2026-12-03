@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { projectPreviewMedia, projectPreviewMediaCandidates } from "@/components/canvas/canvas-project-card";
 import * as workspaceProject from "@/lib/canvas/canvas-workspace-project";
 import { CanvasNodeType, type CanvasNodeData } from "@/types/canvas";
+import { readStyleSheet } from "./helpers/app-styles";
 
 const node = (id: string, type: CanvasNodeType, metadata: CanvasNodeData["metadata"] = {}): CanvasNodeData => ({
     id,
@@ -37,9 +38,18 @@ describe("project library covers", () => {
         expect(projectPreviewMediaCandidates([image]).map((media) => media.url)).toEqual(["https://example.com/broken.png", "https://example.com/working.png"]);
     });
 
+    test("uses a persisted video poster storageKey even when poster content is absent", () => {
+        const video = node("video", CanvasNodeType.Video, {
+            storageKey: "video:clip-1",
+            videoPreview: { storageKey: "image:poster-only" },
+        });
+        const candidates = projectPreviewMediaCandidates([video]);
+        expect(candidates[0]).toMatchObject({ kind: "image", storageKey: "image:poster-only" });
+    });
+
     test("empty cover contains only the centered icon", () => {
         const component = readFileSync(new URL("../src/components/canvas/canvas-project-card.tsx", import.meta.url), "utf8");
-        const css = readFileSync(new URL("../src/styles/workspace-product.css", import.meta.url), "utf8");
+        const css = readStyleSheet("../src/styles/workspace-product.css");
         expect(component).not.toContain('<span className="canvas-project-empty-image" aria-hidden="true" />');
         expect(css).not.toContain(".canvas-project-empty-image { width: 64px; height: 48px;");
     });

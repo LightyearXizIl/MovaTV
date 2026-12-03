@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-const DefaultURL = "https://beeftv.app/api/beeftv/skillhub/v1"
+const DefaultURL = "https://beeftv.cn/api/beeftv/skillhub/v1"
 const MaxArchiveBytes = 100 << 20
 const MaxPackageBytes = 200 << 20
 const MaxNameRunes = 80
@@ -21,13 +21,9 @@ const MaxDescriptionRunes = 1024
 const ScriptsPrefix = "scripts/"
 const AltScriptsPrefix = "script/"
 
-func IsScriptPath(filePath string) bool {
-	return strings.HasPrefix(filePath, ScriptsPrefix) || strings.HasPrefix(filePath, AltScriptsPrefix)
-}
-
 func HasScripts(files []File) bool {
 	for _, file := range files {
-		if IsScriptPath(file.Path) {
+		if strings.HasPrefix(file.Path, ScriptsPrefix) || strings.HasPrefix(file.Path, AltScriptsPrefix) {
 			return true
 		}
 	}

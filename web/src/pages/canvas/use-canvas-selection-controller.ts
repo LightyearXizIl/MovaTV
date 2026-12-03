@@ -7,6 +7,7 @@ import { applyCanvasSelectionStrategy, canvasSelectionHitsBounds, createCanvasSe
 import { canExportWorkflowResult, workflowAtPoint } from "@/lib/canvas/reusable-workflow-instance";
 import { canvasNodeResourceId } from "@/lib/canvas/canvas-resource-id";
 import { canvasNodeBounds } from "@/lib/canvas/canvas-spatial-index";
+import { useCanvasPickConnectStore } from "@/lib/canvas/canvas-text-mention";
 import type { CanvasNodeData, Position, SelectionBox, ViewportTransform } from "@/types/canvas";
 import type { CanvasPageUiStoreHook } from "@/stores/canvas/use-canvas-page-ui-store";
 
@@ -29,8 +30,8 @@ type UseCanvasSelectionControllerOptions = {
     onAltDragDuplicate?: (nodeIds: string[], delta: Position) => void;
     onBatchConnectionTarget?: (event: ReactMouseEvent | ReactPointerEvent, nodeId: string) => boolean;
     onLinkedFolderDrop?: (folder: CanvasNodeData, nodes: CanvasNodeData[]) => void;
-    onNodeDrop?: (nodeIds: string[], point: Position) => boolean;
-    onNodeDropTarget?: (nodeIds: string[], point: Position) => string | undefined;
+    onNodeDrop?: (nodeIds: string[], point: Position, clientPoint?: Position) => boolean;
+    onNodeDropTarget?: (nodeIds: string[], point: Position, clientPoint?: Position) => string | undefined;
     onDeselect: () => void;
     snapToGrid?: boolean;
 };
@@ -172,12 +173,19 @@ export function useCanvasSelectionController({
         event.stopPropagation();
         if (event.button !== 0) return;
         if (onBatchConnectionTarget?.(event, nodeId)) return;
+        const currentNodes = nodesRef.current;
+        const clickedNode = currentNodes.find((node) => node.id === nodeId);
+        const pickTargetId = useCanvasPickConnectStore.getState().pickConnectTargetNodeId;
+        if (pickTargetId && pickTargetId !== nodeId && pickTargetId === pageUi.getState().dialogNodeId) {
+            // Only source nodes are picked. The prompt's own node can still be dragged.
+            event.preventDefault();
+            if (clickedNode) onNodeClick(clickedNode);
+            return;
+        }
         // Paint order is session-local UI state. Update it once at the start
         // of a real node interaction so dragging also survives deselection.
         onNodeBringToFront?.(nodeId);
         pageUi.getState().setSelectedConnectionId(null);
-        const currentNodes = nodesRef.current;
-        const clickedNode = currentNodes.find((node) => node.id === nodeId);
         const nextSelected = new Set(selectedNodeIdsRef.current);
         const isAltDuplicate = event.altKey && !event.shiftKey && !event.metaKey && !event.ctrlKey && !clickedNode?.metadata?.locked;
         const isSubtractClick = event.altKey && !isAltDuplicate;
@@ -261,7 +269,7 @@ export function useCanvasSelectionController({
         setIsNodeDragging(false);
         setDragPreview(null);
         setAlignmentGuides({});
-        const consumed = !dragRef.current.altDuplicate && dragRef.current.hasMoved && clientX != null && clientY != null && onNodeDrop?.(dragRef.current.draggedNodeIds, screenToCanvas(clientX, clientY));
+        const consumed = !dragRef.current.altDuplicate && dragRef.current.hasMoved && clientX != null && clientY != null && onNodeDrop?.(dragRef.current.draggedNodeIds, screenToCanvas(clientX, clientY), { x: clientX, y: clientY });
         if (dragRef.current.hasMoved && !consumed) {
             if (dragRef.current.altDuplicate && onAltDragDuplicate && clientX != null && clientY != null) {
                 const restored = nodesRef.current.map((node) => {
@@ -312,7 +320,7 @@ export function useCanvasSelectionController({
                 lastFrameDropCheckRef.current = now;
                 const draggedNodeIds = new Set(dragRef.current.draggedNodeIds);
                 setFrameDropTargetId(findFrameDropTargetFromIndex(frameDropIndexRef.current, draggedNodesRef.current, draggedNodeIds, latest));
-                setNodeDropTargetId(onNodeDropTarget?.(dragRef.current.draggedNodeIds, screenToCanvas(event.clientX, event.clientY)));
+                setNodeDropTargetId(onNodeDropTarget?.(dragRef.current.draggedNodeIds, screenToCanvas(event.clientX, event.clientY), { x: event.clientX, y: event.clientY }));
             }
             const source = dragRef.current.draggedNodeIds.length === 1 ? nodesRef.current.find(node => node.id === dragRef.current.draggedNodeIds[0]) : undefined;
             const point = screenToCanvas(event.clientX, event.clientY);

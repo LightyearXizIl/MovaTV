@@ -57,11 +57,28 @@ func RecoverCanvasTaskBindings(deps CanvasBindDeps, task model.Task) error {
 		return err
 	}
 	var last error
+	anyRefused := false
+	anyTransientSkip := false
+	canvasTargets := CanvasBindTargets(task, intents)
+	msgTargets := MessageBindTargets(task, intents)
 	if missing {
 		if HasCanvasBindMarker(task.RecoveryOutcome) {
 			last = deps.Repo.UpdateCanvasBindRecovery(task.UserID, task.ID, nil)
 		}
+		for _, canvasID := range canvasIDs {
+			_ = deps.Repo.UpsertTaskEffect(model.TaskEffect{
+				UserID:   task.UserID,
+				TaskID:   task.ID,
+				Kind:     model.TaskEffectKindCanvasMissing,
+				CanvasID: canvasID,
+				NodeID:   canvasID,
+				Status:   model.TaskEffectStatusPending,
+				Reason:   "canvas_missing",
+			})
+		}
+		_ = deps.Repo.ClearTaskEffectsByKind(task.ID, model.TaskEffectKindTaskBindSettled)
 	} else {
+		_ = deps.Repo.ClearTaskEffectsByKind(task.ID, model.TaskEffectKindCanvasMissing)
 		if len(canvasIDs) > 0 && deps.PrepareSeedream != nil {
 			if err := deps.PrepareSeedream(task); err != nil {
 				return err
@@ -72,12 +89,19 @@ func RecoverCanvasTaskBindings(deps CanvasBindDeps, task model.Task) error {
 				last = err
 			} else if HasWorkflowOutputIntent(task.InputJSON) && deps.DeliverAndIntents != nil {
 				intents = deps.DeliverAndIntents(task)
+				canvasTargets = CanvasBindTargets(task, intents)
+				msgTargets = MessageBindTargets(task, intents)
 			}
 		}
 		if len(canvasIDs) > 0 && deps.HasWorkspaceOps {
 			pass := NewCanvasBindPass(task.RecoveryOutcome)
-			for _, target := range CanvasBindTargets(task, intents) {
+			for _, target := range canvasTargets {
+				if settled, _ := deps.Repo.IsTaskEffectSettled(task.ID, model.TaskEffectKindCanvasBind, target.NodeID, target.OutputIndex, "", ""); settled {
+					pass.Bound(target.NodeID, target.OutputIndex)
+					continue
+				}
 				if pass.Skip(target.NodeID, target.OutputIndex, CanvasRevisionFromRepo(deps.Repo, task)) {
+					anyRefused = true
 					continue
 				}
 				if err := deps.ExecuteCanvasBind(task, target.NodeID, target.OutputIndex); err != nil {
@@ -85,13 +109,28 @@ func RecoverCanvasTaskBindings(deps CanvasBindDeps, task model.Task) error {
 					if deps.Refusal != nil {
 						reason, details = deps.Refusal(err)
 					}
-					if pass.Refused(target.NodeID, target.OutputIndex, reason, details) || SkippableCanvasBindError(err, deps.Refusal) {
+					if pass.Refused(target.NodeID, target.OutputIndex, reason, details) {
+						anyRefused = true
+						if marker, ok := NewCanvasBindRefusal(target.NodeID, target.OutputIndex, reason, details); ok {
+							_ = deps.Repo.MarkTaskEffectRefused(task.UserID, task.ID, model.TaskEffectKindCanvasBind, task.ProjectID, target.NodeID, target.OutputIndex, marker.Reason, marker.Revision)
+						}
+						continue
+					}
+					if SkippableCanvasBindError(err, deps.Refusal) {
+						anyRefused = true
+						if isPermanentSkippableBindReason(reason) {
+							_ = deps.Repo.MarkTaskEffectRefused(task.UserID, task.ID, model.TaskEffectKindCanvasBind, task.ProjectID, target.NodeID, target.OutputIndex, reason, 0)
+						} else if reason != "" {
+							anyTransientSkip = true
+							_ = deps.Repo.RecordTaskEffectAttemptFailure(task.UserID, task.ID, model.TaskEffectKindTaskBindSettled, task.ProjectID, reason)
+						}
 						continue
 					}
 					last = err
 					continue
 				}
 				pass.Bound(target.NodeID, target.OutputIndex)
+				_ = deps.Repo.MarkTaskEffectSettled(task.UserID, task.ID, model.TaskEffectKindCanvasBind, task.ProjectID, target.NodeID, target.OutputIndex, "", "")
 			}
 			if marker, changed, err := pass.Finish(); err != nil {
 				last = err
@@ -103,14 +142,40 @@ func RecoverCanvasTaskBindings(deps CanvasBindDeps, task model.Task) error {
 		}
 	}
 	if deps.HasWorkspaceOps && deps.ExecuteMessageBind != nil {
-		for _, target := range MessageBindTargets(task, intents) {
-			if err := deps.ExecuteMessageBind(task, target.ConversationID, target.MessageID, target.OutputIndex); err != nil {
-				last = err
+		for _, target := range msgTargets {
+			if terminal, _ := deps.Repo.IsTaskEffectTerminal(task.ID, model.TaskEffectKindMessageAttach, "", target.OutputIndex, target.ConversationID, target.MessageID); terminal {
+				continue
 			}
+			if err := deps.ExecuteMessageBind(task, target.ConversationID, target.MessageID, target.OutputIndex); err != nil {
+				if SkippableCanvasBindError(err, deps.Refusal) {
+					anyRefused = true
+					reason := ""
+					if deps.Refusal != nil {
+						reason, _ = deps.Refusal(err)
+					}
+					if isPermanentSkippableBindReason(reason) {
+						_ = deps.Repo.MarkMessageEffectRefused(task.UserID, task.ID, target.ConversationID, target.MessageID, target.OutputIndex, reason)
+					} else if reason != "" {
+						anyTransientSkip = true
+						_ = deps.Repo.RecordTaskEffectAttemptFailure(task.UserID, task.ID, model.TaskEffectKindTaskBindSettled, task.ProjectID, reason)
+					}
+					continue
+				}
+				last = err
+				continue
+			}
+			_ = deps.Repo.MarkTaskEffectSettled(task.UserID, task.ID, model.TaskEffectKindMessageAttach, "", "", target.OutputIndex, target.ConversationID, target.MessageID)
 		}
 	}
 	if projectID := strings.TrimSpace(task.ProjectID); projectID != "" && deps.ReconcileTurnaround != nil {
 		deps.ReconcileTurnaround(task.UserID, projectID)
+	}
+	if last != nil {
+		_ = deps.Repo.RecordTaskEffectAttemptFailure(task.UserID, task.ID, model.TaskEffectKindTaskBindSettled, task.ProjectID, last.Error())
+	} else if !missing && !anyRefused && (len(canvasIDs) == 0 || deps.HasWorkspaceOps) && (len(intents) > 0 || len(canvasTargets) > 0 || len(msgTargets) > 0 || TargetBindingFromInput(task.InputJSON).Empty()) {
+		_ = deps.Repo.MarkTaskEffectSettled(task.UserID, task.ID, model.TaskEffectKindTaskBindSettled, task.ProjectID, "", 0, "", "")
+	} else if !missing && anyRefused && !anyTransientSkip {
+		_ = deps.Repo.ClearPendingTaskEffectsByKind(task.ID, model.TaskEffectKindTaskBindSettled)
 	}
 	return last
 }
@@ -132,7 +197,7 @@ func RecoverPendingCanvasBindings(
 	cursorMu.Lock()
 	currentAfter := *afterID
 	cursorMu.Unlock()
-	tasks, err := repo.SucceededTasksForDelivery(currentAfter, limit)
+	tasks, err := repo.PendingCanvasBindTasks(currentAfter, limit)
 	if err != nil {
 		if BindInfrastructureUnavailable(err) {
 			return nil
@@ -140,7 +205,7 @@ func RecoverPendingCanvasBindings(
 		return err
 	}
 	if len(tasks) == 0 && currentAfter != "" {
-		tasks, err = repo.SucceededTasksForDelivery("", limit)
+		tasks, err = repo.PendingCanvasBindTasks("", limit)
 		if err != nil {
 			if BindInfrastructureUnavailable(err) {
 				return nil
@@ -162,6 +227,18 @@ func RecoverPendingCanvasBindings(
 		}
 	}
 	return last
+}
+
+func isPermanentSkippableBindReason(reason string) bool {
+	switch reason {
+	case "conversation_deleted", "message_deleted", "message_mismatch", "conversation_mismatch",
+		"message_task_mismatch", "task_not_found", "task_foreign",
+		"resource_foreign", "asset_foreign", "unsupported_result_shape",
+		"effect_identity_mismatch":
+		return true
+	default:
+		return false
+	}
 }
 
 func SkippableCanvasBindError(err error, refusal func(error) (string, map[string]any)) bool {
@@ -310,16 +387,24 @@ func ExecuteRouteAttemptLoop(ctx context.Context, deps RouteExecuteDeps, task *m
 }
 
 func FailTimelineTask(repo *repository.Repository, logInfo func(userID, taskID, msg, extra string), task *model.Task, stage string, message string) error {
+	if task.FailureDiagnostics == nil {
+		task.FailureDiagnostics = buildLocalTaskFailureDiagnostics(task, stage, message)
+	}
 	done, err := repo.UpdateTaskTerminalState(task.ID, task.LeaseOwner, model.TaskStatusRunning, model.TaskStatusFailed, stage, message, "", time.Now(), task.FailureDiagnostics)
 	if err != nil {
-		return fmt.Errorf("写入转写失败态失败: %w", err)
+		return fmt.Errorf("写入任务失败态失败: %w", err)
 	}
 	if !done {
 		return fmt.Errorf("时间线任务状态或租约已变化：%w", repository.ErrTaskStateConflict)
 	}
 	label := "时间线转写失败"
-	if task.Type == model.TaskTypeDepthCapture {
+	switch task.Type {
+	case model.TaskTypeTimelineRender:
+		label = "时间线渲染失败"
+	case model.TaskTypeDepthCapture:
 		label = "深度处理失败"
+	case model.TaskTypeCanvasMediaTransform:
+		label = "媒体处理失败"
 	}
 	if logInfo != nil {
 		logInfo(task.UserID, task.ID, fmt.Sprintf("%s: %s", label, message), "")
@@ -329,7 +414,7 @@ func FailTimelineTask(repo *repository.Repository, logInfo func(userID, taskID, 
 
 func UpdateTimelineTaskProgress(repo *repository.Repository, task *model.Task, stage string, progress int) error {
 	if err := repo.UpdateTaskProgressForLease(task.ID, task.LeaseOwner, stage, progress); err != nil {
-		return fmt.Errorf("更新转写进度失败: %w", err)
+		return fmt.Errorf("更新任务进度失败: %w", err)
 	}
 	return nil
 }
@@ -349,7 +434,7 @@ func ProcessTimelineTranscription(
 		return FailTimelineTask(repo, logInfo, task, "转写失败", "任务缺少有效的资源引用")
 	}
 	if input.Model == "" && baseURL == "" {
-		return FailTimelineTask(repo, logInfo, task, "转写失败", "未配置本地转写服务：请设置 CANVAS_WHISPER_BASE_URL 指向 whisper.cpp 服务")
+		return FailTimelineTask(repo, logInfo, task, "转写失败", transcription.LocalWhisperUnconfiguredMessage)
 	}
 	if err := requireFeature(); err != nil {
 		return FailTimelineTask(repo, logInfo, task, "转写失败", "字幕转写暂未开放")
@@ -431,6 +516,36 @@ func BindTranscriptionModel(beef *beeftv.Service, modelID string) (string, error
 	return cred.TokenID, nil
 }
 
+// ResolveTranscriptionClient constructs a transcription.Client for either free
+// local whisper.cpp (modelID == "") or a catalog-verified paid cloud Whisper model.
+func ResolveTranscriptionClient(ctx context.Context, beef *beeftv.Service, modelID string) (*transcription.Client, error) {
+	_ = ctx
+	modelID = strings.TrimSpace(modelID)
+	if modelID == "" {
+		baseURL := strings.TrimSpace(os.Getenv(transcription.BaseURLEnv))
+		if baseURL == "" {
+			return nil, kernel.BadAuthRequest(transcription.LocalWhisperUnconfiguredMessage)
+		}
+		return transcription.NewClient(baseURL), nil
+	}
+	tokenID, err := BindTranscriptionModel(beef, modelID)
+	if err != nil {
+		return nil, err
+	}
+	cred, err := beef.Resolve()
+	if err != nil || tokenID == "" || cred.TokenID != tokenID {
+		return nil, kernel.BadAuthRequest("BeefTV 连接已改变，请重新提交转写")
+	}
+	if _, err := outbound.ValidateOutboundURL(cred.BaseURL); err != nil {
+		return nil, kernel.BadAuthRequest("云端转写地址不可用，请重新连接 BeefTV")
+	}
+	client := transcription.NewClient(cred.BaseURL)
+	client.HTTP = outbound.OutboundHTTPClient(20 * time.Minute)
+	client.Model = modelID
+	client.APIKey = cred.APIKey
+	return client, nil
+}
+
 type TimelineRenderPlanRequest struct {
 	Timeline editing.Project      `json:"timeline"`
 	Sources  []editing.SourceMeta `json:"sources"`
@@ -490,8 +605,10 @@ func ProcessTimelineRender(
 			renderCleanup()
 		}
 	}()
+	lastProgress := task.Progress
 	resource, err := resources.RecoverOwned(task.UserID, TimelineRenderArtifactIdentity(task.ID), func() (localasset.RecoveredArtifact, error) {
 		rendered, cleanup, renderErr := renderer(task.UserID).Render(ctx, plan, func(stage string, percent int) error {
+			lastProgress = percent
 			return UpdateTimelineTaskProgress(repo, task, stage, percent)
 		})
 		renderCleanup = cleanup
@@ -510,6 +627,11 @@ func ProcessTimelineRender(
 		}, nil
 	})
 	if err != nil {
+		if logInfo != nil && plan != nil {
+			specSummary := fmt.Sprintf("render_spec segments=%d audio=%d subtitles=%d size=%dx%d fps=%d durationMs=%d burnSubtitles=%t lastProgress=%d",
+				len(plan.Segments), len(plan.Audio), len(plan.Subtitles), plan.Output.Width, plan.Output.Height, plan.Output.FPS, plan.DurationMs, plan.SubtitleSRT != "", lastProgress)
+			logInfo(task.UserID, task.ID, "时间线渲染参数摘要", specSummary)
+		}
 		return FailTimelineTask(repo, logInfo, task, "渲染失败", err.Error())
 	}
 	if resource == nil {
@@ -546,4 +668,68 @@ func ProcessTimelineRender(
 	}
 	logInfo(task.UserID, task.ID, fmt.Sprintf("时间线渲染完成，时长 %.1fs", float64(resource.DurationMs)/1000), "")
 	return nil
+}
+
+func buildLocalTaskFailureDiagnostics(task *model.Task, stage, message string) *model.TaskFailureDiagnostics {
+	if task == nil {
+		return nil
+	}
+	source := "local_media"
+	if task.Type == model.TaskTypeTimelineRender {
+		source = "local_render"
+	}
+	diagStage, code := classifyLocalTaskFailure(task.Type, stage, message)
+	return generation.SanitizeTaskDiagnostics(&model.TaskFailureDiagnostics{
+		Source:          source,
+		Stage:           diagStage,
+		ExecutionResult: "failed",
+		ProviderCode:    code,
+		Summary:         generation.DiagnosticSummary(message),
+		CapturedAt:      time.Now().UTC().Format(time.RFC3339Nano),
+	})
+}
+
+func classifyLocalTaskFailure(taskType, stage, message string) (string, string) {
+	lower := strings.ToLower(strings.TrimSpace(message))
+	switch taskType {
+	case model.TaskTypeTimelineRender:
+		switch {
+		case strings.Contains(lower, "卡死") || strings.Contains(lower, "停滞") || strings.Contains(lower, "stall") || strings.Contains(lower, "无进度"):
+			return "stall", "ffmpeg_stalled"
+		case strings.Contains(lower, "超时") || strings.Contains(lower, "timeout") || strings.Contains(lower, "deadline"):
+			return "encode", "ffmpeg_timeout"
+		case strings.Contains(lower, "font") || strings.Contains(lower, "字体") || strings.Contains(lower, "字幕"):
+			return "encode", "ffmpeg_font_error"
+		case strings.Contains(lower, "libx264") || strings.Contains(lower, "h264") || strings.Contains(lower, "encoder"):
+			return "encode", "ffmpeg_encoder_unavailable"
+		case strings.Contains(lower, "校验") || strings.Contains(lower, "verify") || strings.Contains(lower, "probe"):
+			return "verify", "render_output_invalid"
+		case strings.Contains(lower, "快照") || strings.Contains(lower, "轨道") || strings.Contains(lower, "片段") || strings.Contains(lower, "渲染命令"):
+			return "compile", "render_compile_failed"
+		case strings.Contains(lower, "保存") || strings.Contains(lower, "读取渲染产物") || strings.Contains(lower, "序列化"):
+			return "persist", "render_persist_failed"
+		case strings.Contains(lower, "ffmpeg"):
+			return "encode", "ffmpeg_render_failed"
+		default:
+			return "encode", "local_render_failed"
+		}
+	case model.TaskTypeTimelineTranscription:
+		switch {
+		case strings.Contains(lower, "whisper"):
+			return "transcribe", "local_whisper_unconfigured"
+		case strings.Contains(lower, "beeftv"):
+			return "transcribe", "beeftv_not_connected"
+		case strings.Contains(lower, "资源引用"):
+			return "prepare", "source_missing"
+		default:
+			return "transcribe", "transcription_failed"
+		}
+	case model.TaskTypeDepthCapture:
+		return "depth", "depth_capture_failed"
+	default:
+		if strings.Contains(strings.ToLower(stage), "人物替换") {
+			return "process", "character_replace_failed"
+		}
+		return "process", "local_media_failed"
+	}
 }

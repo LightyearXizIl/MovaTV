@@ -36,6 +36,14 @@ func (r *Repository) CanvasProjectMetadata(userID, id string) (*model.CanvasProj
 	return &project, err
 }
 
+func (r *Repository) CanvasProjectRevision(userID, id string) (int64, error) {
+	var row struct {
+		Revision int64
+	}
+	err := r.db.Model(&model.CanvasProject{}).Select("revision").Where("id = ? AND user_id = ?", id, userID).Take(&row).Error
+	return row.Revision, err
+}
+
 func (r *Repository) CanvasSnapshots(userID, canvasID string, limit int) ([]model.CanvasSnapshot, error) {
 	items := []model.CanvasSnapshot{}
 	err := r.db.Select(canvasSnapshotSummaryColumns).Where("user_id = ? AND canvas_id = ?", userID, canvasID).
@@ -136,6 +144,7 @@ func (r *Repository) SaveCanvasWithSnapshot(project *model.CanvasProject, snapsh
 	})
 	if err == nil {
 		*project = next
+		r.recordOrNotifyCanvasChanged(project.UserID, project.ID, project.Revision)
 	}
 	return err
 }
@@ -156,6 +165,7 @@ func (r *Repository) SaveAssetsAndCanvasWithSnapshot(items []model.Asset, projec
 	})
 	if err == nil {
 		*project = next
+		r.recordOrNotifyCanvasChanged(project.UserID, project.ID, project.Revision)
 	}
 	return err
 }

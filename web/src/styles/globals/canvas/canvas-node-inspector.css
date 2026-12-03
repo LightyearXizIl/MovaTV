@@ -1,0 +1,201 @@
+@layer utilities {
+    /* 框选移动期只标记发生变化的 DOM 节点，避免每帧提交 React 选择状态。 */
+    [data-node-id][data-canvas-selection-preview="include"] {
+        outline: calc(2px * var(--canvas-live-inverse-scale)) solid var(--workspace-accent);
+        outline-offset: calc(3px * var(--canvas-live-inverse-scale));
+        border-radius: var(--node-radius);
+    }
+
+    [data-node-id][data-canvas-selection-preview="remove"] {
+        outline: calc(2px * var(--canvas-live-inverse-scale)) dashed var(--destructive);
+        outline-offset: calc(3px * var(--canvas-live-inverse-scale));
+        border-radius: var(--node-radius);
+        opacity: 0.72;
+    }
+
+    [data-canvas-pan-state="grab"] [data-node-id] {
+        cursor: grab !important;
+    }
+
+    /* 静止期用最终倍率重新排版 DOM，避免 Windows Chromium 复用交互期的低分辨率合成纹理。 */
+    .canvas-world-layer {
+        transform: translate(var(--canvas-live-x), var(--canvas-live-y)) scale(var(--canvas-live-scale-ratio));
+        transform-origin: 0 0;
+        will-change: transform;
+    }
+
+    .canvas-world-raster-layer {
+        /* 使用标准 transform，避免搜狗 Chromium 对 zoom 下绝对定位的偏移。 */
+        transform: scale(var(--canvas-committed-scale));
+        transform-origin: 0 0;
+    }
+
+    @supports (font: -apple-system-body) {
+        /* Screen-sized titles counter-scale during zoom. Keep their repaint
+           separate from media; otherwise each title dirties a shared surface
+           containing the full image. Use this only for windows of up to 32
+           mounted nodes and outside reduced-effects mode so zoomed-in dense
+           canvases do not exhaust GPU backing stores. */
+        [data-canvas-world-raster-layer]:not(:has(> .node-element:nth-of-type(33))) > .node-element:not([data-reduce-media-effects="true"]) > .canvas-node-external-header,
+        [data-canvas-world-raster-layer]:not(:has(> .node-element:nth-of-type(33))) > .node-element:not([data-reduce-media-effects="true"]) > .canvas-node-shell {
+            will-change: transform;
+        }
+    }
+
+    [data-canvas-viewport-interacting="true"] :where(.canvas-connection-flow, .canvas-connection-comet, .canvas-connection-draft) { animation: none !important; }
+    .canvas-editor-shell[data-canvas-editor-panel-open="true"] :where(.canvas-connection-flow, .canvas-connection-comet) { animation: none !important; }
+    [data-canvas-viewport-interacting="true"] :where(.canvas-node-toolbar, [data-canvas-node-panel]) { will-change: transform; }
+
+    [data-canvas-viewport-interacting="true"] :where(.canvas-node-toolbar, .canvas-node-toolbar > div, [data-canvas-node-panel], [data-canvas-node-panel] .canvas-floating-panel, [data-canvas-node-panel] .canvas-node-panel-placement-change) {
+        animation-play-state: paused !important;
+        filter: none !important;
+        backdrop-filter: none !important;
+    }
+
+    /* 节点内的徽章和按钮也用了毛玻璃。平移、缩放、拖动节点及多节点性能模式下关掉逐帧采样模糊。 */
+    :is([data-canvas-viewport-interacting="true"], [data-canvas-node-dragging="true"]) [data-canvas-world-layer] :where(*, *::before, *::after),
+    [data-canvas-world-layer] [data-reduce-media-effects="true"] :where(*, *::before, *::after) {
+        -webkit-backdrop-filter: none !important;
+        backdrop-filter: none !important;
+    }
+
+    /* 平移、缩放期间每条连线只画一条单色主线：底衬描边、光晕、端点、流光都先不画。
+       透明的点击路径不产生绘制，保留不动。 */
+    [data-canvas-viewport-interacting="true"] g[data-canvas-connection-id] > :not(.canvas-connection-line, [data-connection-id], defs) { display: none; }
+
+    /* 缩放进入概览画布时，手势期间保留在 DOM 中的非固定卡片仅隐藏绘制与命中，避免 display: none 重建渲染树与合成层。 */
+    [data-canvas-lod-dom-hidden="true"] .node-element:not([data-node-lod-pinned="true"]) { visibility: hidden !important; pointer-events: none !important; }
+
+    /* 节点状态徽章 success 淡出动画（对应 #97 决策2）*/
+    @keyframes canvas-status-success-fade {
+        0% { opacity: 1; transform: scale(1); }
+        70% { opacity: 1; transform: scale(1); }
+        100% { opacity: 0; transform: scale(0.9); }
+    }
+
+    /* 节点内进度：上游百分比久未变化时改为循环扫描，不再显示停住的进度条。
+       减少动效时不动，只铺一层浅色满条，表示仍在进行。 */
+    @keyframes canvas-node-progress-indeterminate {
+        0% { transform: translateX(-100%); }
+        100% { transform: translateX(350%); }
+    }
+    .canvas-node-progress-indeterminate {
+        width: 28%;
+        animation: canvas-node-progress-indeterminate 1.6s ease-in-out infinite;
+    }
+    @media (prefers-reduced-motion: reduce) {
+        .canvas-node-progress-indeterminate {
+            width: 100%;
+            opacity: 0.45;
+            animation: none;
+        }
+    }
+
+    /* 选中节点时播放有限次流光脉冲后静止为清晰高亮线，避免非合成的 stroke-dashoffset
+       无限重绘导致大画布和 Windows ANGLE GPU 进程持续满载。 */
+    .canvas-connection-flow {
+        animation: canvas-connection-flow 1.25s var(--motion-ease-linear) 2;
+    }
+
+    /* 流光：一小段高亮沿连线跑。周期与上面的虚线流动刻意错开，两者同频会锁成
+       一条整体平移的虚线、看不出「有光在走」。只在选中/关联态渲染（见 canvas-connections.tsx）。 */
+    .canvas-connection-comet {
+        animation: canvas-connection-comet 2.1s var(--motion-ease-out) 1 forwards;
+    }
+
+    .canvas-connection-draft {
+        animation: canvas-connection-flow 0.9s var(--motion-ease-linear) infinite;
+    }
+
+    @keyframes canvas-panel-in {
+        from {
+            opacity: 0;
+            filter: saturate(0.92);
+        }
+
+        to {
+            opacity: 1;
+            filter: saturate(1);
+        }
+    }
+
+    @keyframes canvas-node-panel-placement-blur {
+        from { opacity: .78; filter: blur(4px); }
+        to { opacity: 1; filter: blur(0); }
+    }
+
+    .canvas-node-panel-placement-change {
+        animation: canvas-node-panel-placement-blur 180ms var(--motion-ease-out) both;
+    }
+
+    @keyframes canvas-connection-flow {
+        to {
+            stroke-dashoffset: -44;
+        }
+    }
+
+    /* 位移量必须等于 dasharray 之和（16 + 118），否则循环处会跳一下 */
+    @keyframes canvas-connection-comet {
+        to {
+            stroke-dashoffset: -134;
+        }
+    }
+
+
+    .generation-failure-notice { display: flex; min-width: 0; flex-direction: column; gap: 8px; color: var(--foreground); text-align: left; }
+    .generation-failure-notice.is-compact { align-items: center; gap: 7px; text-align: center; }
+    .generation-failure-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+    .generation-failure-notice.is-compact .generation-failure-meta { justify-content: center; }
+    .generation-failure-notice .generation-failure-meta .generation-failure-billing-pill { display: inline-flex; align-items: center; gap: 5px; border: 1px solid rgba(16, 185, 129, 0.32); border-radius: var(--r-full); background: rgba(16, 185, 129, 0.13); padding: 2px 8px; color: color-mix(in srgb, var(--palette-status-success) 78%, var(--foreground)); font-size: var(--fs-caption); font-weight: 550; line-height: 1.35; }
+    .generation-failure-notice .generation-failure-meta .generation-failure-billing-pill svg { width: 12px; height: 12px; }
+    .generation-failure-reason, .generation-failure-action, .generation-failure-upstream, .generation-failure-stage-hint { margin: 0; overflow-wrap: anywhere; text-wrap: pretty; }
+    .generation-failure-reason { color: color-mix(in srgb, var(--destructive) 86%, var(--foreground)); font-size: var(--typ-caption); font-weight: 600; line-height: 1.5; }
+    .generation-failure-notice.is-uncertain .generation-failure-reason { color: var(--foreground); }
+    .generation-failure-action { color: color-mix(in srgb, var(--foreground) 80%, transparent); font-size: var(--fs-caption); line-height: 1.55; }
+    .generation-failure-stage-hint { width: 100%; border: 1px solid rgba(128, 128, 128, 0.16); border-radius: var(--r-sm); background: rgba(128, 128, 128, 0.08); padding: 6px 9px; color: color-mix(in srgb, var(--foreground) 78%, transparent); font-size: var(--fs-caption); line-height: 1.5; text-align: left; }
+    .generation-failure-ref-list { display: flex; width: 100%; flex-wrap: wrap; gap: 6px; }
+    .generation-failure-notice.is-compact .generation-failure-ref-list { justify-content: center; }
+    .generation-failure-notice .generation-failure-ref-list .generation-failure-ref-chip { display: inline-flex; max-width: 100%; min-height: 28px; align-items: center; gap: 6px; border: 1px solid rgba(128, 128, 128, 0.24); border-radius: var(--r-md); background: rgba(128, 128, 128, 0.1); padding: 3px 8px 3px 4px; color: var(--foreground); font-size: var(--fs-caption); font-weight: 500; line-height: 1.3; cursor: pointer; transition: background-color var(--motion-state) ease, border-color var(--motion-state) ease; }
+    .generation-failure-notice .generation-failure-ref-list .generation-failure-ref-chip:hover { border-color: rgba(128, 128, 128, 0.38); background: rgba(128, 128, 128, 0.18); }
+    .generation-failure-notice .generation-failure-ref-list .generation-failure-ref-chip svg { width: 12px; height: 12px; }
+    .generation-failure-ref-thumb { display: grid; width: 20px; height: 20px; flex-shrink: 0; place-items: center; overflow: hidden; border-radius: var(--r-xs); background: rgba(128, 128, 128, 0.16); color: color-mix(in srgb, var(--foreground) 72%, transparent); }
+    .generation-failure-ref-label { display: inline-flex; min-width: 0; align-items: center; overflow: hidden; white-space: nowrap; }
+    .generation-failure-ref-title { max-width: 108px; overflow: hidden; color: color-mix(in srgb, var(--foreground) 66%, transparent); text-overflow: ellipsis; white-space: nowrap; }
+    .generation-failure-upstream { color: color-mix(in srgb, var(--foreground) 68%, transparent); font-size: var(--fs-caption); line-height: 1.5; }
+    .generation-failure-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding-top: 2px; }
+    .generation-failure-notice.is-compact .generation-failure-actions { justify-content: center; }
+    .generation-failure-notice .generation-failure-actions .generation-failure-button { display: inline-flex; height: 32px; min-height: 32px; align-items: center; justify-content: center; gap: 5px; border: 1px solid rgba(128, 128, 128, 0.22); border-radius: var(--r-md); background: rgba(128, 128, 128, 0.1); padding: 0 11px; color: var(--foreground); font-size: var(--fs-caption); font-weight: 550; line-height: 1; white-space: nowrap; cursor: pointer; transition: background-color var(--motion-state) ease, border-color var(--motion-state) ease; }
+    .generation-failure-notice .generation-failure-actions .generation-failure-button:hover:not(:disabled) { border-color: rgba(128, 128, 128, 0.36); background: rgba(128, 128, 128, 0.18); }
+    .generation-failure-notice .generation-failure-actions .generation-failure-button.is-primary { border-color: transparent; background: var(--control-check-bg); color: var(--control-check-fg); }
+    .generation-failure-notice .generation-failure-actions .generation-failure-button.is-primary:hover:not(:disabled) { border-color: transparent; background: var(--control-check-hover-bg); }
+    .generation-failure-notice .generation-failure-actions .generation-failure-button svg { width: 14px; height: 14px; }
+    .generation-failure-notice.is-compact .generation-failure-actions .generation-failure-button { height: 30px; min-height: 30px; padding: 0 10px; font-size: var(--fs-caption); }
+    @keyframes canvas-batch-child-in {
+        from {
+            opacity: 0;
+            transform: translate(var(--batch-from-x), var(--batch-from-y)) rotate(var(--batch-from-rotate)) scale(0.72);
+        }
+
+        72% {
+            opacity: 1;
+            transform: translate(0, 0) rotate(-1deg) scale(1.015);
+        }
+
+        to {
+            opacity: 1;
+            transform: translate(0, 0) rotate(0) scale(1);
+        }
+    }
+
+    @keyframes canvas-batch-child-out {
+        from {
+            opacity: 1;
+            transform: translate(0, 0) rotate(0) scale(1);
+        }
+
+        to {
+            opacity: 0;
+            transform: translate(var(--batch-from-x), var(--batch-from-y)) rotate(var(--batch-from-rotate)) scale(0.72);
+        }
+    }
+}

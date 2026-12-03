@@ -1,31 +1,16 @@
 import type { ComponentType, MouseEventHandler, ReactNode } from "react";
+import type { ProviderExternalAssetRef } from "@/lib/provider-external-assets";
 import type { Asset } from "@/stores/use-asset-store";
 import type { CanvasNodeData } from "@/types/canvas";
+import type { TimelineProject } from "@/types/timeline";
 
 export const PLUGIN_API_VERSION = "beeftv.plugin/v1" as const;
 export const PLUGIN_API_VERSION_V2 = "beeftv.plugin/v2" as const;
 export const PLUGIN_API_VERSION_V3 = "beeftv.plugin/v3" as const;
 
-export type EditorSlotKind =
-    | "timeline-panel"
-    | "preview-renderer"
-    | "inspector"
-    | "asset-ingest"
-    | "subtitle-tool"
-    | "transcription-provider"
-    | "export-renderer"
-    | "ai-assistant";
+export type EditorPluginPermission = "timeline.read" | "timeline.write" | "timeline.command" | "export.run";
 
-export type EditorSlotContribution = {
-    slot: EditorSlotKind;
-    priority?: number;
-};
-
-export type EditorPluginPermission = "timeline.read" | "timeline.command" | "export.run";
-
-export type PluginContributionsV2 = PluginContributions & {
-    editorSlots?: EditorSlotContribution[];
-};
+export type PluginContributionsV2 = PluginContributions;
 
 // 注意：必须把 permissions 一并 Omit 掉再完全替换，否则数组交叉类型会被归约为 v1 的 PluginPermission[]，v2 权限字面量无法赋值。
 export type PluginManifestV2 = Omit<PluginManifest, "apiVersion" | "contributes" | "permissions"> & {
@@ -67,9 +52,11 @@ export type PluginProviderOperation = {
 export type PluginProviderContribution = {
     id: string;
     label: string;
+    legacyAliases?: string[];
     capabilities: ProtocolCapability[];
     scopes: ProtocolScope[];
     baseUrl?: string;
+    passthroughMediaSchemes?: string[];
     auth?: { type: "bearer" | "api-key" | "custom"; field: string; header?: string };
     parameters?: PluginParameter[];
     create: PluginProviderOperation;
@@ -125,6 +112,7 @@ export type PluginPermission =
     | "generation.run"
     | "ai.text"
     | "media.read"
+    | "skill.write"
     | "usage.read"
     | "external.open"
     | "ui.slot"
@@ -198,26 +186,6 @@ export type PluginAiTextService = {
     requestToolResponse: (request: PluginTextRequest) => Promise<PluginTextResponse>;
 };
 
-export type PluginHostServices = {
-    ai?: {
-        text?: PluginAiTextService;
-    };
-    media?: {
-        resolve: (reference: { url?: string; dataUrl?: string; kind?: string }, signal?: AbortSignal) => Promise<{ dataUrl: string; mimeType: string }>;
-    };
-    usage?: {
-        list: (scope?: string) => Promise<ReadonlyArray<Record<string, unknown>>>;
-    };
-};
-
-export type PluginHostContext = {
-    manifest: PluginManifest | PluginManifestV2;
-    permissions: ReadonlySet<PluginPermission | EditorPluginPermission>;
-    storage: PluginStorage;
-    config: Readonly<PluginInstallation["config"]>;
-    services?: PluginHostServices;
-};
-
 export type PromptOptimizationMode = "expand" | "refine" | "style" | "model-adapt" | "reference";
 
 export type PromptOptimizationInput = {
@@ -282,6 +250,8 @@ export type ExternalAssetItem = {
     folderIds?: string[];
     folderPath?: string[];
     description?: string;
+    /** 外部供应商素材库绑定的原生引用（如 asset://...）；命中兼容渠道时跳过上传直接透传。 */
+    providerAsset?: ProviderExternalAssetRef;
     metadata?: Record<string, unknown>;
 };
 
@@ -314,17 +284,10 @@ export type RegisteredPlugin = {
     agentActions?: PluginAgentAction[];
     /** Pure, bounded projection: never return embedded media or provider credentials. */
     readAgentNode?: (node: import("@/types/canvas").CanvasNodeData, snapshot: import("@/lib/canvas/canvas-operation-contract").CanvasSnapshot) => Record<string, unknown>;
-    /** v1 或 v2 插件清单；v2 清单结构为 v1 超集（含 editorSlots 声明）。 */
+    /** v1、v2 或 v3 插件清单。 */
     manifest: PluginManifest | PluginManifestV2;
     source?: "bundled" | "uploaded" | string;
-    activate?: (context: PluginHostContext) => Promise<void> | void;
-    deactivate?: (context: PluginHostContext) => Promise<void> | void;
     setup?: (host: BeefTVPluginHost) => Promise<(() => void) | void> | (() => void) | void;
-    createAssetSource?: (context: PluginHostContext) => AssetSourceProvider;
-    createPromptOptimizer?: (context: PluginHostContext) => PromptOptimizerProvider;
-    /** v2 插件由注册器从 manifest 提取的编辑器插槽声明（v1 插件无此字段）。 */
-    editorSlots?: EditorSlotContribution[];
-    /** v2 插件 UI 插槽的实际渲染函数由插件 activate() 阶段经 registerEditorSlot 提供。 */
 };
 
 export type PluginInstallation = {
@@ -336,31 +299,44 @@ export type PluginInstallation = {
     lastError?: string;
 };
 
-// ── Section 5.2: 27 Frontend UI Extension Slots ──────────────────────────────
+// ── Section 5.2: 19 Frontend UI Extension Slots ──────────────────────────────
 
 export type PluginCanvasNodeProps = {
     node: CanvasNodeData;
     nodeId: string;
+    projectId?: string;
     selected: boolean;
     theme: "light" | "dark";
+    canvasTheme?: unknown;
+    host?: BeefTVPluginHost;
     data: Record<string, unknown>;
+    upstreamNodes?: CanvasNodeData[];
     updateData: (patch: Record<string, unknown>) => void;
+    updateNodeData?: (patch: Record<string, unknown>) => void;
+    updateMetadata?: (nodeId: string, patch: Record<string, unknown>) => void;
+    updateNode?: (nodeId: string, updater: (current: CanvasNodeData) => CanvasNodeData) => void;
+    openVideoSegment?: (node: CanvasNodeData) => void;
     updateContent: (content: string) => void;
 };
 
 export type PluginCanvasNodeSlotContribution = {
-    type: string;
+    type?: string;
+    id?: string;
     label: string;
     defaultTitle?: string;
     icon?: ReactNode;
     defaultSize?: { width: number; height: number };
+    minSize?: { width: number; height: number };
     ports?: { inputs?: string[]; outputs?: string[] };
     component?: ComponentType<PluginCanvasNodeProps>;
+    render?: ComponentType<PluginCanvasNodeProps>;
     schema?: Record<string, unknown>;
     category?: "creation" | "source" | "annotation" | "plugin";
     allowCreateFromMenu?: boolean;
     acceptsInputKind?: "image" | "video" | "audio" | "text" | Array<"image" | "video" | "audio" | "text">;
     maxInputCount?: number;
+    inputKind?: "image" | "video" | "audio" | "text";
+    resourceKind?: (node: CanvasNodeData) => "image" | "video" | "audio" | null;
     showOutputConnection?: boolean;
 };
 
@@ -368,6 +344,9 @@ export type PluginCanvasAddNodeMenuContext = {
     projectId?: string;
     canvasId?: string;
     position: { x: number; y: number };
+    handlers?: {
+        onAddExtensionNode: (nodeType: string) => void;
+    };
     createNode: (input: {
         type: string;
         position?: { x: number; y: number };
@@ -377,7 +356,7 @@ export type PluginCanvasAddNodeMenuContext = {
     }) => Promise<string | null> | string | null;
 };
 
-export type PluginCanvasAddNodeMenuContribution = {
+type PluginCanvasAddNodeMenuBase = {
     id: string;
     label: string;
     description?: string;
@@ -385,8 +364,19 @@ export type PluginCanvasAddNodeMenuContribution = {
     group?: string;
     keywords?: string[];
     order?: number;
-    onSelect: (ctx: PluginCanvasAddNodeMenuContext) => void | Promise<void>;
 };
+
+export type PluginCanvasAddNodeMenuContribution = PluginCanvasAddNodeMenuBase &
+    (
+        | {
+              nodeType: string;
+              onSelect?: (ctx: PluginCanvasAddNodeMenuContext) => void | Promise<void>;
+          }
+        | {
+              nodeType?: string;
+              onSelect: (ctx: PluginCanvasAddNodeMenuContext) => void | Promise<void>;
+          }
+    );
 
 export type CanvasToolContext = {
     projectId?: string;
@@ -401,9 +391,15 @@ export type CanvasToolDescriptor = {
     label: string;
     icon?: ReactNode;
     order?: number;
+    defaultOrder?: number;
+    defaultVisible?: boolean;
     shortcut?: string;
     when?: (ctx: CanvasToolContext) => boolean;
+    applicable?: (ctx: CanvasToolContext) => boolean;
+    disabled?: (ctx: CanvasToolContext) => boolean;
+    active?: (ctx: CanvasToolContext) => boolean;
     onClick?: (ctx: CanvasToolContext) => void | Promise<void>;
+    run?: (ctx: CanvasToolContext) => void | Promise<void>;
     render?: ComponentType<CanvasToolContext>;
 };
 
@@ -421,10 +417,13 @@ export type PluginCanvasContextMenuContribution = {
     id: string;
     label: string;
     icon?: ReactNode;
+    target?: "canvas" | "node" | "both";
     shortcut?: string;
     order?: number;
     when?: (ctx: PluginCanvasContextMenuContext) => boolean;
+    applicable?: (ctx: PluginCanvasContextMenuContext) => boolean;
     onSelect: (ctx: PluginCanvasContextMenuContext) => void | Promise<void>;
+    run?: (ctx: PluginCanvasContextMenuContext) => void | Promise<void>;
 };
 
 export type PluginCanvasNodePanelProps = {
@@ -472,6 +471,7 @@ export type PluginPromptActionContribution = {
     icon?: ReactNode;
     order?: number;
     nodeTypes?: Array<"image" | "video" | "audio" | "text">;
+    optimizer?: PromptOptimizerProvider;
     onClick?: (ctx: PluginPromptActionProps) => void | Promise<void>;
     component?: ComponentType<PluginPromptActionProps>;
 };
@@ -502,6 +502,9 @@ export type PluginGenerationBeforeSubmitContribution = {
 export type PluginAssistantToolCardProps = {
     toolName: string;
     status: string;
+    isError?: boolean;
+    args?: Record<string, unknown>;
+    result?: unknown;
     input?: Record<string, unknown>;
     output?: unknown;
     error?: string;
@@ -514,9 +517,17 @@ export type PluginAssistantToolCardContribution = {
 
 export type PluginAssetSourceContribution = {
     id: string;
-    name: string;
+    name?: string;
+    label?: string;
     description?: string;
-    provider: AssetSourceProvider;
+    /** 可选：该素材源下所有带 providerAsset 条目的默认允许协议列表（如 ["ysdui-video"]）。 */
+    protocols?: string[];
+    provider?: AssetSourceProvider;
+    /** 兼容直接在贡献对象上声明 provider 方法的插件写法。 */
+    listFolders?: AssetSourceProvider["listFolders"];
+    list?: AssetSourceProvider["list"];
+    importAsset?: AssetSourceProvider["importAsset"];
+    uploadFile?: AssetSourceProvider["uploadFile"];
 };
 
 export type PluginAssetItemActionContext = {
@@ -528,15 +539,41 @@ export type PluginAssetItemActionContribution = {
     label: string;
     icon?: ReactNode;
     order?: number;
+    applicable?: (asset: Asset) => boolean;
     when?: (ctx: PluginAssetItemActionContext) => boolean;
-    onSelect: (ctx: PluginAssetItemActionContext) => void | Promise<void>;
+    onSelect: (asset: Asset) => void | Promise<void>;
 };
 
-export type PluginEditorSlotContribution = {
+export type PluginTimelineContext = {
+    projectId: string;
+    projectTitle?: string;
+    timeline: TimelineProject;
+    nodes: CanvasNodeData[];
+    selectedClipIds: string[];
+    playheadMs: number;
+    commitTimeline: (next: TimelineProject, options?: { label?: string }) => void;
+};
+
+export type PluginTimelineToolbarContribution = {
     id: string;
-    title: string;
+    label: string;
+    title?: string;
+    icon?: ReactNode;
     order?: number;
-    render: (context: { projectId: string; currentTimeMs: number }) => ReactNode;
+    disabled?: (ctx: PluginTimelineContext) => boolean;
+    active?: (ctx: PluginTimelineContext) => boolean;
+    onClick?: (ctx: PluginTimelineContext) => void | Promise<void>;
+    render?: (ctx: PluginTimelineContext) => ReactNode;
+};
+
+export type PluginTimelineExportContribution = {
+    id: string;
+    label: string;
+    description?: string;
+    icon?: ReactNode;
+    order?: number;
+    disabled?: (ctx: PluginTimelineContext) => boolean;
+    onExport: (ctx: PluginTimelineContext) => void | Promise<void>;
 };
 
 export type PluginAppPageProps = {
@@ -642,28 +679,14 @@ export type PluginSlotMap = {
     "assistant.toolCard": PluginAssistantToolCardContribution;
     "assets.source": PluginAssetSourceContribution;
     "assets.itemActions": PluginAssetItemActionContribution;
-    "editor.leftSidebar.panels": PluginEditorSlotContribution;
-    "editor.rightInspector.sections": PluginEditorSlotContribution;
-    "editor.bottomDock.tabs": PluginEditorSlotContribution;
-    "editor.previewOverlay": PluginEditorSlotContribution;
-    "editor.timeline.trackHeaders": PluginEditorSlotContribution;
-    "editor.timeline.clipOverlays": PluginEditorSlotContribution;
-    "editor.toolbar.actions": PluginEditorSlotContribution;
-    "editor.contextMenu.items": PluginEditorSlotContribution;
-    "editor.timeline-panel": PluginEditorSlotContribution;
-    "editor.preview-renderer": PluginEditorSlotContribution;
-    "editor.inspector": PluginEditorSlotContribution;
-    "editor.asset-ingest": PluginEditorSlotContribution;
-    "editor.subtitle-tool": PluginEditorSlotContribution;
-    "editor.transcription-provider": PluginEditorSlotContribution;
-    "editor.export-renderer": PluginEditorSlotContribution;
-    "editor.ai-assistant": PluginEditorSlotContribution;
     "app.page": PluginAppPageContribution;
     "app.sidebar": PluginAppSidebarContribution;
     "app.command": PluginAppCommandContribution;
     "app.settings": PluginAppSettingsContribution;
     "project.view": PluginProjectViewContribution;
     "pluginCenter.section": PluginCenterSectionContribution;
+    "timeline.toolbar": PluginTimelineToolbarContribution;
+    "timeline.export": PluginTimelineExportContribution;
 };
 
 export type PluginSlotName = keyof PluginSlotMap;
@@ -676,6 +699,7 @@ export type PluginEventMap = {
     "generation.failed": { nodeId: string; nodeType: string; error: string; taskId?: string };
     "assets.imported": { assets: Array<{ id: string; name: string; type: string; url: string }> };
     "assistant.turnCompleted": { canvasId?: string; sessionId?: string; turnId?: string; status: "completed" | "failed" | "cancelled" };
+    "canvas.node:activate": { nodeId: string; nodeType: string; projectId?: string };
 };
 
 export type PluginEventName = keyof PluginEventMap;
@@ -724,8 +748,127 @@ export type BeefTVPluginHost = {
         /** Canvas currently open in the workspace, from the route. */
         getCanvasId: () => string | undefined;
     };
-    assets: {
-        list: () => Asset[];
+    assets?: {
+        list?: () => Asset[];
+        uploadImageBlob?: (blob: Blob) => Promise<{
+            url: string;
+            storageKey: string;
+            width?: number;
+            height?: number;
+            bytes: number;
+            mimeType: string;
+        }>;
+        uploadMediaFileBlob?: (
+            blob: Blob,
+            prefix?: string,
+        ) => Promise<{
+            url: string;
+            storageKey: string;
+            width?: number;
+            height?: number;
+            durationMs?: number;
+            bytes: number;
+            mimeType: string;
+        }>;
+        imageToDataUrl?: (image: {
+            url?: string;
+            dataUrl?: string;
+            storageKey?: string;
+            name?: string;
+            type?: string;
+            mimeType?: string;
+        }) => Promise<string>;
+    };
+    ReactDOM?: {
+        createPortal: typeof import("react-dom").createPortal;
+    };
+    ai?: {
+        getTextModelConfig?: () => { model: string; modelLabel: string; hasModel: boolean };
+        text?: {
+            requestToolResponse: (request: {
+                model?: string;
+                messages: Array<Record<string, unknown>>;
+                tools?: Array<Record<string, unknown>>;
+                toolChoice?: unknown;
+                signal?: AbortSignal;
+                onDelta?: (text: string) => void;
+            }) => Promise<{
+                content?: string;
+                toolCalls: Array<{
+                    id?: string;
+                    name: string;
+                    arguments: string;
+                    function: { name: string; arguments: string };
+                }>;
+            }>;
+        };
+        createApprovedToolRunner?: (options: {
+            clientKey: string;
+            runId?: string;
+            identity: Record<string, string>;
+            signal?: AbortSignal;
+            onRun?: (runId: string) => void;
+        }) => {
+            execute: (request: {
+                model?: string;
+                messages: Array<Record<string, unknown>>;
+                tools: Array<Record<string, unknown>>;
+                toolChoice?: unknown;
+                prompt: string;
+                signal?: AbortSignal;
+                metadata?: Record<string, string>;
+                onTaskCreated?: (task: { id: string }) => void;
+            }) => Promise<{
+                content?: string;
+                toolCalls: Array<{
+                    id?: string;
+                    name: string;
+                    arguments: string;
+                    function: { name: string; arguments: string };
+                }>;
+            }>;
+            dispose: () => void;
+        };
+    };
+    api?: {
+        baseURL: () => string;
+        resolveBackendApiPath: (rawUrl: string) => string | null;
+        get: <T = unknown>(path: string, params?: Record<string, unknown>) => Promise<T>;
+        post: <T = unknown>(path: string, data?: unknown) => Promise<T>;
+        getBlob: (
+            path: string,
+            options?: { params?: Record<string, unknown>; timeout?: number; signal?: AbortSignal; fallbackError?: string },
+        ) => Promise<Blob>;
+        fetchBlob: (url: string, options?: { signal?: AbortSignal; fallbackError?: string }) => Promise<Blob>;
+    };
+    media?: {
+        resolveImageUrl?: (storageKey?: string, fallback?: string, options?: { cacheMiss?: boolean; renderable?: boolean }) => Promise<string>;
+        resolveMediaUrl?: (storageKey?: string, fallback?: string, options?: { renderable?: boolean }) => Promise<string>;
+        getMediaBlob?: (storageKey: string) => Promise<Blob | null>;
+        saveImageBlob?: (storageKey: string, blob: Blob) => Promise<string>;
+        saveBlobToDisk?: (fileName: string, blob: Blob) => Promise<"saved" | "cancelled">;
+        renderableMediaUrl?: (source: string) => string;
+        mediaConversionSourceFingerprint?: (node: CanvasNodeData) => string;
+        inspectImage?: (
+            source: { storageKey?: string; url?: string; dataUrl?: string; name?: string },
+            detail: "thumb" | "original",
+        ) => Promise<{ storageKey: string }>;
+        captureVideoPoster?: (
+            sourceUrl: string,
+            options?: { signal?: AbortSignal; maxWidth?: number },
+        ) => Promise<{ poster?: Blob }>;
+        runLocalPreprocess?: (
+            operation: "depth" | "lineart" | "pose",
+            sourceUrl: string,
+            signal?: AbortSignal,
+        ) => Promise<{ blob: Blob; width: number; height: number; personCount?: number }>;
+        getLocalRuntimeState?: () => { connection: string; connecting: boolean; error?: string };
+        reconnectLocalRuntime?: () => Promise<{ connection: string; connecting: boolean; error?: string }>;
+    };
+    utils?: {
+        copyText: (text: string, successText?: string) => Promise<void> | void;
+        getActiveUserScope: () => string;
+        getBrandName: () => string;
     };
     channels?: {
         list: () => Array<Record<string, unknown>>;

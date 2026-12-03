@@ -1,13 +1,40 @@
 import type { CanvasColorGrade } from "@/lib/canvas/canvas-color-grade";
 import type { WorkflowDefinition, WorkflowMediaType, WorkflowNodeRole, WorkflowRun, WorkflowValue } from "@/services/api/canvas-workflows";
-import type { MediaConversionNodeState } from "@/lib/media-conversion/contracts";
 import type { CanvasUpscaleSettings, CanvasUpscaleBatch } from "@/lib/canvas/canvas-upscale";
 import type { AssetCategory } from "@/lib/asset-category";
 import type { PortraitTextureSettings } from "@/lib/canvas/canvas-portrait-texture";
 import type { StyleExecutionPlan } from "@/lib/canvas/style-profile";
-import type { ArtCritiqueNodeState } from "@/lib/art-critique/contracts";
 import type { CameraControlOptions } from "@/lib/canvas/camera-prompt-library";
 import type { SrtEntry, SubtitleHighlight, SubtitleStyle } from "@/types/timeline";
+
+export type MediaConversionNodeState = {
+    schemaVersion: 1;
+    operation: "grayscale" | "edge-canny" | "lineart" | "depth" | "pose" | "cutout";
+    status: "idle" | "processing" | "completed" | "stale" | "skipped" | "unavailable" | "error";
+    sourceNodeId?: string;
+    sourceFingerprint?: string;
+    outputKind?: "image" | "video";
+    resultStorageKey?: string;
+    resultWidth?: number;
+    resultHeight?: number;
+    detectedPeople?: number;
+    errorCode?: string;
+    errorMessage?: string;
+    startedAt?: string;
+    updatedAt?: string;
+};
+
+export type ArtCritiqueNodeState = Record<string, unknown> & {
+    schemaVersion?: number;
+    status?: string;
+    sourceNodeId?: string;
+    sourceFingerprint?: string;
+    analysisStage?: string;
+    report?: Record<string, unknown>;
+    errorCode?: string;
+    errorMessage?: string;
+    updatedAt?: string;
+};
 
 export type Position = {
     x: number;
@@ -70,6 +97,7 @@ export type CanvasGenerationBatchStatus = "queued" | "running" | "partial_failed
 export type CanvasGenerationBatchItemStatus = "waiting" | "submitting" | "queued" | "running" | "succeeded" | "failed" | "cancelled";
 export type CanvasImageGenerationType = "generation" | "edit";
 export type CanvasWorkflowKind = "free" | "script" | "story_input" | "character" | "scene" | "storyboard" | "shot" | "final" | "styleboard" | "reference_set" | "reference_video" | "action_board" | "video_retake";
+export type CanvasVideoReferenceMode = "frames" | "all";
 export type CanvasVideoEditOperation = "text_to_video" | "image_to_video" | "reference_to_video" | "extend" | "inpaint" | "replace_element" | "camera_motion" | "style_transfer" | "audio_to_video" | "compare_versions" | "concat" | "draft_to_final";
 export type CanvasSkillCategory = "writing" | "storyboard" | "image" | "video" | "utility";
 export type CanvasSkillOutputMode = "text" | "json" | "image_prompt" | "workflow";
@@ -189,6 +217,24 @@ export type CanvasSkillSnapshot = {
     tags: string[];
 };
 
+export type CanvasImageHistoryItem = {
+    id: string;
+    taskId?: string;
+    outputIndex?: number;
+    storageKey?: string;
+    content?: string;
+    assetId?: string;
+    naturalWidth?: number;
+    naturalHeight?: number;
+    bytes?: number;
+    mimeType?: string;
+    model?: string;
+    size?: string;
+    quality?: string;
+    prompt?: string;
+    createdAt?: string;
+};
+
 export type CanvasNodeMetadata = {
     /** Deterministic canvas processing recipe, without runtime state or credentials. */
     workflowOperation?: { id: string; version: number; config: Record<string, string | number | boolean>; inputs: Array<{ nodeId: string; port: string; order?: number }> };
@@ -258,6 +304,7 @@ export type CanvasNodeMetadata = {
     /** 浏览器文件上传，与模型生成任务状态独立。 */
     fileUpload?: "uploading" | "error";
     fileUploadProgress?: number;
+    fileUploadAttemptId?: string;
     locked?: boolean;
     errorDetails?: string;
     generationErrorCode?: string;
@@ -275,12 +322,20 @@ export type CanvasNodeMetadata = {
     size?: string;
     quality?: string;
     transparentBackground?: string;
+    outputFormat?: string;
+    imageControls?: Record<string, string | number | boolean>;
     imageLayer?: Record<string, unknown>;
     seedreamMode?: string;
     seedreamMaxImages?: string;
     seedreamOutputFormat?: string;
     seedreamOptimize?: string;
     seedreamWatermark?: string;
+    mjRaw?: string;
+    mjQuality?: string;
+    mjStylize?: string;
+    mjChaos?: string;
+    mjNo?: string;
+    mjStyleCode?: string;
     count?: number;
     textCount?: number;
     seconds?: string;
@@ -288,8 +343,10 @@ export type CanvasNodeMetadata = {
     generateAudio?: string;
     watermark?: string;
     draft?: string;
+    videoWebSearch?: string;
     audioVoice?: string;
     audioFormat?: string;
+    audioSampleRate?: string;
     audioSpeed?: string;
     /** 原版 LibTV 音频节点的音高/音量控制；以字符串保存以兼容工作流字段。 */
     audioPitch?: string;
@@ -308,6 +365,9 @@ export type CanvasNodeMetadata = {
     batchUsesReferenceImages?: boolean;
     primaryImageId?: string;
     imageBatchExpanded?: boolean;
+    imageHistory?: CanvasImageHistoryItem[];
+    imageHistoryRemovedIds?: string[];
+    imageHistoryResetAt?: string;
     storageKey?: string;
     mimeType?: string;
     bytes?: number;
@@ -386,6 +446,7 @@ export type CanvasNodeMetadata = {
     generationProviderCode?: string;
     taskFailureDiagnostics?: import("@/lib/generation-error").GenerationFailureDiagnostics;
     taskProviderRequestId?: string;
+    taskProviderCancelStatus?: "requested" | "confirmed" | "uncertain" | string;
     taskOfficialStatus?: "pending" | "processing" | "completed" | "failed" | "cancelled";
     taskReceiptRecorded?: boolean;
     taskCreatedAt?: string;
@@ -409,13 +470,17 @@ export type CanvasNodeMetadata = {
     videoMergeSourceNodeIds?: string[];
     depthSourceNodeId?: string;
     arkPrivateAssetUpload?: string;
+    /** 外部供应商素材库原生引用（如 asset://...）；仅发往兼容渠道。 */
+    providerAsset?: import("@/lib/provider-external-assets").ProviderExternalAssetRef;
+    /** 提示词中通过 @ 直接引用的外部素材快照，保证刷新画布后仍能解析展示与提交。 */
+    externalAssetReferences?: Record<string, import("@/lib/provider-external-assets").ProviderExternalAssetSnapshot>;
     videoCameraMoveId?: string;
     videoCameraMovePrompt?: string;
     videoStartFrameNodeId?: string;
     videoEndFrameNodeId?: string;
     videoMiddleFrameNodeId?: string;
     videoMiddleFrameTime?: number;
-    videoH3Options?: import("@/lib/h3-video").H3VideoOptions;
+    videoH3Options?: import("@/lib/model-capabilities").VideoGenerationControls;
     videoReferenceOrder?: string[];
     videoFrameSourceNodeId?: string;
     videoFrameTimeMs?: number;
@@ -441,6 +506,14 @@ export type CanvasNodeMetadata = {
     videoCrop?: { x: number; y: number; width: number; height: number };
     videoCropSourceNodeId?: string;
     videoSubtitleEraseSourceNodeId?: string;
+    seedAudioToolOperation?: "stem_separation" | "video_dubbing" | "video_translation";
+    videoSmartEraseType?: "subtitle" | "watermark" | "privacy";
+    smartEraseSubtitles?: {
+        format: "srt" | "vtt";
+        originText?: string;
+        translatedText?: string;
+        targetLang?: string;
+    };
     videoRetakeSourceNodeId?: string;
     videoRetakeCount?: number;
     videoRetakeMax?: number;
@@ -545,6 +618,12 @@ export type CanvasNodeMetadata = {
         sourceWidth?: number;
         sourceHeight?: number;
         providerSize?: string;
+        maskStorageKey?: string;
+        editMode?: "provider-mask" | "local-composite";
+        fullImage?: boolean;
+    };
+    maskEdit?: {
+        sourceNodeId: string;
         maskStorageKey?: string;
         editMode?: "provider-mask" | "local-composite";
     };

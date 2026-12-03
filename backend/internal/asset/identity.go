@@ -69,8 +69,17 @@ func ExtensionFromMimeType(mimeType string) string {
 	if strings.Contains(mimeType, "gif") {
 		return "gif"
 	}
+	if strings.Contains(mimeType, "svg") {
+		return "svg"
+	}
+	if strings.HasPrefix(mimeType, "audio/") && (strings.Contains(mimeType, "mp4") || strings.Contains(mimeType, "m4a")) {
+		return "m4a"
+	}
 	if strings.Contains(mimeType, "mp4") {
 		return "mp4"
+	}
+	if strings.Contains(mimeType, "quicktime") {
+		return "mov"
 	}
 	if strings.Contains(mimeType, "webm") {
 		return "webm"
@@ -80,6 +89,15 @@ func ExtensionFromMimeType(mimeType string) string {
 	}
 	if strings.Contains(mimeType, "wav") {
 		return "wav"
+	}
+	if strings.Contains(mimeType, "ogg") || strings.Contains(mimeType, "opus") {
+		return "ogg"
+	}
+	if strings.Contains(mimeType, "flac") {
+		return "flac"
+	}
+	if strings.Contains(mimeType, "aac") {
+		return "aac"
 	}
 	return "bin"
 }

@@ -2,7 +2,7 @@ import { CollectionHeader } from "@/components/layout/collection-header";
 import { WorkspacePage } from "@/components/layout/workspace-page";
 import { App, Button, Modal, Select, Typography } from "antd";
 import { Switch } from "@/components/ui/base/switch";
-import { Cable, PlugZap, RefreshCw, Settings2, SlidersHorizontal, Trash2 } from "lucide-react";
+import { BookOpen, Cable, PlugZap, RefreshCw, Settings2, SlidersHorizontal, Trash2 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { EmptyState } from "@/components/ui/product/empty-state";
@@ -12,14 +12,11 @@ import { PluginCard } from "./plugin-card";
 
 import { listRegisteredPlugins } from "@/lib/plugins/plugin-registry";
 import "@/lib/plugins/builtin";
-import { EAGLE_PLUGIN_ID } from "@/lib/plugins/builtin/eagle";
-import { PROMPT_OPTIMIZER_PLUGIN_ID } from "@/lib/plugins/builtin/prompt-optimizer";
 import { isOfficialApplicationPluginId } from "@/lib/plugins/official-applications";
 import { deactivateClientPlugin, syncActiveClientPlugins } from "@/lib/plugins/plugin-client-loader";
 import { PLUGIN_INSTALL_REQUEST_EVENT } from "@/lib/plugins/plugin-host-runtime";
 import type { PluginInstallConfirmRequest, PluginManifest, PluginManifestV2, RegisteredPlugin } from "@/lib/plugins/plugin-types";
 import { usePluginSlot } from "@/lib/plugins/slot-registry";
-import { EaglePluginSettingsPanel } from "@/pages/plugins/eagle";
 import {
     fetchPluginUpdates,
     installPluginPackage,
@@ -35,7 +32,7 @@ import { isLocalRuntimeMode } from "@/lib/runtime-mode";
 import { workspaceCapabilities } from "@/services/workspace-mode";
 
 import { PLUGIN_PERMISSION_LABELS, PLUGIN_ORIGIN_LABELS, pluginOrigin } from "./plugin-documentation";
-import { PluginDetailsModal } from "./plugin-documentation-modals";
+import { PluginDetailsModal, PluginDevelopmentGuideModal } from "./plugin-documentation-modals";
 import { isLocalFolderSource, PluginInstallConfirmModal, pluginUpdateRequest } from "./plugin-install-confirm-modal";
 import { PluginFieldsConfigForm } from "./plugin-fields-config-form";
 import { PluginUpdateButton } from "./plugin-update-button";
@@ -82,6 +79,7 @@ export default function PluginsPage() {
     const [settingsPluginId, setSettingsPluginId] = useState<string | null>(null);
     const [detailsPluginId, setDetailsPluginId] = useState<string | null>(null);
     const [detailsRestoreFocus, setDetailsRestoreFocus] = useState(false);
+    const [guideModalOpen, setGuideModalOpen] = useState(false);
     const [installModalOpen, setInstallModalOpen] = useState(false);
     const [installPendingRequest, setInstallPendingRequest] = useState<PluginInstallConfirmRequest | null>(null);
     const [installing, setInstalling] = useState(false);
@@ -270,9 +268,9 @@ export default function PluginsPage() {
         }
     };
 
-    // 文件夹里是用户自己的代码，「重新加载」不用确认；其他来源换的是别人发布的新代码。
+    // 文件夹里是用户自己的代码，官方内置插件走 SHA-256 校验过的官方源，两者直接更新；其他来源弹确认框。
     const handleUpdatePlugin = (plugin: BackendPlugin) => {
-        if (isLocalFolderSource(plugin.packageSpec)) {
+        if (isLocalFolderSource(plugin.packageSpec) || plugin.source === "official") {
             void updateInstalledPlugin(plugin.manifest.id);
             return;
         }
@@ -281,7 +279,7 @@ export default function PluginsPage() {
     };
 
     const handleUpdateConfirm = async (request: PluginInstallConfirmRequest) => {
-        const target = backendPlugins.find((plugin) => plugin.packageSpec === request.source);
+        const target = backendPlugins.find((plugin) => plugin.packageSpec === request.source || plugin.manifest.id === request.source);
         if (!target) {
             message.error("这个插件已经不在了，刷新后再试");
             return;
@@ -328,7 +326,12 @@ export default function PluginsPage() {
                             ...pluginCenterSections.map(entry => ({ value: `slot:${entry.pluginId}:${entry.payload.id}`, label: entry.payload.label })),
                         ]}
                         search={activeCustomSection ? undefined : { value: search, onChange: setSearch, placeholder: "搜索插件名称、描述或作者" }}
-                        actions={<button type="button" className="assets-header-compact-button" aria-label="刷新插件" title="刷新插件" disabled={backendPluginsLoading} onClick={() => void reloadBackendPlugins()}><RefreshCw className={backendPluginsLoading ? "size-4 animate-spin" : "size-4"} /></button>}
+                        actions={(
+                            <>
+                                <button type="button" className="assets-header-compact-button" aria-label="插件开发文档" title="插件开发文档" onClick={() => setGuideModalOpen(true)}><BookOpen className="size-4" /></button>
+                                <button type="button" className="assets-header-compact-button" aria-label="刷新插件" title="刷新插件" disabled={backendPluginsLoading} onClick={() => void reloadBackendPlugins()}><RefreshCw className={backendPluginsLoading ? "size-4 animate-spin" : "size-4"} /></button>
+                            </>
+                        )}
                         primaryAction={<button type="button" className="collection-header-create" onClick={() => { setInstallPendingRequest(null); setInstallModalOpen(true); }}>安装</button>}
                         trailing={activeCustomSection ? null : <div className="plugins-header-filters">
                             <Select value={statusFilter} options={[{ value: "all", label: "全部状态" }, { value: "enabled", label: "已启用" }, { value: "disabled", label: "已停用" }]} onChange={setStatusFilter} aria-label="按状态筛选" />
@@ -403,7 +406,7 @@ export default function PluginsPage() {
                                                                         title={!canToggle ? state?.blockedReason : undefined}
                                                                         onChange={(checked) => void togglePlugin(plugin, checked)}
                                                                     />
-                                                                    {remote?.source === "package" && remote.packageSpec ? (
+                                                                    {(remote?.source === "package" || updateCheck?.updates.some((item) => item.id === plugin.manifest.id)) && remote?.packageSpec ? (
                                                                         <PluginUpdateButton
                                                                             pluginId={plugin.manifest.id}
                                                                             packageSpec={remote.packageSpec}
@@ -509,19 +512,6 @@ export default function PluginsPage() {
                                                 />
                                             );
                                         })()
-                                    ) : settingsPlugin.manifest.id === EAGLE_PLUGIN_ID ? (
-                                        <EaglePluginSettingsPanel
-                                            pluginId={EAGLE_PLUGIN_ID}
-                                            config={settingsInstallation?.config || {}}
-                                            updateConfig={async (patch) => {
-                                                updateConfig(EAGLE_PLUGIN_ID, patch);
-                                            }}
-                                        />
-                                    ) : settingsPlugin.manifest.id === PROMPT_OPTIMIZER_PLUGIN_ID ? (
-                                        <div className="rounded-[var(--r-md)] border border-border/60 bg-muted/25 px-3 py-3 text-[var(--fs-body)] leading-6 text-foreground/70">
-                                            <p>在创作页或图片、视频节点的提示词编辑器中使用“优化”按钮，即可让当前文本模型整理提示词。</p>
-                                            <p className="mt-2 text-[var(--fs-micro)] text-foreground/50">插件不会自动覆盖原提示词，只有点击“采用”后才会回填到当前输入框。</p>
-                                        </div>
                                     ) : settingsPlugin.manifest.configuration?.fields?.length ? (
                                         <PluginFieldsConfigForm
                                             fields={settingsPlugin.manifest.configuration.fields}
@@ -555,6 +545,7 @@ export default function PluginsPage() {
                             ) : null}
                         </Modal>
                         <PluginDetailsModal plugin={detailsPlugin} management={detailsPluginId ? backendPluginById.get(detailsPluginId)?.management : undefined} restoreFocus={detailsRestoreFocus} onClose={() => setDetailsPluginId(null)} />
+                        <PluginDevelopmentGuideModal open={guideModalOpen} onClose={() => setGuideModalOpen(false)} />
                         <PluginInstallConfirmModal
                             open={installModalOpen}
                             initialRequest={installPendingRequest}

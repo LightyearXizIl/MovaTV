@@ -94,6 +94,10 @@ func ProtocolRequestFromInput(input Input) protocol.GenerationRequest {
 		if VideoRequestsReturnLastFrame(input) && VideoCapabilitySupportsReturnLastFrame(input) {
 			request.Extra["return_last_frame"] = true
 		}
+		if videoRequestsWebSearch(input) {
+			request.Extra["webSearch"] = true
+			request.Extra["tools"] = []map[string]any{{"type": "web_search"}}
+		}
 		if input.VideoCapability != nil && input.VideoCapability.TaskTypeConstraints {
 			request.Extra["taskTypeConstraints"] = true
 		}
@@ -122,12 +126,28 @@ func ProtocolRequestFromInput(input Input) protocol.GenerationRequest {
 		Watermark: request.Watermark, Format: input.Config.AudioFormat,
 	}
 	if input.Mode == "image" {
+		imageFormat := resolvedImageOutputFormat(input.ImageCapability, input.Config, false)
+		if imageFormat != "" {
+			request.Output.Format = imageFormat
+		}
 		// Project saved UI options without interpreting provider/model rules.
 		// Only the selected plugin decides which fields it accepts and sends.
 		request.Output.Options = map[string]any{
-			"mode": input.Config.SeedreamMode, "format": input.Config.SeedreamOutputFormat,
+			"mode": input.Config.SeedreamMode, "format": firstNonEmpty(imageFormat, input.Config.SeedreamOutputFormat),
 			"watermark": input.Config.SeedreamWatermark, "optimize": input.Config.SeedreamOptimize,
 			"maxImages": input.Config.SeedreamMaxImages, "transparent": input.Config.TransparentBackground,
+		}
+		if imageFormat != "" {
+			request.Output.Options["output_format"] = imageFormat
+		}
+		declaredControls := map[string]any{}
+		if imageFormat != "" {
+			declaredControls["output_format"] = imageFormat
+		}
+		applyDeclaredImageControls(input.ImageCapability, input.Config, declaredControls)
+		delete(declaredControls, "output_format")
+		if len(declaredControls) > 0 {
+			request.Extra["imageControls"] = declaredControls
 		}
 	}
 	if instructions := strings.TrimSpace(input.Config.AudioInstructions); instructions != "" {
@@ -142,6 +162,7 @@ func ProtocolRequestFromInput(input Input) protocol.GenerationRequest {
 		}
 	}
 	applyImageResponseFormatOption(&request, input)
+	applyImageProtocolOptions(&request, input)
 	if input.Mode == "video" {
 		if usesSeedanceTaskOptions(input.Config) || (input.VideoCapability != nil && input.VideoCapability.TaskTypeConstraints) {
 			request = protocol.NormalizeSeedanceTaskOptions(request)
@@ -177,6 +198,36 @@ func applyImageResponseFormatOption(request *protocol.GenerationRequest, input I
 		options[key] = value
 	}
 	options["response_format"] = ImageResponseFormatValue(profile)
+	request.ProviderOptions[namespace] = options
+}
+
+func applyImageProtocolOptions(request *protocol.GenerationRequest, input Input) {
+	if input.Mode != "image" || request == nil {
+		return
+	}
+	if strings.TrimSpace(input.Config.InterfaceType) != string(model.ChannelInterfaceOpenAIImage) {
+		return
+	}
+	namespace := string(model.ChannelInterfaceOpenAIImage)
+	imageFormat := resolvedImageOutputFormat(input.ImageCapability, input.Config, false)
+	declaredControls, _ := request.Extra["imageControls"].(map[string]any)
+	if imageFormat == "" && len(declaredControls) == 0 {
+		return
+	}
+	options := make(map[string]any, len(request.ProviderOptions[namespace])+len(declaredControls)+1)
+	for key, value := range request.ProviderOptions[namespace] {
+		options[key] = value
+	}
+	if imageFormat != "" {
+		if _, exists := options["output_format"]; !exists {
+			options["output_format"] = imageFormat
+		}
+	}
+	for key, value := range declaredControls {
+		if _, exists := options[key]; !exists {
+			options[key] = value
+		}
+	}
 	request.ProviderOptions[namespace] = options
 }
 
@@ -275,22 +326,22 @@ func ExecuteProtocolBinaryRequest(ctx context.Context, config Config, spec proto
 	return ExecuteProtocolBinaryRequestWithConsumer(ctx, config, spec, nil)
 }
 
-func ExecuteProtocolBinaryRequestWithConsumer(ctx context.Context, config Config, spec protocol.RequestSpec, consume func(string, []byte)) ([]byte, string, error) {
+func buildProtocolHTTPRequest(ctx context.Context, config Config, spec protocol.RequestSpec) (*http.Request, error) {
 	if err := spec.Validate(); err != nil {
-		return nil, "", RequestPreparationError{Cause: err}
+		return nil, RequestPreparationError{Cause: err}
 	}
 	method := strings.ToUpper(strings.TrimSpace(spec.Method))
 	body, contentType, err := ProtocolRequestBody(ctx, config, spec)
 	if err != nil {
-		return nil, "", RequestPreparationError{Cause: err}
+		return nil, RequestPreparationError{Cause: err}
 	}
 	requestURL, err := ProtocolRequestURL(config.BaseURL, spec)
 	if err != nil {
-		return nil, "", RequestPreparationError{Cause: err}
+		return nil, RequestPreparationError{Cause: err}
 	}
 	req, err := http.NewRequestWithContext(ctx, method, requestURL, body)
 	if err != nil {
-		return nil, "", RequestPreparationError{Cause: err}
+		return nil, RequestPreparationError{Cause: err}
 	}
 	if req.Body != nil && ((method == http.MethodPut && contentType == "application/octet-stream") || strings.HasPrefix(CanonicalCallMeta(ctx).RequestKind, "reference_")) {
 		req.Body = io.NopCloser(referenceUploadReader(ctx, req.Body))
@@ -305,10 +356,25 @@ func ExecuteProtocolBinaryRequestWithConsumer(ctx context.Context, config Config
 		}
 		outbound.ApplyOutboundHeaders(req, config.Headers)
 		if err := ApplyProtocolAuth(req, config, spec.Auth); err != nil {
-			return nil, "", RequestPreparationError{Cause: err}
+			return nil, RequestPreparationError{Cause: err}
 		}
 	}
-	applyBeefTVVideoDeliveryHeader(ctx, config, req)
+	return req, nil
+}
+
+func ExecuteProtocolVideoFileRequest(ctx context.Context, config Config, spec protocol.RequestSpec) (string, string, error) {
+	req, err := buildProtocolHTTPRequest(ctx, config, spec)
+	if err != nil {
+		return "", "", err
+	}
+	return executeVideoRequestToFile(req)
+}
+
+func ExecuteProtocolBinaryRequestWithConsumer(ctx context.Context, config Config, spec protocol.RequestSpec, consume func(string, []byte)) ([]byte, string, error) {
+	req, err := buildProtocolHTTPRequest(ctx, config, spec)
+	if err != nil {
+		return nil, "", err
+	}
 	if consume != nil {
 		req.Header.Set("Accept", "text/event-stream")
 		return DoBinaryWithConsumer(req, consume)
@@ -470,9 +536,9 @@ func ProtocolRequestURL(baseURL string, spec protocol.RequestSpec) (string, erro
 		}
 		return AppendProtocolQuery(APIURL(baseURL, spec.Path), spec.Query)
 	}
-	base, err := url.Parse(strings.TrimSpace(baseURL))
+	base, err := url.Parse(channelurl.CleanBase(baseURL))
 	if err != nil || base.Scheme == "" || base.Host == "" {
-		return "", fmt.Errorf("协议根路径请求的 Base URL 无效")
+		return "", PreparationUserError{Category: CategoryInvalidParams, Reason: "渠道服务地址（Base URL）配置无效", Action: "请前往设置 → 模型服务检查并填写完整的 http(s):// 服务地址后重试"}
 	}
 	requestPath, err := url.Parse(spec.Path)
 	if err != nil || !strings.HasPrefix(requestPath.Path, "/") {

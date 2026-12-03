@@ -1,180 +1,57 @@
-import { execFile, spawn } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { access } from 'node:fs/promises'
-import { constants } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createInterface } from 'node:readline'
 import { setTimeout as delay } from 'node:timers/promises'
+import { inspectLocalApp, localAppStatus } from './platform-app.js'
+import { platformKey, probeRuntimeDir } from './runtime-store.js'
 
 const root = fileURLToPath(new URL('.', import.meta.url))
+export const bundledRuntimeDir = join(root, 'runtime')
+export { localAppStatus }
 
-const mcpOperationName = id => `mcp__beeftv__${id.replace(/[^A-Za-z0-9_-]/g, '_')}`
-const mcpToolBase = name => typeof name === 'string' ? name.replace(/_[a-f0-9]{12}$/, '') : ''
-const mediaReviewTool = mcpOperationName('media.review')
-const submitToolPattern = /^mcp__beeftv__canvas_generation_submit(?:_[a-f0-9]{12})?$/
-const regenerateToolPattern = /^mcp__beeftv__canvas_generation_regenerate(?:_[a-f0-9]{12})?$/
-// submit 与 regenerate 都会创建付费任务；两者提交成功后都要等结果并唤醒。
-const generationSubmissionPattern = /^mcp__beeftv__canvas_generation_(?:submit|regenerate)(?:_[a-f0-9]{12})?$/
-
-// 连接时从操作目录收集「执行即创建付费生成任务」的工具名。
-// 已知的 submit / regenerate 另有按名兜底，目录缺失或漏标时也不会漏审批。
-// 目录读不到时返回 null：调用方据此区分「目录为空」和「根本没有目录」。
-export function generationToolSet(operations) {
-  if (!Array.isArray(operations)) return null
-  const names = new Set()
-  for (const operation of operations) {
-    if (operation?.submitsGeneration === true && typeof operation?.id === 'string' && operation.id) {
-      names.add(mcpOperationName(operation.id))
-    }
-  }
-  return { names }
-}
-
-// 拿不到操作目录时仍能确定不产生费用、不修改画布的工具：CLI 自己的发现工具和只返回报价的 propose。
-const freeWithoutCatalogTool = /^mcp__beeftv__(?:business_list|canvas_generation_propose)(?:_[a-f0-9]{12})?$/
-
-// 目录不可用时无法判断一个工具是否收费，审批卡只能如实说明，不能承诺免费。
-export const unknownCatalogReason = '暂时无法确认这次操作是否产生费用或修改画布，请核对后再允许。'
-
-// The catalog describes reads that still cost money (replay: unsafe). A catalog entry for the
-// known paid review, or a missing entry, must never silently skip approval.
-export function unsafeOperation(name, operations = []) {
-  const tool = mcpToolBase(name)
-  if (tool === mediaReviewTool) return { id: 'media.review', readOnly: true, replay: 'unsafe' }
-  const catalog = Array.isArray(operations) ? operations : []
-  const matched = catalog.find(operation => mcpOperationName(String(operation?.id || '')) === tool)
-  return matched?.readOnly === true && matched.replay === 'unsafe' ? matched : undefined
-}
-
-function secondsLabel(milliseconds) {
-  const value = Number(milliseconds)
-  if (!Number.isFinite(value) || value < 0) return null
-  return String(Math.round(value / 100) / 10)
-}
-
-// Names what the review will inspect. The review has no quote, so no amount appears.
-export function reviewApprovalReason(args = {}) {
-  const start = secondsLabel(args?.startMs)
-  const end = secondsLabel(args?.endMs)
-  const segment = start === null || end === null || Number(end) <= Number(start) ? '' : `片段：${start}–${end} 秒。`
-  const model = typeof args?.model === 'string' ? args.model.trim().slice(0, 80) : ''
-  return `审片会调用审片模型，可能收费。${segment}${model ? `模型：${model}。` : ''}`
-}
-
-export function requiresGenerationApproval(name, args, businessTools = [], operations, generationTools = generationToolSet(operations)) {
-  const tool = mcpToolBase(name)
-  if (!tool.startsWith('mcp__beeftv__')) return false
-  // 已知付费生成操作按名兜底：目录缺失、切换窗口 current 为空或条目漏标时也不能放行。
-  // 旧后端没有 submitsGeneration 字段时，submit 也照旧按工具名审批。
-  if (submitToolPattern.test(name) || regenerateToolPattern.test(name)) return true
-  if (unsafeOperation(name, operations)) return true
-  // 拿不到操作目录（切换或释放窗口）时，未知工具不能当免审批：除了确定不收费的读取，一律先请求审批。
-  // 完全权限由 Host 在审批判断之后放行，这里不做例外。
-  if (generationTools === null) return !freeWithoutCatalogTool.test(tool)
-  // 命中目录里 submitsGeneration 的操作（含带哈希后缀的工具名）一律审批，未来新增的付费操作也覆盖。
-  if (generationTools?.names?.has(tool)) return true
-  if (!/^mcp__beeftv__business_call(?:_[a-f0-9]{12})?$/.test(name)) return false
-  const businessTool = businessTools.find(item => item.id === args?.tool)
-  return !(businessTool?.readOnly === true && businessTool?.submitsGeneration === false)
-}
-
-const proposeToolName = /^mcp__beeftv__canvas_generation_propose(?:_[a-f0-9]{12})?$/
-const generationUnits = { image: ['张', '图片'], video: ['段', '视频'], audio: ['段', '音频'] }
-
-// Keeps BeefTV's own quote for each proposal, so the approval card can say what the user pays for.
-export function rememberQuote(quotes, name, result) {
-  if (result?.isError || !proposeToolName.test(name)) return
-  const text = Array.isArray(result?.content) ? result.content.find(item => item?.type === 'text' && typeof item.text === 'string')?.text : undefined
-  let quote
-  try {
-    quote = JSON.parse(text)?.result
-  } catch {
-    return
-  }
-  if (typeof quote?.proposalId !== 'string' || !quote.proposalId) return
-  quotes.delete(quote.proposalId)
-  quotes.set(quote.proposalId, quote)
-  // Bounded so a long session does not keep every quote it ever saw.
-  while (quotes.size > 50) quotes.delete(quotes.keys().next().value)
-}
-
-// 报价里只认这次提交的节点：一张生成单可以只重提其中一部分（例如只重试失败节点）。
-function quotedSubmission(args, quotes) {
-  const quote = quotes.get(args?.proposalId)
-  const submitted = Array.isArray(args?.nodeIds) ? args.nodeIds : []
-  const quoted = Array.isArray(quote?.targets) ? quote.targets : []
-  const targets = quoted.filter(target => submitted.includes(target?.nodeId))
-  if (!quote || !submitted.length || targets.length !== new Set(submitted).size) return null
-  return { quote, targets }
-}
-
-function generationDetail(targets) {
-  const kinds = [...new Set(targets.map(target => target.kind))]
-  const [unit, label] = kinds.length === 1 ? generationUnits[kinds[0]] || ['项', '生成'] : ['项', '生成']
-  const amount = targets.reduce((sum, target) => sum + (target.kind === 'image' ? Number(target.parameters?.count) || 1 : 1), 0)
-  const models = [...new Set(targets.map(target => target.model).filter(model => typeof model === 'string' && model))]
-  return `生成 ${amount} ${unit}${label}${models.length ? `（${models.join('、')}）` : ''}`
-}
-
-// 有整单报价时用 BeefTV 的金额文案；只有部分节点有报价时说明其余按渠道计费。
-function generationCost(quote, targets) {
-  const quoted = Array.isArray(quote?.targets) ? quote.targets : []
-  const priced = targets.filter(target => Number.isFinite(target.estimate?.amount))
-  if (targets.length === quoted.length && typeof quote.estimate?.text === 'string' && quote.estimate.text) {
-    return quote.estimate.text.replace(/[。.]+$/, '')
-  }
-  if (priced.length === targets.length) {
-    return `预计费用：¥${Number(priced.reduce((sum, target) => sum + target.estimate.amount, 0).toFixed(4))}`
-  }
-  return priced.length ? '部分费用按所选渠道实际计费' : '费用按所选渠道实际计费'
-}
-
-// 原地重做替换节点上的当前显示，旧结果仍留在素材库；没有报价时不写金额，也不说已经扣费。
-function regenerateApprovalReason(args, quotes) {
-  const matched = quotedSubmission(args, quotes)
-  const detail = matched ? `${generationDetail(matched.targets)}。` : ''
-  const cost = matched ? generationCost(matched.quote, matched.targets) : '费用按所选渠道实际计费'
-  return `BeefTV 将在原节点重新生成并计费，原有结果（如有）会留在素材库。${detail}${cost}。`
-}
-
-// Text for the DSH approval card. It names only the nodes this submission sends: a proposal can be
-// submitted again for a subset, such as retrying failed nodes. Prices are BeefTV's per-node quotes.
-export function approvalReason(name, args, businessTools = [], quotes = new Map(), operations) {
-  const unsafe = unsafeOperation(name, operations)
-  if (unsafe) {
-    return unsafe.id === 'media.review'
-      ? reviewApprovalReason(args)
-      : `BeefTV 将执行只读操作 ${unsafe.id}，可能调用外部模型并产生费用。请核对本次操作。`
-  }
-  if (regenerateToolPattern.test(name)) return regenerateApprovalReason(args, quotes)
-  if (!submitToolPattern.test(name)) {
-    // 目录不可用时没有依据判断费用和影响，不能沿用「未识别」文案暗示可能免费。
-    if (generationToolSet(operations) === null) return unknownCatalogReason
-    const business = businessTools.find(tool => tool.id === args?.tool)
-    return business
-      ? `BeefTV 请求执行 ${business.method} ${business.path}${business.submitsGeneration ? '，将提交可能计费的生成任务' : '，将修改工作区'}。请核对本次操作。`
-      : 'BeefTV 将提交生成或未识别的业务操作，可能修改工作区或产生费用，请核对本次操作。'
-  }
-  const matched = quotedSubmission(args, quotes)
-  if (!matched) {
-    return 'BeefTV 将提交付费生成，但这次提交和已有报价对不上，无法显示费用。可以先拒绝，让 Agent 重新报价后再提交。'
-  }
-  return `BeefTV 将${generationDetail(matched.targets)}。${generationCost(matched.quote, matched.targets)}。`
-}
+export {
+  approvalReason,
+  autoBoundAsyncTaskOps,
+  ecosystemApprovalOps,
+  generationToolSet,
+  isEstimateOnlyExempt,
+  isWorkspaceScopedOp,
+  mcpOperationName,
+  mcpToolBase,
+  nonCanvasMutatingOps,
+  rememberQuote,
+  requiresGenerationApproval,
+  resolveCatalogEntry,
+  resolveEffectiveCall,
+  reviewApprovalReason,
+  submittedTaskIds,
+  submittedTaskSubmission,
+  unknownCatalogReason,
+  unsafeOperation,
+} from './tool-policy.js'
 
 // ---- 生成完接着做：设置、任务判定与唤醒文案 ----
 
-export const defaultPluginSettings = Object.freeze({ autoContinue: true, stepLimit: 40 })
-export const minimumStepLimit = 5
-export const maximumStepLimit = 200
+export const currentSettingsVersion = 2
+export const legacyDefaultStepLimit = 40
+export const defaultPluginSettings = Object.freeze({ autoContinue: true, stepLimit: 0 })
+export const minimumStepLimit = 0
+export const maximumStepLimit = 1000
 
 // 设置文件来自本机磁盘，读坏或旧字段都以默认值继续，避免插件整体不可用。
+// 旧版本（无 settingsVersion 或 < 2）把当时默认的 40 步上限一并写进了磁盘，
+// 更新插件后自动迁为 0（不限）；其他自定义数字以及升级后显式改回 40 的配置都保留。
 export function normalizeSettings(value) {
   const autoContinue = typeof value?.autoContinue === 'boolean' ? value.autoContinue : defaultPluginSettings.autoContinue
-  const stepLimit = Number.isInteger(value?.stepLimit) && value.stepLimit >= minimumStepLimit && value.stepLimit <= maximumStepLimit
+  const version = Number.isInteger(value?.settingsVersion) ? value.settingsVersion : 1
+  const rawStepLimit = Number.isInteger(value?.stepLimit) && value.stepLimit >= minimumStepLimit && value.stepLimit <= maximumStepLimit
     ? value.stepLimit
     : defaultPluginSettings.stepLimit
+  const stepLimit = version < currentSettingsVersion && rawStepLimit === legacyDefaultStepLimit
+    ? defaultPluginSettings.stepLimit
+    : rawStepLimit
   return { autoContinue, stepLimit }
 }
 
@@ -188,7 +65,7 @@ export function validatedSettingsPatch(value) {
   }
   if ('stepLimit' in value) {
     if (!Number.isInteger(value.stepLimit) || value.stepLimit < minimumStepLimit || value.stepLimit > maximumStepLimit) {
-      throw new Error(`每轮工具调用上限请填 ${minimumStepLimit} 到 ${maximumStepLimit} 之间的整数。`)
+      throw new Error(`每轮工具调用上限请填 0（不限）或 1 到 ${maximumStepLimit} 之间的整数。`)
     }
     patch.stepLimit = value.stepLimit
   }
@@ -196,76 +73,19 @@ export function validatedSettingsPatch(value) {
   return patch
 }
 
-function resultPayload(result) {
-  const text = Array.isArray(result?.content) ? result.content.find(item => item?.type === 'text' && typeof item.text === 'string')?.text : undefined
-  if (!text) return null
-  try {
-    const parsed = JSON.parse(text)
-    return parsed?.result && typeof parsed.result === 'object' ? parsed.result : parsed
-  } catch {
-    return null
-  }
-}
+const pendingWaitStates = new Set(['downloading', 'retrying', 'waiting', 'saving', 'fetching', 'running', 'pending', 'queued'])
+const succeededWaitStates = new Set(['succeeded', 'success', 'completed', 'ready'])
+const incompleteWaitStates = new Set(['incomplete', 'materialization_failed'])
+const failedWaitStates = new Set(['failed', 'error', 'cancelled', 'canceled'])
+const incompleteBaseReason = '结果没有保存成功，只能重新保存，不能重新生成'
 
-// 成功提交的返回里可能有 taskIds（整批）或 taskId（单个）。重复提交复用同一任务时也只认一次。
-// 原地重做和普通提交一样会创建任务；「每次问我」返回 pending_approval 时还没生成、没扣费，
-// 不能当成提交成功去等结果或唤醒。
-export function submittedTaskIds(name, result) {
-  if (!generationSubmissionPattern.test(name) || result?.isError) return []
-  const payload = resultPayload(result)
-  if (payload?.status === 'pending_approval') return []
-  const values = Array.isArray(payload?.taskIds) ? payload.taskIds : payload?.taskId ? [payload.taskId] : []
-  return [...new Set(values.filter(id => typeof id === 'string' && id))]
-}
-
-function taskPhase(task) {
-  return typeof task?.outcome?.phase === 'string' ? task.outcome.phase : ''
-}
-
-function resultStateReady(task) {
-  if (typeof task?.resultState !== 'string' || !task.resultState) return true
-  const normalized = task.resultState.toLowerCase()
-  return normalized === 'ready' || normalized === 'succeeded'
-}
-
-function taskSaved(task) {
-  if (task?.status !== 'succeeded') return false
-  const phase = taskPhase(task)
-  if (phase && phase !== 'ready') return false
-  if (!resultStateReady(task)) return false
-  return Boolean(task.outputs?.length && task.outputs.every(output => output?.resourceId && !output?.materializationErrorCode))
-}
-
-// 与内置 await-business-tasks 一致：任务本身成功但产物没能保存，是「未完成入库」，
-// 不是生成失败；这类结果只能重新保存，不能重新生成。
-function taskIncomplete(task) {
-  if (task?.status !== 'succeeded') return false
-  // 结果还在下载/重试入库时不能提前说「没保存成功」，否则模型会重复保存或重新生成。
-  if (taskDeliveryPending(task)) return false
-  const phase = taskPhase(task)
-  if (phase === 'failed') return true
-  if (typeof task?.resultState === 'string' && task.resultState.toLowerCase() === 'failed_permanent') return true
-  // failed_retryable 表示后端还在重试入库，不能提前当成「保存失败」。
-  if (typeof task?.resultState === 'string' && task.resultState.toLowerCase() === 'failed_retryable') return false
-  if (phase === 'fetching' || phase === 'retrievable') return false
-  return Boolean(task?.outputs?.length && task.outputs.every(output => output?.resourceId || output?.materializationErrorCode) &&
-    task.outputs.some(output => output?.materializationErrorCode))
+function normalizedLower(value) {
+  return typeof value === 'string' ? value.trim().toLowerCase() : ''
 }
 
 function taskDeliveryPending(task) {
   const outputs = task?.delivery?.outputs
   return Array.isArray(outputs) && outputs.some(output => ['downloading', 'retrying', 'waiting'].includes(output?.state))
-}
-
-function taskFailed(task) {
-  if (task?.status === 'cancelled') return true
-  const phase = taskPhase(task)
-  if (phase === 'retrievable' || phase === 'fetching' || phase === 'running') return false
-  // failed_retryable 只对已成功的生成表示「结果还在下载/重试入库」；失败任务的可重试标记仍是终态失败。
-  if (task?.status === 'succeeded' && typeof task?.resultState === 'string' && task.resultState.toLowerCase() === 'failed_retryable') return false
-  // /ops/task.get 不一定带 outcome.phase；投递还在下载或重试时不能当成终态失败。
-  if (taskDeliveryPending(task)) return false
-  return task?.status === 'failed'
 }
 
 // 后端 reason 与入库错误码是内部值，拼进对话前先换成用户能看懂的短句；认不出的内部码不展示。
@@ -298,6 +118,7 @@ function failureReason(task) {
     typeof error === 'string' ? error : undefined,
     typeof error?.message === 'string' ? error.message : undefined,
     typeof error?.msg === 'string' ? error.msg : undefined,
+    task?.outcome?.reason,
     task?.reason,
     task?.note,
   ]
@@ -308,77 +129,107 @@ function failureReason(task) {
   const materialized = Array.isArray(task?.outputs) && task.outputs.find(output => output?.materializationErrorCode)
   const materializedText = materialized ? readableReason(String(materialized.materializationErrorCode)) : ''
   if (materializedText) return materializedText
-  if (task?.status === 'cancelled') return '已取消'
+  if (normalizedLower(task?.status) === 'cancelled' || normalizedLower(task?.status) === 'canceled') return '已取消'
   return ''
 }
 
-// 判定照搬内置 await-business-tasks：成功、产物已保存、可绑定才算完成。
-export function taskOutcome(task, taskId = task?.taskId) {
-  if (taskSaved(task)) return { taskId, state: 'succeeded', reason: '' }
-  if (taskFailed(task)) return { taskId, state: 'failed', reason: failureReason(task) }
-  if (taskIncomplete(task)) return { taskId, state: 'incomplete', reason: '结果没有保存成功，只能重新保存，不能重新生成' }
-  return { taskId, state: 'pending', reason: '' }
+function incompleteReason(task) {
+  const original = failureReason(task)
+  return original ? `${incompleteBaseReason}（${original}）` : incompleteBaseReason
 }
 
-// task.wait 超时返回 pending；任务详情退回用同一套判定，不把暂时读不到当成失败。
-function listedTaskState(value, taskId) {
-  const listed = Array.isArray(value?.tasks) ? value.tasks.find(task => task?.taskId === taskId) || (value.tasks.length === 1 ? value.tasks[0] : undefined) : undefined
-  // 仍在下载/重试入库的结果不能按 listed.status=succeeded 直接算完成。
-  if (listed && taskDeliveryPending(listed)) return { taskId, state: 'pending', reason: '' }
-  // 保存/下载中的中间态继续等，不能因为带了 materializationErrorCode 就提前下结论。
-  const listedState = typeof listed?.state === 'string' ? listed.state.toLowerCase() : ''
-  if (['downloading', 'retrying', 'waiting', 'saving', 'fetching', 'running', 'pending', 'queued'].includes(listedState)) {
+function outputsSettledWithMaterializationError(outputs) {
+  return Array.isArray(outputs) && outputs.length > 0
+    && outputs.every(output => output?.resourceId || output?.materializationErrorCode)
+    && outputs.some(output => output?.materializationErrorCode)
+}
+
+function outputsSaved(outputs) {
+  return Array.isArray(outputs) && outputs.length > 0
+    && outputs.every(output => output?.resourceId && !output?.materializationErrorCode)
+}
+
+// 统一任务终态判定：以 Go 后端权威的 task.outcome.phase 与 task.wait state/reason 为唯一事实源，
+// 仅在老后端省略这两个字段时回退到 status / resultState / outputs 的兼容判定。
+function classifyTaskRecord(task, taskId, { fromWait = false } = {}) {
+  if (!task || typeof task !== 'object') return undefined
+  const status = normalizedLower(task.status)
+  const waitState = normalizedLower(task.state)
+  const phase = normalizedLower(task.outcome?.phase)
+  const reason = normalizedLower(task.reason || task.outcome?.reason)
+  const resultState = normalizedLower(task.resultState)
+
+  if (status === 'cancelled' || status === 'canceled' || waitState === 'cancelled' || waitState === 'canceled') {
+    return { taskId, state: 'failed', reason: failureReason(task) || '已取消' }
+  }
+  // 投递仍在下载/重试、Go 权威 phase 为运行/取回中、或 task.wait 给出进行中状态时一律继续等。
+  if (taskDeliveryPending(task) || phase === 'running' || phase === 'fetching' || phase === 'retrievable' || pendingWaitStates.has(waitState)) {
     return { taskId, state: 'pending', reason: '' }
   }
-  // 真实 task.wait 对「生成成功但产物永久保存失败」返回 state=failed + reason=materialization_failed；
-  // 这只能重新保存，不能当成生成失败让模型重新生成。
-  const reason = typeof listed?.reason === 'string' ? listed.reason.toLowerCase() : ''
-  const resultState = typeof listed?.resultState === 'string' ? listed.resultState.toLowerCase() : ''
-  const successful = listed?.status === 'succeeded' || ['succeeded', 'success', 'completed', 'ready'].includes(listedState)
-  // 只有已成功的生成还在重试入库时才继续等；失败任务的重试标记仍是终态失败。
-  if (successful && resultState === 'failed_retryable') return { taskId, state: 'pending', reason: '' }
-  // 失败任务也可能带 FAILED_PERMANENT（表示重试被阻断），不能当成物化失败；只有成功的生成才讨论「结果没保存」。
-  const materialization = successful && (reason === 'materialization_failed' || resultState === 'failed_permanent'
-    || (Array.isArray(listed?.outputs) && listed.outputs.some(output => output?.materializationErrorCode)))
-  if (materialization) {
-    const original = failureReason(listed)
-    const base = '结果没有保存成功，只能重新保存，不能重新生成'
-    return { taskId, state: 'incomplete', reason: original ? `${base}（${original}）` : base }
+
+  const succeeded = status === 'succeeded' || succeededWaitStates.has(waitState)
+  // 已成功的生成仍在重试入库（failed_retryable）时继续等；失败任务的可重试标记仍是终态失败。
+  if (succeeded && resultState === 'failed_retryable') {
+    return { taskId, state: 'pending', reason: '' }
   }
-  const raw = typeof listed?.state === 'string' ? listed.state : typeof listed?.status === 'string' ? listed.status : ''
-  const state = raw.toLowerCase()
-  if (['succeeded', 'success', 'completed', 'ready'].includes(state)) return { taskId, state: 'succeeded', reason: '' }
-  if (['incomplete', 'materialization_failed'].includes(state)) {
-    const original = failureReason(listed)
-    const base = '结果没有保存成功，只能重新保存，不能重新生成'
-    return { taskId, state: 'incomplete', reason: original ? `${base}（${original}）` : base }
+  // 生成成功但产物永久未入库：一律归为 incomplete（只能重新保存，禁止重新生成）。
+  if (incompleteWaitStates.has(waitState) || (succeeded && (
+    phase === 'failed'
+    || reason === 'materialization_failed'
+    || resultState === 'failed_permanent'
+    || (fromWait
+      ? Array.isArray(task.outputs) && task.outputs.some(output => output?.materializationErrorCode)
+      : outputsSettledWithMaterializationError(task.outputs))
+  ))) {
+    return { taskId, state: 'incomplete', reason: incompleteReason(task) }
   }
-  if (['failed', 'error', 'cancelled', 'canceled'].includes(state)) return { taskId, state: 'failed', reason: failureReason(listed) || (state.startsWith('cancel') ? '已取消' : '') }
-  // saving/downloading 等还在入库或下载的中间态，以及认不出的新状态，都按未完成处理，不提前下结论。
-  if (state) return { taskId, state: 'pending', reason: '' }
+  if (phase === 'failed' || failedWaitStates.has(waitState) || status === 'failed') {
+    return { taskId, state: 'failed', reason: failureReason(task) }
+  }
+  if (phase === 'ready' || succeededWaitStates.has(waitState)) {
+    if (!resultState || resultState === 'ready' || resultState === 'succeeded') {
+      return { taskId, state: 'succeeded', reason: '' }
+    }
+    return { taskId, state: 'pending', reason: '' }
+  }
+  if (status === 'succeeded') {
+    if (fromWait) return { taskId, state: 'succeeded', reason: '' }
+    if ((!resultState || resultState === 'ready' || resultState === 'succeeded') && outputsSaved(task.outputs)) {
+      return { taskId, state: 'succeeded', reason: '' }
+    }
+    return { taskId, state: 'pending', reason: '' }
+  }
+  if (waitState || status) return { taskId, state: 'pending', reason: '' }
   return undefined
 }
 
+// 统一走 Go 权威的 task.outcome / status 判定；无权威 phase 时要求已成功且产物全部入库。
+export function taskOutcome(task, taskId = task?.taskId) {
+  return classifyTaskRecord(task, taskId, { fromWait: false }) || { taskId, state: 'pending', reason: '' }
+}
+
+// task.wait 超时返回 pending；优先评估任务行与权威 outcome，再回退顶层 status 汇总，确保与 taskOutcome 一致。
 export function waitOutcome(value, taskId) {
-  const status = typeof value?.status === 'string' ? value.status.toLowerCase() : ''
-  // 后端可能返回单个状态，也可能返回整批的 tasks/pending/completed/failed 汇总；两种都认。
-  const listed = Array.isArray(value?.tasks) ? value.tasks.find(task => task?.taskId === taskId) || (value.tasks.length === 1 ? value.tasks[0] : undefined) : undefined
-  if (status === 'succeeded' || status === 'success' || status === 'completed' || status === 'ready') return { taskId, state: 'succeeded', reason: '' }
-  if (status === 'incomplete' || status === 'materialization_failed') {
-    const original = failureReason(listed || value?.task || value)
-    const base = '结果没有保存成功，只能重新保存，不能重新生成'
-    return { taskId, state: 'incomplete', reason: original ? `${base}（${original}）` : base }
+  const status = normalizedLower(value?.status)
+  const listed = Array.isArray(value?.tasks)
+    ? value.tasks.find(task => task?.taskId === taskId) || (value.tasks.length === 1 ? value.tasks[0] : undefined)
+    : undefined
+  const listedOutcome = classifyTaskRecord(listed, taskId, { fromWait: true })
+  if (incompleteWaitStates.has(status)) {
+    if (listedOutcome && listedOutcome.state !== 'succeeded') return listedOutcome
+    return { taskId, state: 'incomplete', reason: incompleteReason(listed || value?.task || value) }
   }
+  if (listedOutcome) return listedOutcome
+  if (value?.outcome && typeof value.outcome === 'object') {
+    const directOutcome = classifyTaskRecord(value, taskId, { fromWait: true })
+    if (directOutcome) return directOutcome
+  }
+  if (succeededWaitStates.has(status)) return { taskId, state: 'succeeded', reason: '' }
   if (status === 'failed' || status === 'error') {
-    // 顶层说 failed，但按任务看其实是「产物没保存」时，仍按 incomplete 处理，避免模型重新生成。
-    const listedOutcome = listedTaskState(value, taskId)
-    if (listedOutcome?.state === 'incomplete') return listedOutcome
     return { taskId, state: 'failed', reason: failureReason(listed || value?.task || value) }
   }
   if (status === 'cancelled' || status === 'canceled') return { taskId, state: 'failed', reason: '已取消' }
-  if (status === 'pending' || status === 'running' || status === 'queued') return { taskId, state: 'pending', reason: '' }
-  const listedOutcome = listedTaskState(value, taskId)
-  if (listedOutcome) return listedOutcome
+  if (pendingWaitStates.has(status)) return { taskId, state: 'pending', reason: '' }
   if (value?.cancelled === true || listed?.cancelled === true) return { taskId, state: 'failed', reason: '已取消' }
   if (Array.isArray(value?.failedTaskIds) && value.failedTaskIds.includes(taskId)) return { taskId, state: 'failed', reason: failureReason(listed) }
   if (Array.isArray(value?.completedTaskIds) && value.completedTaskIds.includes(taskId)) return { taskId, state: 'succeeded', reason: '' }
@@ -389,7 +240,9 @@ export function waitOutcome(value, taskId) {
   if (failedCount > 0 && completedCount > 0) return { taskId, state: 'pending', reason: '' }
   if (value?.failed === true || failedCount > 0) return { taskId, state: 'failed', reason: failureReason(listed) }
   if (value?.completed === true || completedCount > 0) return { taskId, state: 'succeeded', reason: '' }
-  if (value && typeof value === 'object' && ('status' in value || 'taskId' in value || 'outcome' in value || 'outputs' in value)) return taskOutcome(value, taskId)
+  if (value && typeof value === 'object' && ('status' in value || 'taskId' in value || 'outcome' in value || 'outputs' in value)) {
+    return taskOutcome(value, taskId)
+  }
   return { taskId, state: 'pending', reason: '' }
 }
 
@@ -409,6 +262,13 @@ export function awaitWakeText(outcomes) {
     parts.push(`${incomplete.length} 个结果未保存（${reason}）`)
   }
   const detail = parts.length ? `，${parts.join('，')}` : ''
+  const allAutoBound = outcomes.length > 0 && outcomes.every(outcome => outcome?.autoBound === true)
+  if (allAutoBound) {
+    if (failed.length === 0 && incomplete.length === 0) {
+      return `生成已结束：${succeeded} 个成功${detail}。任务：${taskIds.join('、')}。结果节点已自动绑定，请直接查看或验收结果并继续，不要重新提交。`
+    }
+    return `生成已结束：${succeeded} 个成功${detail}。任务：${taskIds.join('、')}。请查看任务失败或未保存原因后再决定后续处理，不要盲目重复提交。`
+  }
   return `生成已结束：${succeeded} 个成功${detail}。任务：${taskIds.join('、')}。请只查询结果、绑定到节点并继续，不要重新提交。`
 }
 
@@ -427,7 +287,7 @@ export function guidedPrompt(guide, fallback) {
   const text = typeof guide?.text === 'string' ? guide.text.trim() : ''
   // 异常超长的说明会挤掉工具定义和对话空间，宁可用插件内置的那份。
   if (!text || text.length > maximumGuideChars) return fallback
-  return `${text}\n在 DeepSeek Harness 中，BeefTV 工具名带 mcp__beeftv__ 前缀。付费生成是否需要用户确认由 DSH 的访问模式决定：弹出审批时等用户确认，完全权限下直接执行，不要另外追问。`
+  return `${text}\n在 DeepSeek Harness 中，BeefTV 工具名带 mcp__beeftv__ 前缀。能力边界（优先于上述通用说明、beeftv.discover 或内置 skill 中的 web.* 指引）：通用联网搜索、网页抓取与第三方 API 文档调研一律使用 DSH 自带的联网搜索/网页读取能力，不要调用 BeefTV 的 web.search / web.fetch 替代；BeefTV MCP（核心工具以及 beeftv.discover + beeftv.call）专用于 BeefTV 画布、分镜、生成、媒体处理/审片、时间线、素材库及工作区配置（workspace.channel.*、plugin.*、skill.* 等），仅当用户明确要求配置或验证 BeefTV 自身联网搜索设置时才调用 workspace.web_search.configure。付费生成、审片、云端转写与工作区配置/插件/技能安装是否需要用户确认由 DSH 的访问模式决定：弹出审批时等用户确认，完全权限下直接执行，不要另外追问。`
 }
 
 export function runtimeRecord(value) {
@@ -518,81 +378,33 @@ export function embeddedPathRejection(rawPath) {
   return managedWorkspacePaths.some(managed => effective === managed || effective.startsWith(`${managed}/`)) ? 403 : 0
 }
 
-const localApp = {
-  bundle: '/Applications/BeefTV.app',
-  info: '/Applications/BeefTV.app/Contents/Info.plist',
-  executable: '/Applications/BeefTV.app/Contents/MacOS/BeefTV',
-  cli: '/Applications/BeefTV.app/Contents/MacOS/cli/beeftv',
-}
-// 2.2.0 is the first desktop release with the harness bridge. Older builds pass unknown flags to the
-// GUI, so starting them with harness flags would open the desktop window instead of attaching.
-const minimumLocalAppVersion = '2.2.0'
-
-function supportsHarness(version) {
-  const parts = /^v?(\d+)\.(\d+)\.(\d+)/.exec(version || '')?.slice(1).map(Number)
-  if (!parts) return false
-  const minimum = minimumLocalAppVersion.split('.').map(Number)
-  const index = parts.findIndex((part, position) => part !== minimum[position])
-  return index === -1 || parts[index] > minimum[index]
-}
-
-function bundleVersion(plist) {
-  return new Promise(resolve => {
-    execFile('/usr/libexec/PlistBuddy', ['-c', 'Print CFBundleShortVersionString', plist], { timeout: 5_000 }, (error, stdout) => {
-      resolve(error ? null : String(stdout).trim() || null)
-    })
-  })
-}
-
-export async function localAppStatus() {
-  try {
-    await Promise.all([access(localApp.executable, constants.X_OK), access(localApp.cli, constants.X_OK)])
-  } catch {
-    return { compatible: false, version: null, message: `未找到本机 BeefTV。请安装 ${minimumLocalAppVersion} 或更高版本后重新连接。` }
-  }
-  const version = await bundleVersion(localApp.info)
-  if (supportsHarness(version)) return { compatible: true, version, message: null }
-  return {
-    compatible: false, version,
-    message: version
-      ? `本机 BeefTV 版本为 ${version}，需要 ${minimumLocalAppVersion} 或更高版本。请升级后重新连接。`
-      : `无法读取本机 BeefTV 的版本。请重新安装 ${minimumLocalAppVersion} 或更高版本后重新连接。`,
-  }
-}
-
 async function requireLocalApp() {
-  const app = await localAppStatus()
-  if (!app.compatible) throw new Error(app.message)
+  const { status, detected } = await inspectLocalApp()
+  if (!status.compatible || !detected) throw new Error(status.message)
+  return detected
 }
 
 async function bundledPaths() {
-  const contents = join(root, 'runtime', 'Contents')
-  const paths = { executable: join(contents, 'MacOS', 'BeefTV'), cli: join(contents, 'MacOS', 'cli', 'beeftv') }
-  try {
-    await Promise.all(Object.values(paths).map(path => access(path, constants.X_OK)))
-  } catch (error) {
-    throw new Error('插件缺少内置的 BeefTV 运行时，请重新安装插件', { cause: error })
+  const platKey = platformKey()
+  const found = await probeRuntimeDir(bundledRuntimeDir, platKey)
+  if (!found) {
+    throw new Error('插件缺少内置的 BeefTV 运行时，请重新安装插件')
   }
-  return paths
+  return found
 }
 
 export async function startLocalRuntime() {
-  await requireLocalApp()
+  const app = await requireLocalApp()
   try {
-    await new Promise((resolve, reject) => {
-      execFile('/usr/bin/open', ['-a', localApp.bundle], { timeout: 10_000 }, error => {
-        if (error) reject(error)
-        else resolve()
-      })
-    })
+    await app.launch()
   } catch (error) {
-    throw new Error('无法打开本机 BeefTV，请确认 /Applications/BeefTV.app 已完整安装', { cause: error })
+    throw new Error(app.launchFailureMessage || '无法打开本机 BeefTV，请确认已完整安装', { cause: error })
   }
   const deadline = Date.now() + 30_000
   let lastFailure
   while (Date.now() < deadline) {
     try {
-      return await launchRuntime(localApp, { attachOnly: true })
+      return await launchRuntime(app.paths, { attachOnly: true })
     } catch (error) {
       lastFailure = error
     }
@@ -603,13 +415,27 @@ export async function startLocalRuntime() {
 
 // Reconnects to a running desktop App without opening it again.
 export async function attachLocalRuntime() {
-  await requireLocalApp()
-  return launchRuntime(localApp, { attachOnly: true })
+  const app = await requireLocalApp()
+  return launchRuntime(app.paths, { attachOnly: true })
 }
 
-// The standalone workspace only ever runs the runtime bundled with the plugin.
-export async function startRuntime(dataDir) {
-  return launchRuntime(await bundledPaths(), { dataDir })
+// The standalone workspace runs either a verified managed runtime or the bundled runtime.
+// It never falls back to the desktop App.
+export async function startRuntime(dataDir, { runtimePaths } = {}) {
+  return launchRuntime(runtimePaths || await bundledPaths(), { dataDir })
+}
+
+function summarizeStartupStderr(raw) {
+  const text = String(raw || '').trim()
+  if (!text) return ''
+  if (/libwebkit2gtk|libgtk-3|cannot open shared object file/i.test(text)) {
+    return '（缺少系统图形运行库，请先安装 libgtk-3 与 libwebkit2gtk-4.1）'
+  }
+  const lines = text.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
+  const last = (lines[lines.length - 1] || '')
+    .replace(/(?:token|secret|authorization|bearer)[\s:=]+\S+/gi, '[redacted]')
+    .slice(0, 140)
+  return last ? `（${last}）` : ''
 }
 
 async function launchRuntime(paths, { dataDir, attachOnly = false }) {
@@ -617,8 +443,11 @@ async function launchRuntime(paths, { dataDir, attachOnly = false }) {
   if (attachOnly) args.push('--harness-attach-only')
   if (dataDir) args.push('--data-dir', dataDir)
   const child = spawn(paths.executable, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
-  // Runtime logs stay out of model output and the browser. Readiness is the only stdout record.
-  child.stderr.resume()
+  // Runtime logs stay out of model output and the browser. Keep only a bounded tail for startup failure diagnosis.
+  let stderrTail = ''
+  child.stderr.on('data', chunk => {
+    if (stderrTail.length < 2048) stderrTail = (stderrTail + chunk.toString('utf8')).slice(-2048)
+  })
   const lines = createInterface({ input: child.stdout })
   let ready = false
   const record = await new Promise((resolve, reject) => {
@@ -629,7 +458,8 @@ async function launchRuntime(paths, { dataDir, attachOnly = false }) {
     const fail = () => {
       if (ready) return
       clearTimeout(timer)
-      reject(new Error('BeefTV 运行时启动失败，请确认安装完整且工作区未被旧版本占用'))
+      const hint = summarizeStartupStderr(stderrTail)
+      reject(new Error(`BeefTV 运行时启动失败，请确认安装完整且工作区未被旧版本占用${hint}`))
     }
     child.once('error', fail)
     child.once('exit', fail)
@@ -652,20 +482,38 @@ async function launchRuntime(paths, { dataDir, attachOnly = false }) {
   })
   return {
     ...record, cli: paths.cli, child,
-    close() {
+    close({ graceMs = record.owned ? 5_000 : 1_000, killMs = record.owned ? 3_000 : 1_000 } = {}) {
       lines.close()
       child.stdin.end()
       if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve()
       return new Promise(resolve => {
-        const timer = setTimeout(() => {
-          if (record.owned) child.kill('SIGTERM')
+        let settled = false
+        let graceTimer = null
+        let killTimer = null
+        let finalTimer = null
+        const finish = () => {
+          if (settled) return
+          settled = true
+          clearTimeout(graceTimer)
+          clearTimeout(killTimer)
+          clearTimeout(finalTimer)
+          child.off('exit', finish)
+          child.off('close', finish)
           resolve()
-        }, record.owned ? 10_000 : 1_000)
-        timer.unref()
-        child.once('exit', () => {
-          clearTimeout(timer)
-          resolve()
-        })
+        }
+        child.once('exit', finish)
+        child.once('close', finish)
+        graceTimer = setTimeout(() => {
+          if (!record.owned) {
+            finish()
+            return
+          }
+          try { child.kill('SIGTERM') } catch { /* process already exited */ }
+          killTimer = setTimeout(() => {
+            try { child.kill('SIGKILL') } catch { /* process already exited */ }
+            finalTimer = setTimeout(finish, 2_000)
+          }, killMs)
+        }, graceMs)
       })
     },
   }

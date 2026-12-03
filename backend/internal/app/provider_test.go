@@ -18,7 +18,6 @@ import (
 
 	"infinite-canvas/backend/internal/model"
 	"infinite-canvas/backend/internal/modelcatalog"
-	"infinite-canvas/backend/internal/prompts"
 	"infinite-canvas/backend/internal/protocol"
 )
 
@@ -221,7 +220,7 @@ func TestRunVideoTaskUsesDeclarativeAgnesJSONProtocol(t *testing.T) {
 	if !ok {
 		t.Fatal("declarative Agnes adapter is missing")
 	}
-	if metadata := adapter.Metadata(); metadata.Version != "2.0.0" || metadata.Execution != "declarative" || !metadata.RequiresPublicMediaURLs {
+	if metadata := adapter.Metadata(); metadata.Version != "2.0.1" || metadata.Execution != "declarative" || !metadata.RequiresPublicMediaURLs {
 		t.Fatalf("Agnes runtime metadata = %#v", metadata)
 	}
 
@@ -1187,40 +1186,6 @@ func TestRunVideoTaskRequiresOfficialPluginWhenRegistryEmpty(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "插件未安装") {
 		t.Fatalf("runVideoTask() error = %v, want plugin missing", err)
-	}
-}
-
-func TestVolcengineArkImageDataURLsDownloadsRemoteResult(t *testing.T) {
-	t.Setenv("CANVAS_ALLOW_PRIVATE_UPSTREAMS", "true")
-	imageBytes := []byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "image/png")
-		_, _ = w.Write(imageBytes)
-	}))
-	defer server.Close()
-
-	images, err := volcengineArkImageDataURLs(context.Background(), providerConfig{}, imageResponse{
-		Data: []map[string]interface{}{{"url": server.URL + "/generated.png"}},
-	})
-	if err != nil {
-		t.Fatalf("volcengineArkImageDataURLs() error = %v", err)
-	}
-	if len(images) != 1 || !strings.HasPrefix(images[0]["dataUrl"], "data:image/png;base64,") {
-		t.Fatalf("images = %#v", images)
-	}
-
-	svc := newResourceTestService(t)
-	stored, err := svc.persistGeneratedMediaResult("user-1", map[string]interface{}{"mode": "image", "images": images})
-	if err != nil {
-		t.Fatalf("persistGeneratedMediaResult() error = %v", err)
-	}
-	storedImages, ok := stored["images"].([]interface{})
-	if !ok || len(storedImages) != 1 {
-		t.Fatalf("stored images = %#v", stored["images"])
-	}
-	storedImage, ok := storedImages[0].(map[string]interface{})
-	if !ok || !strings.HasPrefix(stringField(storedImage, "storageKey"), "resource:") || !strings.HasPrefix(stringField(storedImage, "dataUrl"), "/api/resources/") {
-		t.Fatalf("stored image = %#v", storedImages[0])
 	}
 }
 
@@ -2975,12 +2940,16 @@ func TestApplyGenerationStyleProfileRebuildsStaleClientPlanForResolvedModel(t *t
 		}},
 	}
 	clientPrompt, clientStatus, _ := resolveGenerationStyleExecution(profile, "client-model", "openai-image")
+	profileJSON, err := json.Marshal(profile)
+	if err != nil {
+		t.Fatalf("marshal profile: %v", err)
+	}
 	input := canvasGenerationInput{
 		Mode:   "image",
 		Prompt: "portrait\n\n【项目画风执行规范】\n" + clientPrompt,
 		Config: providerConfig{Model: "resolved-model", InterfaceType: "openai-image"},
 		Metadata: map[string]interface{}{
-			"styleProfileJson": prompts.MustStyleProfileJSON(profile),
+			"styleProfileJson": string(profileJSON),
 			"styleExecutionPlan": styleExecutionPlanDocument{
 				SchemaVersion: 1, ProfilePresetID: profile.PresetID, ProfileRevision: profile.Revision, Mode: "image",
 				Model: "client-model", InterfaceType: "openai-image", Status: clientStatus, Prompt: clientPrompt,

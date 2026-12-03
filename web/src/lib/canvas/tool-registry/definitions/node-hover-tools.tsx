@@ -1,7 +1,8 @@
-import { AudioLines, Captions, Clapperboard, Download, Eraser, FolderPlus, Images, Image as ImageIcon, Info, LoaderCircle, Lock, Maximize2, MessageSquare, Minus, Music2, Plus, RefreshCw, Scissors, Settings2, Trash2, Unlock, Upload, UserRound, Video, WandSparkles } from "lucide-react";
+import { AudioLines, Captions, Clapperboard, Download, Eraser, FolderPlus, Images, Image as ImageIcon, Info, Languages, LoaderCircle, Lock, Maximize2, MessageSquare, Mic, Minus, Music2, Plus, RefreshCw, Scissors, Settings2, ShieldCheck, Stamp, Trash2, Unlock, Upload, UserRound, Video, WandSparkles } from "lucide-react";
 
 import { canRecoverOrRetryDepthCapture } from "@/lib/canvas/canvas-depth-capture";
 import { canRecoverManagedToolNode } from "@/lib/canvas/canvas-ai-upscale-task";
+import { isFileUploadOverlayActive } from "@/lib/canvas/canvas-file-upload";
 import { canvasNodeFailureView } from "@/lib/canvas/canvas-node-failure-view";
 import { registerToolbarTools, type ToolContext, type ToolDefinition } from "@/lib/canvas/tool-registry";
 import { CanvasNodeType } from "@/types/canvas";
@@ -24,9 +25,9 @@ function isEditableText(ctx: ToolContext) { return isText(ctx) && !isCharacterRe
 function canOpenDialog(ctx: ToolContext) { return isEditableText(ctx) || ((isImage(ctx) || isVideo(ctx) || isAudio(ctx)) && canOpenCanvasNodePromptPanel(ctx.node)); }
 function simpleMode(ctx: ToolContext) { return ctx.workspaceMode === "simple"; }
 function isImageBatchRoot(ctx: ToolContext) { return isImage(ctx) && Boolean(ctx.nodeMetadata?.isBatchRoot && ctx.nodeMetadata.batchChildIds?.length); }
-function opensSavedHistory(ctx: ToolContext) { return Boolean(ctx.node && canvasNodeFailureView(ctx.node).explanation.category === "result_target_unavailable"); }
+function opensSavedHistory(ctx: ToolContext) { return Boolean(ctx.node && canvasNodeFailureView(ctx.node).recoveryRoute === "history"); }
 function canRetry(ctx: ToolContext) {
-    if (ctx.nodeMetadata?.fileUpload) return false;
+    if (isFileUploadOverlayActive(ctx.nodeMetadata)) return false;
     if (opensSavedHistory(ctx)) return ctx.nodeMetadata?.status === "error";
     if (canRecoverManagedToolNode(ctx.node)) return ctx.nodeMetadata?.status === "error";
     if (ctx.node && canRecoverOrRetryDepthCapture(ctx.node)) return ctx.nodeMetadata?.status === "error";
@@ -48,9 +49,26 @@ export const nodeHoverToolbarTools: ToolDefinition[] = [
         defaultOrder: 10,
         nodeToolbar: {
             group: (ctx) => isCharacterReference(ctx) || (!isImage(ctx) && !isVideo(ctx) && !isAudio(ctx) && !isEditableText(ctx) && !isConfig(ctx)) ? "primary" : "more",
-            order: 10,
+            order: 15,
             section: "节点管理",
         },
+        run: (ctx) => ctx.handlers.onNodeInfo(ctx.node!),
+    },
+    {
+        id: "generationInfo",
+        toolbar: "node-hover",
+        category: "node-state",
+        label: "生成信息",
+        displayLabel: "生成信息",
+        icon: <Info className="size-3.5" />,
+        defaultVisible: true,
+        defaultOrder: 12,
+        nodeToolbar: {
+            group: "utility",
+            order: 15,
+            section: "生成信息",
+        },
+        applicable: (ctx) => hasVideo(ctx) || (isImage(ctx) && !isImageBatchRoot(ctx) && (hasMediaPayload(ctx) || Boolean(ctx.nodeMetadata?.imageHistory?.length))),
         run: (ctx) => ctx.handlers.onNodeInfo(ctx.node!),
     },
     {
@@ -116,7 +134,7 @@ export const nodeHoverToolbarTools: ToolDefinition[] = [
         toolbar: "node-hover",
         category: "node-state",
         label: (ctx) => ctx.trimmingVideo ? "正在剪辑视频" : "剪辑一个或多个视频片段",
-        displayLabel: (ctx) => ctx.trimmingVideo ? "处理中" : "视频剪辑",
+        displayLabel: (ctx) => ctx.trimmingVideo ? "处理中" : "视频裁剪",
         icon: (ctx) => ctx.trimmingVideo ? <LoaderCircle className="size-3.5 animate-spin" /> : <Scissors className="size-3.5" />,
         defaultVisible: true,
         defaultOrder: 44,
@@ -146,15 +164,84 @@ export const nodeHoverToolbarTools: ToolDefinition[] = [
         id: "subtitleErase",
         toolbar: "node-hover",
         category: "node-state",
-        label: "消除视频画面中的烧录硬字幕",
+        label: "消除视频画面中的烧录硬字幕，支持提取与翻译字幕",
         displayLabel: "视频去字幕",
         icon: <Eraser className="size-3.5" />,
         defaultVisible: true,
         defaultOrder: 46.5,
-        nodeToolbar: { group: "more", order: 35, section: "视频处理", description: "消除画面硬字幕，保留原视频声音" },
+        nodeToolbar: { group: "more", order: 35, section: "视频处理", description: "消除画面硬字幕，可选提取字幕与 AI 翻译" },
         applicable: (ctx) => hasVideo(ctx) && !simpleMode(ctx),
         disabled: (ctx) => ctx.trimmingVideo,
         run: (ctx) => ctx.handlers.onNodeSubtitleErase(ctx.node!),
+    },
+    {
+        id: "watermarkErase",
+        toolbar: "node-hover",
+        category: "node-state",
+        label: "消除视频画面中的台标或角标水印",
+        displayLabel: "视频去水印",
+        icon: <Stamp className="size-3.5" />,
+        defaultVisible: true,
+        defaultOrder: 46.6,
+        nodeToolbar: { group: "more", order: 36, section: "视频处理", description: "消除台标或角标水印，保留原视频声音" },
+        applicable: (ctx) => hasVideo(ctx) && !simpleMode(ctx),
+        disabled: (ctx) => ctx.trimmingVideo,
+        run: (ctx) => ctx.handlers.onNodeSubtitleErase(ctx.node!, "watermark"),
+    },
+    {
+        id: "privacyProtect",
+        toolbar: "node-hover",
+        category: "node-state",
+        label: "自动追踪画面中的人脸与车牌进行打码保护",
+        displayLabel: "隐私打码",
+        icon: <ShieldCheck className="size-3.5" />,
+        defaultVisible: true,
+        defaultOrder: 46.7,
+        nodeToolbar: { group: "more", order: 37, section: "视频处理", description: "自动追踪人脸与车牌进行模糊或马赛克打码" },
+        applicable: (ctx) => hasVideo(ctx) && !simpleMode(ctx),
+        disabled: (ctx) => ctx.trimmingVideo,
+        run: (ctx) => ctx.handlers.onNodeSubtitleErase(ctx.node!, "privacy"),
+    },
+    {
+        id: "videoDubbing",
+        toolbar: "node-hover",
+        category: "node-state",
+        label: "根据视频画面节奏生成口型同步对白、音色与情绪配音",
+        displayLabel: "视频配音",
+        icon: <Mic className="size-3.5" />,
+        defaultVisible: true,
+        defaultOrder: 46.8,
+        nodeToolbar: { group: "more", order: 38, section: "视频处理", description: "结合画面节奏与参考音色生成独立配音音轨" },
+        applicable: (ctx) => hasVideo(ctx) && !simpleMode(ctx),
+        disabled: (ctx) => ctx.trimmingVideo,
+        run: (ctx) => ctx.handlers.onNodeVideoDubbing(ctx.node!),
+    },
+    {
+        id: "videoTranslation",
+        toolbar: "node-hover",
+        category: "node-state",
+        label: "将中/英文视频自动翻译为目标语言并保留原音色与双语字幕",
+        displayLabel: "视频翻译",
+        icon: <Languages className="size-3.5" />,
+        defaultVisible: true,
+        defaultOrder: 46.9,
+        nodeToolbar: { group: "more", order: 39, section: "视频处理", description: "一键翻译配音并输出翻译视频、配音轨与双语字幕" },
+        applicable: (ctx) => hasVideo(ctx) && !simpleMode(ctx),
+        disabled: (ctx) => ctx.trimmingVideo,
+        run: (ctx) => ctx.handlers.onNodeVideoTranslation(ctx.node!),
+    },
+    {
+        id: "stemSeparation",
+        toolbar: "node-hover",
+        category: "node-state",
+        label: "将混音拆分为人声、音效、背景音乐等独立音轨",
+        displayLabel: "音频分轨",
+        icon: <AudioLines className="size-3.5" />,
+        defaultVisible: true,
+        defaultOrder: 46.95,
+        nodeToolbar: { group: "primary", order: 15, description: "拆分人声、音效、背景音乐并生成多条独立音频节点" },
+        applicable: (ctx) => hasAudio(ctx) && !simpleMode(ctx),
+        run: (ctx) => ctx.handlers.onNodeStemSeparation(ctx.node!),
     },
     {
         id: "depthCapture",
@@ -306,6 +393,19 @@ export const nodeHoverToolbarTools: ToolDefinition[] = [
         run: (ctx) => ctx.handlers.onNodeUpload(ctx.node!),
     },
     {
+        id: "video-aspect-ratio",
+        toolbar: "node-hover",
+        category: "node-state",
+        label: (ctx) => ctx.nodeMetadata?.freeResize ? "锁定宽高比" : "解除宽高比锁定",
+        icon: (ctx) => ctx.nodeMetadata?.freeResize ? <Lock className="size-3.5" /> : <Unlock className="size-3.5" />,
+        defaultVisible: true,
+        defaultOrder: 141,
+        nodeToolbar: { group: "more", order: 70, section: "节点管理" },
+        applicable: isVideo,
+        disabled: (ctx) => Boolean(ctx.nodeMetadata?.locked),
+        run: (ctx) => ctx.handlers.onNodeToggleFreeResize(ctx.node!),
+    },
+    {
         id: "subtitles",
         workflow: { mode: "manual", reason: "字幕编辑需要人工确认，完成后可作为固定素材输入" },
         toolbar: "node-hover",
@@ -325,7 +425,7 @@ export const nodeHoverToolbarTools: ToolDefinition[] = [
         toolbar: "node-hover",
         category: "node-state",
         label: "时间线编辑",
-        displayLabel: "进入剪辑",
+        displayLabel: "剪辑",
         icon: <Clapperboard className="size-3.5" />,
         defaultVisible: true,
         defaultOrder: 148,
@@ -352,7 +452,10 @@ export const nodeHoverToolbarTools: ToolDefinition[] = [
         toolbar: "node-hover",
         category: "navigation",
         label: (ctx) => ctx.nodeMetadata?.locked ? "解锁节点" : "锁定位置和尺寸",
-        displayLabel: "锁定位置与尺寸",
+        displayLabel: (ctx) => {
+            if (!isImage(ctx) && !isVideo(ctx)) return "锁定位置与尺寸";
+            return ctx.nodeMetadata?.locked ? "解锁尺寸和位置" : "锁定尺寸和位置";
+        },
         icon: (ctx) => ctx.nodeMetadata?.locked ? <Unlock className="size-3.5" /> : <Lock className="size-3.5" />,
         defaultVisible: true,
         defaultOrder: 160,

@@ -1,8 +1,8 @@
 import { beefTVVideoContract } from "@/lib/beeftv-video-contracts";
-import { isH3Model, isH3Style } from "@/lib/h3-video";
-import { videoReferencesForOperation, type VideoCapabilityConfig } from "@/lib/model-capabilities";
+import { CANVAS_IMAGE_SLOT_KIND_SOURCE } from "@/lib/canvas/canvas-resource-references";
+import { videoPrefersReferenceMode, videoReferencesForOperation, videoSupportsAdvancedControls, type VideoCapabilityConfig } from "@/lib/model-capabilities";
 import { isBeefTVModelRoute } from "@/lib/model-selection";
-import type { CanvasNodeMetadata } from "@/types/canvas";
+import type { CanvasNodeMetadata, CanvasVideoReferenceMode } from "@/types/canvas";
 
 export { isBeefTVModelRoute };
 
@@ -15,7 +15,7 @@ export type VideoReferenceCandidate = {
 };
 
 export type VideoReferenceModeState = {
-    mode: "frames" | "all";
+    mode: CanvasVideoReferenceMode;
     canSelectFrames: boolean;
     canSelectAll: boolean;
     framesDisabledReason?: string;
@@ -26,29 +26,30 @@ export type VideoReferenceModeState = {
     promptFirstFrameNodeId?: string;
 };
 
-const PROMPT_FIRST_FRAME_CLAUSE =
-    /(?:^|[，,。；;\n\s])(?:以\s*)?(?:@\[node:([^\]]+)\]|@(图片\d+))\s*(?:[:：]?\s*)?作为(?:本镜头(?:的)?|起始)?首帧(?:画面)?/u;
+const IMAGE_SLOT_MENTION_SOURCE = `@(?:${CANVAS_IMAGE_SLOT_KIND_SOURCE})(\\d+)`;
+const FIRST_FRAME_CLAUSE_BODY = `(?:以\\s*)?(?:@\\[node:([^\\]]+)\\]|${IMAGE_SLOT_MENTION_SOURCE})\\s*(?:[:：]?\\s*)?作为(?:本镜头(?:的)?|起始)?首帧(?:画面)?`;
 
-const GLOBAL_FIRST_FRAME_CLAUSE =
-    /(?:^|[，,。；;\s]+)(?:以\s*)?(?:@\[node:[^\]]+\]|@图片\d+)\s*(?:[:：]?\s*)?作为(?:本镜头(?:的)?|起始)?首帧(?:画面)?[，,。；;\s]*/gu;
+const PROMPT_FIRST_FRAME_CLAUSE = new RegExp(`(?:^|[，,。；;\\n\\s])${FIRST_FRAME_CLAUSE_BODY}`, "u");
+
+const GLOBAL_FIRST_FRAME_CLAUSE = new RegExp(`(?:^|[，,。；;\\s]+)${FIRST_FRAME_CLAUSE_BODY}[，,。；;\\s]*`, "gu");
 
 export function findPromptFirstFrameNodeId(prompt: string, imageRefs: VideoReferenceCandidate[]): string | undefined {
     const activeImages = imageRefs.filter((ref) => ref.active !== false && ref.kind === "image");
     const match = PROMPT_FIRST_FRAME_CLAUSE.exec(prompt);
     if (!match) return undefined;
-    const [, nodeId, label] = match;
+    const [, nodeId, imageIndex] = match;
     if (nodeId) {
         return activeImages.find((ref) => ref.nodeId === nodeId)?.nodeId;
     }
-    if (label) {
-        return activeImages.find((ref) => ref.label.trim() === label.trim())?.nodeId;
+    if (imageIndex) {
+        return activeImages.find((ref) => ref.label.trim() === `图片${imageIndex}`)?.nodeId;
     }
     return undefined;
 }
 
 export function stripPromptFirstFrameClauses(prompt: string): string {
     return prompt
-        .replace(GLOBAL_FIRST_FRAME_CLAUSE, (fullMatch, offset: number) => {
+        .replace(GLOBAL_FIRST_FRAME_CLAUSE, (fullMatch, _nodeId: string | undefined, _imageIndex: string | undefined, offset: number) => {
             if (offset === 0) return "";
             const leadingPunct = /^[，,。；;\s]+/u.exec(fullMatch)?.[0] || "";
             return leadingPunct.includes("\n") ? "\n" : "，";
@@ -57,33 +58,51 @@ export function stripPromptFirstFrameClauses(prompt: string): string {
         .replace(/[，,。；;\s]+$/u, (tail) => (tail.includes("\n") ? "\n" : ""));
 }
 
-export function togglePromptFirstFrameMention(
-    prompt: string,
-    target: { nodeId: string; token: string },
-    imageRefs: VideoReferenceCandidate[],
-): string {
-    const currentId = findPromptFirstFrameNodeId(prompt, imageRefs);
-    const cleaned = stripPromptFirstFrameClauses(prompt);
-    if (currentId === target.nodeId) {
-        return cleaned;
+export type VideoCapabilityFlagSupport = "supported" | "unsupported" | "opaque";
+export type VideoMiddleFrameSupport = VideoCapabilityFlagSupport;
+
+// Resolve card groups only after character images/voices have been hydrated.
+// Explicit prompt mentions may select a subset of the connected nodes.
+export function resolveVideoReferenceOrder(order: string[] | undefined, media: Array<{ id: string; sourceNodeId?: string }>): string[] | undefined {
+    if (!order) return undefined;
+    const resolved: string[] = [];
+    const append = (id: string) => {
+        if (!resolved.includes(id)) resolved.push(id);
+    };
+    for (const nodeId of order) {
+        for (const item of media) if (item.id === nodeId || item.sourceNodeId === nodeId) append(item.id);
     }
-    const prefix = `${target.token} 作为首帧，`;
-    return cleaned ? `${prefix}${cleaned}` : prefix;
+    for (const item of media) append(item.id);
+    return resolved;
 }
 
-export type VideoMiddleFrameSupport = "supported" | "unsupported" | "opaque";
-
 export function resolveVideoMiddleFrameSupport(
-    model: string,
+    _model: string,
     videoProfile?: VideoCapabilityConfig | null,
-    hasDeclaredCapability = false,
-    isBeefTVRoute = isBeefTVModelRoute(model),
+    _hasDeclaredCapability = false,
+    _isBeefTVRoute?: boolean,
 ): VideoMiddleFrameSupport {
     if (videoProfile?.middleFrame === true) return "supported";
     if (videoProfile?.middleFrame === false) return "unsupported";
-    const modelName = model.split("::").at(-1) || "";
-    if (isBeefTVRoute && beefTVVideoContract(modelName)?.middleFrame) return "supported";
-    return hasDeclaredCapability ? "unsupported" : "opaque";
+    return "opaque";
+}
+
+export function resolveVideoReferenceOrderSupport(
+    videoProfile?: VideoCapabilityConfig | null,
+    _hasDeclaredCapability = false,
+): VideoCapabilityFlagSupport {
+    if (videoProfile?.referenceOrder === true) return "supported";
+    if (videoProfile?.referenceOrder === false) return "unsupported";
+    return "opaque";
+}
+
+export function resolveVideoControlsSupport(
+    videoProfile?: VideoCapabilityConfig | null,
+    _hasDeclaredCapability = false,
+): VideoCapabilityFlagSupport {
+    if (videoSupportsAdvancedControls(videoProfile)) return "supported";
+    if (videoProfile?.controls !== undefined) return "unsupported";
+    return "opaque";
 }
 
 export function resolveVideoReferenceCapabilities(
@@ -98,48 +117,36 @@ export function resolveVideoReferenceCapabilities(
     maxFrameAudios: number;
     middleFrameSupport: VideoMiddleFrameSupport;
     middleFrameSupported: boolean;
+    referenceOrderSupport: VideoCapabilityFlagSupport;
+    referenceOrderSupported: boolean;
+    controlsSupport: VideoCapabilityFlagSupport;
+    controlsSupported: boolean;
+    preferReferenceMode: boolean;
 } {
     const modelName = model.split("::").at(-1) || "";
     const contract = isBeefTVRoute ? beefTVVideoContract(modelName) : undefined;
     const middleFrameSupport = resolveVideoMiddleFrameSupport(model, videoProfile, hasDeclaredCapability, isBeefTVRoute);
     const middleFrameSupported = middleFrameSupport === "supported";
+    const referenceOrderSupport = resolveVideoReferenceOrderSupport(videoProfile, hasDeclaredCapability);
+    const referenceOrderSupported = referenceOrderSupport === "supported";
+    const controlsSupport = resolveVideoControlsSupport(videoProfile, hasDeclaredCapability);
+    const controlsSupported = controlsSupport === "supported";
+    const preferReferenceMode = videoPrefersReferenceMode(videoProfile);
     const hasExplicitOpRefs = videoProfile?.operationReferences !== undefined;
     const frameRefs = videoProfile ? videoReferencesForOperation(videoProfile, "image_to_video") : undefined;
 
-    if (isBeefTVRoute && isH3Style(model) && !hasExplicitOpRefs) {
-        const styleMaxImages = hasDeclaredCapability && frameRefs ? Math.min(2, frameRefs.maxImages) : Math.min(2, contract?.maxReferences?.image ?? 1);
-        const styleMaxAudios = hasDeclaredCapability && frameRefs ? frameRefs.maxAudios : (contract?.maxReferences?.audio ?? 0);
-        return {
-            maxFrameImages: styleMaxImages,
-            endFrameSupported: styleMaxImages >= 2,
-            referenceVideoSupported: hasDeclaredCapability ? Boolean(videoProfile?.operations.includes("reference_to_video")) : false,
-            maxFrameAudios: styleMaxAudios,
-            middleFrameSupport,
-            middleFrameSupported,
-        };
-    }
-
-    const h3 = isBeefTVRoute && isH3Model(model);
-    const contractFrameMaxImages = contract?.operationReferences?.image_to_video?.maxImages;
     const maxFrameImages = hasExplicitOpRefs && frameRefs
         ? Math.min(2, frameRefs.maxImages)
-        : contractFrameMaxImages !== undefined
-          ? Math.min(2, hasDeclaredCapability && videoProfile ? Math.min(contractFrameMaxImages, videoProfile.references.maxImages) : contractFrameMaxImages)
-          : (hasDeclaredCapability || Boolean(videoProfile?.operations.includes("reference_to_video"))) && frameRefs
-            ? Math.min(2, frameRefs.maxImages)
-            : Math.min(2, contract?.maxReferences?.image ?? 2);
+        : (hasDeclaredCapability || Boolean(videoProfile?.operations.includes("reference_to_video"))) && frameRefs
+          ? Math.min(2, frameRefs.maxImages)
+          : Math.min(2, contract?.maxReferences?.image ?? 2);
     const endFrameSupported = maxFrameImages >= 2;
-    const referenceVideoSupported = h3
-        ? !hasDeclaredCapability || Boolean(videoProfile?.operations.includes("reference_to_video"))
-        : Boolean(videoProfile?.operations.includes("reference_to_video"));
-    const contractFrameMaxAudios = contract?.operationReferences?.image_to_video?.maxAudios;
+    const referenceVideoSupported = Boolean(videoProfile?.operations.includes("reference_to_video"));
     const maxFrameAudios = hasExplicitOpRefs && frameRefs
         ? frameRefs.maxAudios
         : !referenceVideoSupported && hasDeclaredCapability && frameRefs
           ? frameRefs.maxAudios
-          : contractFrameMaxAudios !== undefined
-            ? (hasDeclaredCapability && videoProfile ? Math.min(contractFrameMaxAudios, videoProfile.references.maxAudios) : contractFrameMaxAudios)
-            : 0;
+          : 0;
 
     return {
         maxFrameImages,
@@ -148,26 +155,31 @@ export function resolveVideoReferenceCapabilities(
         maxFrameAudios,
         middleFrameSupport,
         middleFrameSupported,
+        referenceOrderSupport,
+        referenceOrderSupported,
+        controlsSupport,
+        controlsSupported,
+        preferReferenceMode,
     };
 }
 
 export function resolveVideoReferenceModeState({
     metadata,
+    preferredMode,
     references,
     endFrameSupported = true,
     referenceVideoSupported = true,
-    h3Model = false,
-    h3Style = false,
-    maxFrameAudios,
+    maxFrameAudios = 0,
+    preferReferenceMode = false,
     prompt = "",
 }: {
     metadata?: CanvasNodeMetadata;
+    preferredMode?: CanvasVideoReferenceMode;
     references: VideoReferenceCandidate[];
     endFrameSupported?: boolean;
     referenceVideoSupported?: boolean;
-    h3Model?: boolean;
-    h3Style?: boolean;
     maxFrameAudios?: number;
+    preferReferenceMode?: boolean;
     prompt?: string;
 }): VideoReferenceModeState {
     const active = references.filter((item) => item.active !== false && item.kind !== "skill");
@@ -177,7 +189,7 @@ export function resolveVideoReferenceModeState({
     const videoCount = active.filter((item) => item.kind === "video").length;
     const audioCount = active.filter((item) => item.kind === "audio").length;
     const maxFrameImages = endFrameSupported ? 2 : 1;
-    const allowedFrameAudios = maxFrameAudios ?? (h3Model ? 1 : 0);
+    const allowedFrameAudios = maxFrameAudios;
 
     const canSelectFrames =
         imageRefs.length >= 1 &&
@@ -185,27 +197,31 @@ export function resolveVideoReferenceModeState({
         visualCount <= maxFrameImages &&
         videoCount === 0 &&
         audioCount <= allowedFrameAudios;
-    const canSelectAll = !h3Style && referenceVideoSupported && (visualCount > 0 || videoCount > 0 || audioCount > 0);
+    const canSelectAll = referenceVideoSupported && (visualCount > 0 || videoCount > 0 || audioCount > 0);
 
     let framesDisabledReason: string | undefined;
     if (!canSelectFrames) {
         if (videoCount > 0) {
-            framesDisabledReason = "已连接参考视频，当前为全能参考模式；可点击图片缩略图「首帧」设为起始画面";
+            framesDisabledReason = "已连接参考视频，当前为全能参考模式。如需严格锁定开场首帧，请移除参考视频并只保留 1–2 张图";
         } else if (characterCount > 0) {
-            framesDisabledReason = "已连接角色卡，当前为全能参考模式；可点击图片缩略图「首帧」设为起始画面";
+            framesDisabledReason = "已连接角色卡，当前为全能参考模式。如需严格锁定上段尾帧开场，请单独连接 1–2 张关键帧，或在提示词中用 @图片N 描述开场画面并保持同景构图";
         } else if (visualCount > maxFrameImages) {
-            framesDisabledReason = "首尾帧模式仅限 1–2 张图；多图全能参考下可直接点击图片「首帧」设为起始画面";
-        } else if (audioCount > 0) {
-            framesDisabledReason = "已连接参考音频，当前为全能参考模式；可点击图片缩略图「首帧」设为起始画面";
+            framesDisabledReason = "首尾帧锁定仅支持 1–2 张图；连接 3 张及以上图片时为全能参考（软引导）。如需严格接上段尾帧，请只连 1–2 张关键帧，或在提示词用 @图片N 写明开场并保持起幅同景";
+        } else if (audioCount > allowedFrameAudios) {
+            framesDisabledReason = allowedFrameAudios > 0
+                ? `首尾帧模式最多支持 ${allowedFrameAudios} 段参考音频；超出时为全能参考模式。`
+                : "当前模型连接参考音频时为全能参考模式。如需严格锁定首尾帧，请先移除参考音频并只保留 1–2 张图";
         } else {
             framesDisabledReason = "请先连接 1–2 张参考图";
         }
     }
     const allDisabledReason = !canSelectAll ? "当前模型仅支持首帧/首尾帧模式，不支持全能参考" : undefined;
 
-    const mode: "frames" | "all" = !canSelectAll
+    const prefersAll = metadata?.videoEditOperation === "reference_to_video"
+        || (!metadata?.videoEditOperation && !metadata?.videoStartFrameNodeId && !metadata?.videoEndFrameNodeId && (preferredMode === "all" || preferReferenceMode));
+    const mode: CanvasVideoReferenceMode = !canSelectAll
         ? "frames"
-        : !canSelectFrames || metadata?.videoEditOperation === "reference_to_video"
+        : !canSelectFrames || prefersAll
           ? "all"
           : "frames";
 

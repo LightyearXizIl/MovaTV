@@ -1,56 +1,70 @@
 import "./canvas-media-editors.css";
-import { App, Button, Dropdown, Input, InputNumber, Progress } from "antd";
+import { App } from "antd";
 import { AppModal } from "@/components/ui/product/app-modal";
-import { Tooltip } from "@/components/ui/base/tooltip";
-// 二期：多轨时间线编辑弹窗。
-// 数据源是项目级 TimelineProject：视频/音频节点自动入轨，字幕条目转字幕片段。
-// 交互：拖拽移动片段（吸附播放头/片段边缘）、左右边缘裁剪、删除、播放头跳转。
 
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type MutableRefObject } from "react";
+import { ArrowLeft, Clapperboard } from "lucide-react";
 
-import { Captions, Clapperboard, FolderOpen, Library, Lock, LockOpen, Maximize2, MoreHorizontal, Music2, Plus, Scissors, Trash2, Upload, Video, Wand2, ZoomIn, ZoomOut } from "lucide-react";
-import { saveOwnedOrBrowserVideoBlob } from "@/services/desktop-media-save";
-
-import { CanvasTimelineRuler } from "./canvas-timeline-ruler";
-import { CanvasTimelinePreview } from "./canvas-timeline-preview";
 import { canvasThemes } from "@/lib/canvas-theme";
 import { useActiveTheme } from "@/stores/canvas/use-canvas-theme-store";
 import { buildTimelineFromNodes, isNodeInTimeline, syncTimelineSubtitleClips } from "@/lib/timeline/timeline-build";
-import { canPlaceAt, clampClipDurationByNeighbors, findNearestAvailablePlacement, planClipMove } from "@/lib/timeline/timeline-placement";
-import { computeSnap } from "@/lib/timeline/timeline-snap";
-import { DEFAULT_AUDIO_TRACK_ID, DEFAULT_VIDEO_TRACK_ID, normalizeTimelineProject } from "@/lib/timeline/timeline-tracks";
-import { formatTimelineTime, getTimelineTrackWidth, getFitTimelineZoom, zoomIn, zoomOut } from "@/lib/timeline/timeline-view";
-import { exportTimelineToMp4 } from "@/lib/timeline/timeline-export";
-import { getVisibleMediaClips, type TimelineRenderSource } from "@/lib/timeline/timeline-to-ffmpeg";
+import { findNearestAvailablePlacement } from "@/lib/timeline/timeline-placement";
+import {
+    closeTrackGaps,
+    deleteClipsFromProject,
+    findActiveClipAtPlayhead,
+    resolveFrameStepMs,
+    rippleTrimClipEnd,
+    rippleTrimClipStart,
+} from "@/lib/timeline/timeline-ripple";
+import { DEFAULT_AUDIO_TRACK_ID, DEFAULT_VIDEO_TRACK_ID, getVisualTracks, normalizeTimelineProject } from "@/lib/timeline/timeline-tracks";
+import { MIN_CLIP_DURATION_MS, getFitTimelineZoom, getTimelineTrackWidth, zoomIn, zoomOut } from "@/lib/timeline/timeline-view";
+import { getVisibleMediaClips } from "@/lib/timeline/timeline-to-ffmpeg";
 import type { CanvasNodeData } from "@/types/canvas";
-import type { SrtEntry, TimelineClip, TimelineDirectMedia, TimelineProject } from "@/types/timeline";
+import type { SrtEntry, TimelineClip, TimelineDirectMedia, TimelineProject, TimelineSubtitleOutputStyle } from "@/types/timeline";
+import type { PluginTimelineContext } from "@/lib/plugins/plugin-types";
 
-const MIN_CLIP_DURATION_MS = 100;
-const TRACK_ROW_HEIGHT = 52;
-const SNAP_THRESHOLD_PX = 8;
+import { CanvasTimelineAutoSubtitlePopover, CanvasTimelineShortcutsPopover } from "./canvas-timeline-auto-subtitle-popover";
+import { CanvasTimelineInspector } from "./canvas-timeline-inspector";
+import { CanvasTimelinePluginToolbarActions, CanvasTimelineProjectExportAction } from "./canvas-timeline-plugin-slots";
+import { CanvasTimelinePreview } from "./canvas-timeline-preview";
+import { CanvasTimelineToolbar, CanvasTimelineTrackArea } from "./canvas-timeline-tracks";
+import { useTimelineAutoSubtitle } from "./use-timeline-auto-subtitle";
+import { useTimelineClipDrag } from "./use-timeline-clip-drag";
+import { useTimelineDraftHistory } from "./use-timeline-draft-history";
+import { useTimelineExportActions, type AssembledResourceNodeInput } from "./use-timeline-export-actions";
+import { useTimelineKeyboard } from "./use-timeline-keyboard";
+
+export type { AssembledResourceNodeInput };
+
 const BASE_PX_PER_SECOND = 96;
+const DEFAULT_IMAGE_CLIP_DURATION_MS = 3_000;
+
+export type ExternalTimelineSeekRequest = {
+    seq: number;
+    timeMs: number;
+    play?: boolean;
+};
 
 type CanvasTimelineDialogProps = {
-    node: CanvasNodeData;
+    projectId?: string;
+    node?: CanvasNodeData | null;
     open: boolean;
     nodes: CanvasNodeData[];
     timeline: TimelineProject | null;
+    externalSeekRequest?: ExternalTimelineSeekRequest | null;
+    onConsumeExternalSeek?: (seq: number) => void;
     onClose: () => void;
     onOpenSubtitleDialog?: (nodeId: string) => void;
     onSave: (timeline: TimelineProject) => void | Promise<void>;
     onSaveSubtitles: (nodeId: string, entries: SrtEntry[]) => void;
-    /** 打开项目素材库选择器（由页面层接线） */
     onOpenAssetLibrary?: () => void;
-    /** 打开项目资产库选择器（由页面层接线） */
     onOpenProjectAssets?: () => void;
-    /** 上传本地音视频并返回直连媒体描述（仅时间线作用域，不创建画布节点） */
     onUploadLocalFiles: (files: File[]) => Promise<TimelineDirectMedia[]>;
-    /** 页面层持有：素材库/上传创建节点后，调用该引用把节点加入时间线草稿 */
     addNodeToTimelineRef?: MutableRefObject<((node: CanvasNodeData) => void) | null>;
-    /** 页面层持有：素材库/项目资产直连媒体（不落画布）入轨通道 */
     addMediaToTimelineRef?: MutableRefObject<((media: TimelineDirectMedia) => void) | null>;
-    /** 把合成结果保存为新视频节点放回画布（页面层接线） */
     onCreateAssembledNode: (blob: Blob, title: string) => Promise<CanvasNodeData | null>;
+    onCreateAssembledNodeFromResource?: (input: AssembledResourceNodeInput) => Promise<CanvasNodeData | null>;
 };
 
 export async function runTimelineDialogSaveAttempt(save: () => Promise<void>, close: () => void) {
@@ -63,20 +77,14 @@ export async function runTimelineDialogSaveAttempt(save: () => Promise<void>, cl
     }
 }
 
-type ClipDragMode = "move" | "trim-start" | "trim-end";
-
-type DragState =
-    // 移动基于拖动起点快照计算：同轨让位会同时改动相邻片段，用快照才能保证整次拖动结果确定、不随帧叠加漂移。
-    | { mode: "move"; clipId: string; startClientX: number; originalStartMs: number; clips: TimelineClip[] }
-    | { mode: "trim-start"; clipId: string; startClientX: number; originalStartMs: number; originalDurationMs: number; originalSourceStartMs: number }
-    | { mode: "trim-end"; clipId: string; startClientX: number; originalStartMs: number; originalDurationMs: number }
-    | null;
-
 export function CanvasTimelineDialog({
-    node,
+    projectId,
+    node = null,
     open,
     nodes,
     timeline,
+    externalSeekRequest = null,
+    onConsumeExternalSeek,
     onClose,
     onOpenSubtitleDialog,
     onSave,
@@ -87,75 +95,124 @@ export function CanvasTimelineDialog({
     addNodeToTimelineRef,
     addMediaToTimelineRef,
     onCreateAssembledNode,
+    onCreateAssembledNodeFromResource,
 }: CanvasTimelineDialogProps) {
     const { message } = App.useApp();
     const theme = canvasThemes[useActiveTheme()];
-    const [draft, setDraft] = useState<TimelineProject>(() => buildTimelineFromNodes([]));
+    const {
+        draft,
+        canUndo,
+        canRedo,
+        resetDraft,
+        commitDraft,
+        replaceDraft,
+        recordSnapshot,
+        undo,
+        redo,
+    } = useTimelineDraftHistory(() => buildTimelineFromNodes([]), open);
+
     const [playheadMs, setPlayheadMs] = useState(0);
     const [zoomLevel, setZoomLevel] = useState(1);
-    const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
+    const [selectedClipIds, setSelectedClipIds] = useState<string[]>([]);
+    const [primaryClipId, setPrimaryClipId] = useState<string | null>(null);
     const [snapEnabled, setSnapEnabled] = useState(true);
+    const [rippleEnabled, setRippleEnabled] = useState(true);
     const [previewPlaying, setPreviewPlaying] = useState(false);
-    const [exporting, setExporting] = useState(false);
-    const [finalizingExport, setFinalizingExport] = useState(false);
-    const finalizingExportRef = useRef(false);
-    const exportControllerRef = useRef<AbortController | null>(null);
-    useEffect(() => {
-        if (!open) exportControllerRef.current?.abort();
-        return () => exportControllerRef.current?.abort();
-    }, [open]);
+    const authoredSubtitleNodeIdsRef = useRef<Set<string>>(new Set());
+    const selectedClipId = primaryClipId;
+    const selectedClipIdSet = useMemo(() => new Set(selectedClipIds), [selectedClipIds]);
+    const selectClips = useCallback((ids: string[], primary: string | null) => {
+        const unique = Array.from(new Set(ids));
+        setSelectedClipIds(unique);
+        setPrimaryClipId(primary && unique.includes(primary) ? primary : (unique[unique.length - 1] ?? null));
+    }, []);
     const [saving, setSaving] = useState(false);
-    const [exportPercent, setExportPercent] = useState(0);
-    const [exportDetail, setExportDetail] = useState("");
-    const dragRef = useRef<DragState>(null);
+    const gestureSnapshotRef = useRef<TimelineProject | null>(null);
+    const defaultBaseTitle = node?.title?.trim() || "成片";
+    const {
+        exporting,
+        finalizingExport,
+        exportPercent,
+        exportDetail,
+        isExportBusy,
+        isFinalizingExport,
+        abortExport,
+        handleExport,
+        handleExportFcpxml,
+        handleCreateAssembledNode,
+    } = useTimelineExportActions({
+        open,
+        projectId,
+        draft,
+        nodes,
+        defaultBaseTitle,
+        message,
+        onCreateAssembledNode,
+        onCreateAssembledNodeFromResource,
+    });
     const scrollRef = useRef<HTMLDivElement>(null);
     const trackAreaRef = useRef<HTMLDivElement>(null);
     const uploadInputRef = useRef<HTMLInputElement>(null);
     const toolbarRef = useRef<HTMLDivElement>(null);
     const addGroupProbeRef = useRef<HTMLDivElement>(null);
     const moreBtnRef = useRef<HTMLSpanElement>(null);
-
     const initializedRef = useRef(false);
+    const [draftHydrated, setDraftHydrated] = useState(false);
 
-    // 打开弹窗：优先复用项目时间线，否则从画布节点自动构建；播放头定位到触发节点片段。
-    // 仅首次打开时构建草稿：素材上传/素材库插入会触发 nodes 变化，不能因此重建草稿丢弃编辑。
     useEffect(() => {
         if (!open) {
             initializedRef.current = false;
+            authoredSubtitleNodeIdsRef.current.clear();
+            setDraftHydrated(false);
             return;
         }
         if (initializedRef.current) return;
         initializedRef.current = true;
+        authoredSubtitleNodeIdsRef.current.clear();
         const base = timeline ? normalizeTimelineProject(timeline) : buildTimelineFromNodes(nodes);
         const next = timeline ? syncTimelineSubtitleClips(base, nodes) : base;
-        setDraft(next);
+        resetDraft(next);
         setPlayheadMs(0);
         setZoomLevel(1);
-        setSelectedClipId(null);
+        selectClips([], null);
         setPreviewPlaying(false);
-        const triggerClip = next.clips.find((clip) => clip.nodeId === node.id);
+        const triggerClip = node?.id ? next.clips.find((clip) => clip.nodeId === node.id) : null;
         if (triggerClip) setPlayheadMs(triggerClip.startMs);
-    }, [open, node.id, nodes, timeline]);
+        setDraftHydrated(true);
+    }, [open, node?.id, nodes, timeline, resetDraft]);
 
     const pxPerMs = (BASE_PX_PER_SECOND / 1_000) * zoomLevel;
     const durationMs = Math.max(1_000, draft.durationMs);
     const [viewportWidth, setViewportWidth] = useState(900);
     const trackWidth = useMemo(() => getTimelineTrackWidth(durationMs, zoomLevel, viewportWidth), [durationMs, zoomLevel, viewportWidth]);
+    const clampPlayheadMs = useCallback((ms: number) => Math.min(durationMs, Math.max(0, Math.round(ms))), [durationMs]);
+
+    useEffect(() => {
+        if (!draftHydrated) return;
+        if (playheadMs > durationMs) setPlayheadMs(durationMs);
+        else if (playheadMs < 0) setPlayheadMs(0);
+    }, [draftHydrated, durationMs, playheadMs]);
+
+    const lastExternalSeekSeqRef = useRef<number>(0);
+    useEffect(() => {
+        if (!open || !draftHydrated || !externalSeekRequest || externalSeekRequest.seq === lastExternalSeekSeqRef.current) return;
+        lastExternalSeekSeqRef.current = externalSeekRequest.seq;
+        setPlayheadMs(clampPlayheadMs(externalSeekRequest.timeMs));
+        if (typeof externalSeekRequest.play === "boolean") {
+            setPreviewPlaying(externalSeekRequest.play);
+        }
+        onConsumeExternalSeek?.(externalSeekRequest.seq);
+    }, [open, draftHydrated, externalSeekRequest, clampPlayheadMs, onConsumeExternalSeek]);
 
     useEffect(() => {
         if (!open) return;
-        const measure = () => {
-            setViewportWidth(trackAreaRef.current?.clientWidth || 900);
-        };
+        const measure = () => setViewportWidth(trackAreaRef.current?.clientWidth || 900);
         measure();
         const observer = new ResizeObserver(measure);
         if (trackAreaRef.current) observer.observe(trackAreaRef.current);
         return () => observer.disconnect();
     }, [open]);
 
-    // 工具栏自适应：按钮总数过多或容器变窄时，把「添加素材/上传本地/素材库/项目资产」收进「更多」菜单，
-    // 工具栏保持单行不换行；容器变宽后自动恢复内联展示。
-    // 素材组用隐藏探针测量自然宽度，展开/收起两种形态下算出的核心区宽度一致，判定不随当前状态震荡。
     const [addGroupCollapsed, setAddGroupCollapsed] = useState(false);
     const toolbarObserverRef = useRef<ResizeObserver | null>(null);
     const measureToolbar = useCallback(() => {
@@ -177,8 +234,6 @@ export function CanvasTimelineDialog({
     }, [measureToolbar]);
     useEffect(() => {
         if (!open) return;
-        // AntD Modal 内容经门户延迟挂载，首次 effect 时 toolbarRef 可能为空；
-        // afterOpenChange 兜底确保动画结束后一定完成测量与观察。
         ensureToolbarObserved();
         return () => {
             toolbarObserverRef.current?.disconnect();
@@ -186,16 +241,9 @@ export function CanvasTimelineDialog({
         };
     }, [open, ensureToolbarObserved]);
 
-    const applyDraft = (updater: (current: TimelineProject) => TimelineProject) => {
-        setDraft((current) => {
-            const next = updater(current);
-            const endMs = next.clips.reduce((max, clip) => Math.max(max, clip.startMs + clip.durationMs), 0);
-            return { ...next, durationMs: Math.max(endMs, 1_000) };
-        });
-    };
-
-    const updateClip = (clipId: string, patch: Partial<TimelineClip>) => {
-        applyDraft((current) => ({
+    const updateClip = (clipId: string, patch: Partial<TimelineClip>, transient = false) => {
+        const apply = transient ? replaceDraft : commitDraft;
+        apply((current) => ({
             ...current,
             clips: current.clips.map((clip) => (clip.id === clipId ? { ...clip, ...patch } : clip)),
         }));
@@ -203,261 +251,304 @@ export function CanvasTimelineDialog({
 
     const updateSelectedMediaNumbers = (patch: Partial<TimelineClip>) => {
         if (!selectedClipId) return;
-        updateClip(selectedClipId, patch);
+        gestureSnapshotRef.current = null;
+        if (patch.durationMs === undefined && patch.startMs === undefined) {
+            updateClip(selectedClipId, patch, false);
+            return;
+        }
+        commitDraft((current) => {
+            const target = current.clips.find((clip) => clip.id === selectedClipId);
+            if (!target) return current;
+            const updatedTarget = { ...target, ...patch };
+            const sameTrackLater = current.clips
+                .filter((clip) => clip.trackId === target.trackId && clip.id !== selectedClipId && clip.startMs >= target.startMs)
+                .sort((a, b) => a.startMs - b.startMs);
+            const shiftedStarts = new Map<string, number>();
+            let cursor = updatedTarget.startMs + updatedTarget.durationMs;
+            for (const next of sameTrackLater) {
+                if (next.startMs < cursor) {
+                    shiftedStarts.set(next.id, cursor);
+                    cursor += next.durationMs;
+                } else {
+                    cursor = next.startMs + next.durationMs;
+                }
+            }
+            return {
+                ...current,
+                clips: current.clips.map((clip) => {
+                    if (clip.id === selectedClipId) return updatedTarget;
+                    const shifted = shiftedStarts.get(clip.id);
+                    return shifted !== undefined ? { ...clip, startMs: shifted } : clip;
+                }),
+            };
+        });
     };
 
-    // 拖动落位：被压到的同轨片段沿拖动方向让位。首尾紧贴时前一个片段的右侧没有任何空隙，
-    // 直接按「碰撞即拒绝」处理会让它永远拖不动（首个素材拖不动的根因），因此改为让位而不是丢弃。
-    // 快照里空间不足（向左会让某段越过 0）时仍丢弃本次位移，拖动永不产生同轨重叠。
-    const moveClip = (clipId: string, candidateStartMs: number, snapshot: TimelineClip[]) => {
-        const clip = snapshot.find((item) => item.id === clipId);
-        if (!clip) return;
-        const snapped = snapEnabled
-            ? computeSnap({
-                  candidateMs: candidateStartMs,
-                  playheadMs,
-                  clips: snapshot,
-                  excludeClipId: clipId,
-                  pxPerMs,
-                  thresholdPx: SNAP_THRESHOLD_PX,
-                  enabled: true,
-              })
-            : { snappedMs: candidateStartMs, targets: [] };
-        const nextStartMs = Math.max(0, Math.round(snapped.snappedMs));
-        const placement = planClipMove({
-            clipId,
-            trackId: clip.trackId,
-            startMs: nextStartMs,
-            durationMs: clip.durationMs,
-            clips: snapshot,
-        });
-        if (!placement) return;
-        // 每帧都从快照重建整条轨道：只更新本帧涉及的片段，会把上一帧推开的片段留在它当时的位置，
-        // 连续拖动（同一手势里先拖到 1s 再拖到 8s）就会让两个片段叠在一起。
-        const snapshotStarts = new Map(snapshot.map((item) => [item.id, item.startMs]));
-        applyDraft((current) => ({
+    const previewSelectedMediaNumbers = (patch: Partial<TimelineClip>) => {
+        if (!selectedClipId) return;
+        if (!gestureSnapshotRef.current) gestureSnapshotRef.current = draft;
+        updateClip(selectedClipId, patch, true);
+    };
+
+    const commitMediaNumberGesture = () => {
+        if (gestureSnapshotRef.current) {
+            recordSnapshot(gestureSnapshotRef.current);
+            gestureSnapshotRef.current = null;
+        }
+    };
+
+    const toggleTrackMute = (trackId: string) => {
+        commitDraft((current) => ({
             ...current,
-            clips: current.clips.map((item) => {
-                const baselineStartMs = snapshotStarts.get(item.id);
-                if (baselineStartMs === undefined) return item;
-                return { ...item, startMs: placement.get(item.id) ?? baselineStartMs };
-            }),
+            tracks: current.tracks.map((track) => (track.id === trackId ? { ...track, muted: !track.muted } : track)),
         }));
     };
 
-    // 裁剪统一基于拖动起点快照计算，避免“当前值 + 累计 delta”造成的漂移与越界。
-    const trimClipStart = (clipId: string, deltaMs: number, original: { startMs: number; durationMs: number; sourceStartMs: number }) => {
-        const clip = draft.clips.find((item) => item.id === clipId);
-        if (!clip) return;
-        const rightEdgeMs = original.startMs + original.durationMs;
-        // 向左延长最多到源文件起点：时间轴起点不能早于 original.start - sourceStart。
-        const minStartMs = clip.sourceStartMs === undefined ? 0 : Math.max(0, original.startMs - original.sourceStartMs);
-        const newStartMs = Math.max(minStartMs, Math.min(rightEdgeMs - MIN_CLIP_DURATION_MS, original.startMs + deltaMs));
-        const newDurationMs = rightEdgeMs - newStartMs;
-        // 源内裁剪：sourceStart 必须落在 [0, sourceDuration - newDuration]，右缘不越源。
-        const sourceDurationMs = clip.sourceDurationMs;
-        let sourceStartMs = original.sourceStartMs + (newStartMs - original.startMs);
-        if (sourceDurationMs !== undefined) {
-            sourceStartMs = Math.max(0, Math.min(Math.max(0, sourceDurationMs - newDurationMs), sourceStartMs));
-        }
-        const collision = canPlaceAt({
-            trackId: clip.trackId,
-            startMs: newStartMs,
-            durationMs: newDurationMs,
-            excludeClipId: clipId,
-            clips: draft.clips,
-        });
-        if (!collision.ok) return;
-        updateClip(clipId, {
-            startMs: Math.round(newStartMs),
-            durationMs: Math.round(newDurationMs),
-            ...(clip.sourceStartMs !== undefined ? { sourceStartMs: Math.round(sourceStartMs) } : {}),
-        });
+    const toggleTrackVisibility = (trackId: string) => {
+        commitDraft((current) => ({
+            ...current,
+            tracks: current.tracks.map((track) => (track.id === trackId ? { ...track, visible: track.visible === false ? true : false } : track)),
+        }));
     };
 
-    const trimClipEnd = (clipId: string, deltaMs: number, original: { startMs: number; durationMs: number }) => {
-        const clip = draft.clips.find((item) => item.id === clipId);
-        if (!clip) return;
-        const maxDurationMs = clip.sourceDurationMs !== undefined && clip.sourceStartMs !== undefined ? Math.max(0, clip.sourceDurationMs - clip.sourceStartMs) : undefined;
-        const maxDuration = clampClipDurationByNeighbors({
-            clipId,
-            startMs: original.startMs,
-            requestedDurationMs: original.durationMs + deltaMs,
-            trackId: clip.trackId,
-            clips: draft.clips,
-            maxDurationMs,
-        });
-        const newDurationMs = Math.max(MIN_CLIP_DURATION_MS, maxDuration);
-        updateClip(clipId, { durationMs: Math.round(newDurationMs) });
+    const updateOutputOptions = (nextOutput: TimelineProject["output"]) => {
+        commitDraft((current) => ({
+            ...current,
+            output: nextOutput,
+        }));
     };
 
-    const handleClipPointerDown = (event: React.PointerEvent<HTMLDivElement>, clipId: string, mode: ClipDragMode) => {
-        const clip = draft.clips.find((item) => item.id === clipId);
-        if (!clip) return;
-        event.preventDefault();
-        event.stopPropagation();
-        (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
-        setSelectedClipId(clipId);
-        if (mode === "move") {
-            dragRef.current = { mode, clipId, startClientX: event.clientX, originalStartMs: clip.startMs, clips: draft.clips };
-        } else if (mode === "trim-start") {
-            dragRef.current = {
-                mode,
-                clipId,
-                startClientX: event.clientX,
-                originalStartMs: clip.startMs,
-                originalDurationMs: clip.durationMs,
-                originalSourceStartMs: clip.sourceStartMs || 0,
-            };
-        } else {
-            dragRef.current = { mode, clipId, startClientX: event.clientX, originalStartMs: clip.startMs, originalDurationMs: clip.durationMs };
-        }
-    };
+    const updateSubtitleStyle = useCallback((patch: Partial<TimelineSubtitleOutputStyle>) => {
+        commitDraft((current) => ({
+            ...current,
+            output: {
+                ...(current.output || {}),
+                burnSubtitles: true,
+                subtitleStyle: { ...(current.output?.subtitleStyle || {}), ...patch },
+            },
+        }));
+    }, [commitDraft]);
 
-    const handleClipPointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
-        const drag = dragRef.current;
-        if (!drag) return;
-        if (!event.isPrimary) return;
-        const deltaMs = Math.round((event.clientX - drag.startClientX) / Math.max(pxPerMs, 1e-6));
-        if (drag.mode === "move") {
-            moveClip(drag.clipId, drag.originalStartMs + deltaMs, drag.clips);
-        } else if (drag.mode === "trim-start") {
-            trimClipStart(drag.clipId, deltaMs, {
-                startMs: drag.originalStartMs,
-                durationMs: drag.originalDurationMs,
-                sourceStartMs: drag.originalSourceStartMs,
-            });
-        } else {
-            trimClipEnd(drag.clipId, deltaMs, {
-                startMs: drag.originalStartMs,
-                durationMs: drag.originalDurationMs,
-            });
-        }
-    };
+    const { handleClipPointerDown, handleClipPointerMove, handleClipPointerUp } = useTimelineClipDrag({
+        open,
+        draft,
+        playheadMs,
+        pxPerMs,
+        snapEnabled,
+        rippleEnabled,
+        selectedClipIds,
+        primaryClipId,
+        trackAreaRef,
+        onSelectClips: selectClips,
+        replaceDraft,
+        recordSnapshot,
+    });
 
-    const handleClipPointerUp = (event: React.PointerEvent<HTMLDivElement>) => {
-        dragRef.current = null;
-        try {
-            (event.currentTarget as HTMLElement).releasePointerCapture(event.pointerId);
-        } catch {
-            // 指针已释放或未捕获时忽略
-        }
-    };
-
-    const deleteSelectedClip = () => {
-        if (!selectedClipId) {
+    const deleteSelectedClip = useCallback(() => {
+        if (!selectedClipIds.length) {
             message.info("请先点击选中一个片段");
             return;
         }
-        applyDraft((current) => ({
-            ...current,
-            clips: current.clips.filter((clip) => clip.id !== selectedClipId),
-        }));
-        setSelectedClipId(null);
+        const targets = selectedClipIds.slice();
+        commitDraft((current) => deleteClipsFromProject(current, targets, { ripple: rippleEnabled }));
+        selectClips([], null);
+    }, [commitDraft, message, rippleEnabled, selectClips, selectedClipIds]);
+
+    const handleCloseGaps = useCallback(() => {
+        const next = closeTrackGaps(draft);
+        if (next === draft) {
+            message.info("当前轨道暂无多余空隙");
+            return;
+        }
+        commitDraft((current) => closeTrackGaps(current));
+        message.success("已收紧轨道空隙");
+    }, [commitDraft, draft, message]);
+
+    const trimLeftAtPlayhead = useCallback(() => {
+        const clip = findActiveClipAtPlayhead(draft.clips, playheadMs, selectedClipIds);
+        if (!clip) {
+            message.info("请先将播放头移动到片段内部再向左裁剪（Q）");
+            return;
+        }
+        const outcome = rippleTrimClipStart(draft, clip.id, playheadMs, { ripple: rippleEnabled });
+        if (!outcome.ok) {
+            message.warning("裁剪点太靠近片段边缘");
+            return;
+        }
+        commitDraft(() => outcome.project);
+        setPlayheadMs(clampPlayheadMs(outcome.nextPlayheadMs));
+        selectClips([clip.id], clip.id);
+    }, [clampPlayheadMs, commitDraft, draft, message, playheadMs, rippleEnabled, selectClips, selectedClipIds]);
+
+    const trimRightAtPlayhead = useCallback(() => {
+        const clip = findActiveClipAtPlayhead(draft.clips, playheadMs, selectedClipIds);
+        if (!clip) {
+            message.info("请先将播放头移动到片段内部再向右裁剪（W）");
+            return;
+        }
+        const outcome = rippleTrimClipEnd(draft, clip.id, playheadMs, { ripple: rippleEnabled });
+        if (!outcome.ok) {
+            message.warning("裁剪点太靠近片段边缘");
+            return;
+        }
+        commitDraft(() => outcome.project);
+        setPlayheadMs(clampPlayheadMs(outcome.nextPlayheadMs));
+        selectClips([clip.id], clip.id);
+    }, [clampPlayheadMs, commitDraft, draft, message, playheadMs, rippleEnabled, selectClips, selectedClipIds]);
+
+    const stepPlayheadFrame = useCallback((direction: -1 | 1, largeStep: boolean) => {
+        setPreviewPlaying(false);
+        const stepMs = largeStep ? 1_000 : resolveFrameStepMs(draft.output?.fps);
+        setPlayheadMs((current) => clampPlayheadMs(current + direction * stepMs));
+    }, [clampPlayheadMs, draft.output?.fps]);
+
+    const handleWheelZoom = useCallback((direction: "in" | "out", anchorClientX: number) => {
+        const container = trackAreaRef.current;
+        const rect = container?.getBoundingClientRect();
+        const offsetX = rect ? Math.max(0, anchorClientX - rect.left) : 0;
+        const oldScrollLeft = container?.scrollLeft ?? 0;
+        const oldPxPerMs = (BASE_PX_PER_SECOND / 1_000) * zoomLevel;
+        const anchorMs = (oldScrollLeft + offsetX) / Math.max(oldPxPerMs, 1e-6);
+        const nextZoom = direction === "in" ? zoomIn(zoomLevel) : zoomOut(zoomLevel);
+        if (nextZoom === zoomLevel) return;
+        setZoomLevel(nextZoom);
+        if (container) {
+            const nextPxPerMs = (BASE_PX_PER_SECOND / 1_000) * nextZoom;
+            requestAnimationFrame(() => {
+                container.scrollLeft = Math.max(0, Math.round(anchorMs * nextPxPerMs - offsetX));
+            });
+        }
+    }, [zoomLevel]);
+
+    const autoSubtitle = useTimelineAutoSubtitle({
+        open,
+        projectId,
+        draft,
+        nodes,
+        selectedClipIds,
+        commitDraft,
+        onMarkSubtitleNodesAuthored: (nodeIds) => {
+            nodeIds.forEach((id) => authoredSubtitleNodeIdsRef.current.add(id));
+        },
+        onDone: (count) => message.success(`已自动识别并添加 ${count} 条字幕`),
+    });
+
+    const resolveTargetTrackFrom = (tracks: TimelineProject["tracks"], kind: "video" | "audio" | "image") => {
+        if (kind === "audio") {
+            const trackId = tracks.find((track) => track.kind === "audio")?.id ?? DEFAULT_AUDIO_TRACK_ID;
+            return tracks.find((track) => track.id === trackId);
+        }
+        const visualTracks = getVisualTracks(tracks);
+        return visualTracks[0] ?? tracks.find((track) => track.id === DEFAULT_VIDEO_TRACK_ID);
     };
 
-    const removeClip = (clipId: string) => {
-        applyDraft((current) => ({
-            ...current,
-            clips: current.clips.filter((clip) => clip.id !== clipId),
-        }));
-        if (selectedClipId === clipId) setSelectedClipId(null);
+    const resolvePlacementStartMsFrom = (clips: TimelineClip[], trackId: string, clipDurationMs: number) => {
+        const placement = findNearestAvailablePlacement({ targetStartMs: playheadMs, durationMs: clipDurationMs, trackId, clips });
+        return placement.fits
+            ? placement.startMs
+            : clips.filter((item) => item.trackId === trackId).reduce((max, item) => Math.max(max, item.startMs + item.durationMs), 0);
     };
 
     const addNodeToTimeline = (targetNode: CanvasNodeData) => {
-        const kind = targetNode.type === "video" ? "video" : targetNode.type === "audio" ? "audio" : null;
+        const kind = targetNode.type === "video" ? "video" : targetNode.type === "audio" ? "audio" : targetNode.type === "image" ? "image" : null;
         if (!kind) return;
-        const trackId = draft.tracks.find((track) => track.kind === kind)?.id ?? (kind === "video" ? DEFAULT_VIDEO_TRACK_ID : DEFAULT_AUDIO_TRACK_ID);
-        const targetTrack = draft.tracks.find((track) => track.id === trackId);
+        const targetTrack = resolveTargetTrackFrom(draft.tracks, kind);
         if (!targetTrack || targetTrack.locked) {
-            message.warning(kind === "video" ? "视频轨已锁定或不存在" : "音频轨已锁定或不存在");
+            message.warning(kind === "audio" ? "音频轨已锁定或不存在" : "画面轨已锁定或不存在");
             return;
         }
-        const durationMs = targetNode.metadata?.durationMs && targetNode.metadata.durationMs > 0 ? Math.round(targetNode.metadata.durationMs) : 4_000;
-        const placement = findNearestAvailablePlacement({
-            targetStartMs: playheadMs,
-            durationMs,
-            trackId,
-            clips: draft.clips,
+        const fallbackDuration = kind === "image" ? DEFAULT_IMAGE_CLIP_DURATION_MS : 4_000;
+        const clipDurationMs = targetNode.metadata?.durationMs && targetNode.metadata.durationMs > 0 ? Math.round(targetNode.metadata.durationMs) : fallbackDuration;
+        const clipId = `clip-${targetNode.id}-${Date.now()}`;
+        const clipTitle = targetNode.title || (kind === "video" ? "视频片段" : kind === "image" ? "图片片段" : "音频片段");
+        commitDraft((current) => {
+            const track = resolveTargetTrackFrom(current.tracks, kind);
+            if (!track || track.locked) return current;
+            const startMs = resolvePlacementStartMsFrom(current.clips, track.id, clipDurationMs);
+            const clip: TimelineClip = {
+                id: clipId,
+                kind,
+                nodeId: targetNode.id,
+                trackId: track.id,
+                startMs,
+                durationMs: clipDurationMs,
+                title: clipTitle,
+                ...(kind === "image" ? {} : { sourceStartMs: 0, sourceDurationMs: clipDurationMs, volume: 1, fadeInMs: 0, fadeOutMs: 0 }),
+            };
+            return { ...current, clips: [...current.clips, clip] };
         });
-        // 找不到可用空隙时（目标位置冲突且无足够间隙）回退到轨道末尾追加，避免片段重叠破坏后续放置/导出。
-        const startMs = placement.fits ? placement.startMs : draft.clips.filter((item) => item.trackId === trackId).reduce((max, item) => Math.max(max, item.startMs + item.durationMs), 0);
-        const clip: TimelineClip = {
-            id: `clip-${targetNode.id}-${Date.now()}`,
-            kind,
-            nodeId: targetNode.id,
-            trackId,
-            startMs,
-            durationMs,
-            title: targetNode.title || (kind === "video" ? "视频片段" : "音频片段"),
-            sourceStartMs: 0,
-            sourceDurationMs: durationMs,
-            ...(kind === "audio" ? { volume: 1, fadeInMs: 0, fadeOutMs: 0 } : {}),
-        };
-        applyDraft((current) => ({ ...current, clips: [...current.clips, clip] }));
-        setSelectedClipId(clip.id);
-        message.success(`已添加「${clip.title}」到时间线`);
+        selectClips([clipId], clipId);
+        message.success(`已添加「${clipTitle}」到时间线`);
     };
 
-    // 把“添加节点”能力暴露给页面层（素材库/本地上传创建节点后回填到草稿）。
     useEffect(() => {
         if (!addNodeToTimelineRef) return;
         addNodeToTimelineRef.current = addNodeToTimeline;
-        return () => {
-            addNodeToTimelineRef.current = null;
-        };
+        return () => { addNodeToTimelineRef.current = null; };
     }, [addNodeToTimeline, addNodeToTimelineRef]);
 
-    // 直连媒体（仅时间线作用域，不落画布）：素材库/项目资产/本地上传直接入轨。
-    const addDirectMediaToTimeline = (media: TimelineDirectMedia) => {
-        const kind = media.kind === "video" ? "video" : media.kind === "audio" ? "audio" : null;
-        if (!kind) {
-            message.info("图片/文本素材暂不支持直接入轨，请先在画布中添加节点");
-            return;
+    const addDirectMediasToTimeline = (medias: TimelineDirectMedia[]) => {
+        if (!medias.length) return;
+        const supported: Array<{ media: TimelineDirectMedia; kind: "video" | "audio" | "image" }> = [];
+        for (const media of medias) {
+            const kind = media.kind === "video" ? "video" : media.kind === "audio" ? "audio" : media.kind === "image" ? "image" : null;
+            if (!kind) {
+                message.info("文本素材暂不支持直接入轨");
+                continue;
+            }
+            const targetTrack = resolveTargetTrackFrom(draft.tracks, kind);
+            if (!targetTrack || targetTrack.locked) {
+                message.warning(kind === "audio" ? "音频轨已锁定或不存在" : "画面轨已锁定或不存在");
+                continue;
+            }
+            supported.push({ media, kind });
         }
-        const trackId = draft.tracks.find((track) => track.kind === kind)?.id ?? (kind === "video" ? DEFAULT_VIDEO_TRACK_ID : DEFAULT_AUDIO_TRACK_ID);
-        const targetTrack = draft.tracks.find((track) => track.id === trackId);
-        if (!targetTrack || targetTrack.locked) {
-            message.warning(kind === "video" ? "视频轨已锁定或不存在" : "音频轨已锁定或不存在");
-            return;
-        }
-        const durationMs = media.durationMs && media.durationMs > 0 ? Math.round(media.durationMs) : 4_000;
-        const placement = findNearestAvailablePlacement({
-            targetStartMs: playheadMs,
-            durationMs,
-            trackId,
-            clips: draft.clips,
+        if (!supported.length) return;
+        const now = Date.now();
+        const lastItem = supported[supported.length - 1];
+        const lastClipId = `clip-media-${lastItem.media.id}-${now}-${supported.length - 1}`;
+        const lastTitle = lastItem.media.title || (lastItem.kind === "video" ? "视频片段" : lastItem.kind === "image" ? "图片片段" : "音频片段");
+        commitDraft((current) => {
+            const nextClips = [...current.clips];
+            let added = 0;
+            supported.forEach(({ media, kind }, index) => {
+                const track = resolveTargetTrackFrom(current.tracks, kind);
+                if (!track || track.locked) return;
+                const fallbackDuration = kind === "image" ? DEFAULT_IMAGE_CLIP_DURATION_MS : 4_000;
+                const clipDurationMs = media.durationMs && media.durationMs > 0 ? Math.round(media.durationMs) : fallbackDuration;
+                const startMs = resolvePlacementStartMsFrom(nextClips, track.id, clipDurationMs);
+                const clipId = `clip-media-${media.id}-${now}-${index}`;
+                const clipTitle = media.title || (kind === "video" ? "视频片段" : kind === "image" ? "图片片段" : "音频片段");
+                nextClips.push({
+                    id: clipId,
+                    kind,
+                    nodeId: `timeline-media-${media.id}-${now}-${index}`,
+                    trackId: track.id,
+                    startMs,
+                    durationMs: clipDurationMs,
+                    title: clipTitle,
+                    directMedia: media,
+                    ...(kind === "image" ? {} : { sourceStartMs: 0, sourceDurationMs: clipDurationMs, volume: 1, fadeInMs: 0, fadeOutMs: 0 }),
+                });
+                added += 1;
+            });
+            return added > 0 ? { ...current, clips: nextClips } : current;
         });
-        const clip: TimelineClip = {
-            id: `clip-media-${media.id}-${Date.now()}`,
-            kind,
-            nodeId: `timeline-media-${media.id}-${Date.now()}`,
-            trackId,
-            startMs: placement.startMs,
-            durationMs,
-            title: media.title || (kind === "video" ? "视频片段" : "音频片段"),
-            sourceStartMs: 0,
-            sourceDurationMs: durationMs,
-            directMedia: media,
-            ...(kind === "audio" ? { volume: 1, fadeInMs: 0, fadeOutMs: 0 } : {}),
-        };
-        applyDraft((current) => ({ ...current, clips: [...current.clips, clip] }));
-        setSelectedClipId(clip.id);
-        message.success(`已添加「${clip.title}」到时间线`);
+        selectClips([lastClipId], lastClipId);
+        if (supported.length === 1 && lastTitle) message.success(`已添加「${lastTitle}」到时间线`);
+        else if (supported.length > 1) message.success(`已添加 ${supported.length} 个素材到时间线`);
     };
 
-    // 把“直连媒体入轨”能力暴露给页面层（时间线作用域插入不重复落画布）。
+    const addDirectMediaToTimeline = (media: TimelineDirectMedia) => addDirectMediasToTimeline([media]);
+
     useEffect(() => {
         if (!addMediaToTimelineRef) return;
         addMediaToTimelineRef.current = addDirectMediaToTimeline;
-        return () => {
-            addMediaToTimelineRef.current = null;
-        };
+        return () => { addMediaToTimelineRef.current = null; };
     }, [addDirectMediaToTimeline, addMediaToTimelineRef]);
 
-    // 播放头处分割：把视频/音频片段切成两段，右段源内起点整体后移，保持源文件内容连续。
-    const splitClipAtPlayhead = () => {
-        const clip = draft.clips.find((item) => (item.kind === "video" || item.kind === "audio") && playheadMs > item.startMs && playheadMs < item.startMs + item.durationMs);
+    const splitClipAtPlayhead = useCallback(() => {
+        const clip = findActiveClipAtPlayhead(draft.clips, playheadMs, selectedClipIds);
         if (!clip) {
             message.info("请先将播放头移动到片段内部，再执行分割");
             return;
@@ -473,155 +564,46 @@ export function CanvasTimelineDialog({
             id: `${clip.id}-right-${Date.now()}`,
             startMs: playheadMs,
             durationMs: Math.round(clip.durationMs - cutMs),
-            sourceStartMs: (clip.sourceStartMs || 0) + Math.round(cutMs),
-            sourceDurationMs: clip.sourceDurationMs !== undefined ? Math.max(0, Math.round(clip.sourceDurationMs - cutMs)) : Math.round(clip.durationMs - cutMs),
+            ...(clip.kind === "image" ? {} : { sourceStartMs: (clip.sourceStartMs || 0) + Math.round(cutMs) }),
         };
-        applyDraft((current) => ({ ...current, clips: [...current.clips.filter((item) => item.id !== clip.id), left, right] }));
-        setSelectedClipId(left.id);
+        commitDraft((current) => ({ ...current, clips: [...current.clips.filter((item) => item.id !== clip.id), left, right] }));
+        selectClips([left.id], left.id);
         message.success("已在播放头处分割片段");
-    };
+    }, [commitDraft, draft.clips, message, playheadMs, selectClips, selectedClipIds]);
+
+    useTimelineKeyboard({
+        open,
+        trackAreaRef,
+        onTogglePlay: () => setPreviewPlaying((value) => !value),
+        onDeleteSelected: deleteSelectedClip,
+        onSplitAtPlayhead: splitClipAtPlayhead,
+        onTrimLeftAtPlayhead: trimLeftAtPlayhead,
+        onTrimRightAtPlayhead: trimRightAtPlayhead,
+        onStepFrame: stepPlayheadFrame,
+        onSelectAll: () => {
+            const ids = draft.clips.map((clip) => clip.id);
+            selectClips(ids, ids[ids.length - 1] ?? null);
+        },
+        onWheelZoom: handleWheelZoom,
+    });
 
     const handleLocalUpload = async (files: FileList | null) => {
         const list = files ? Array.from(files) : [];
         if (!list.length) return;
         const medias = await onUploadLocalFiles(list);
-        for (const media of medias) addDirectMediaToTimeline(media);
+        addDirectMediasToTimeline(medias);
     };
 
     const handleClose = () => {
-        if (saving || finalizingExportRef.current) return;
-        exportControllerRef.current?.abort();
+        if (saving || isFinalizingExport()) return;
+        abortExport();
         onClose();
     };
 
-    const handleSave = async () => {
-        if (saving) return;
-        if (exportControllerRef.current) return;
-        // 互通修复：时间线草稿只在打开时初始化，期间节点字幕可能在字幕弹窗中被清空（或节点数据被外部更新）。
-        // 保存前以节点当前字幕为准做定向校准：节点字幕已为空时，剔除草稿残留的旧字幕片段并回写空数组，
-        // 避免「清空后重开视频节点旧字幕复活」；节点仍有字幕时保留草稿内用户的时间线编辑（拖动/删减/文本）。
-        const clearedSubtitleNodeIds = new Set(nodes.filter((item) => (item.metadata?.subtitleEntries?.length ?? 0) === 0).map((item) => item.id));
-        const base = normalizeTimelineProject({ ...draft, updatedAt: new Date().toISOString() });
-        const reconciledClips = clearedSubtitleNodeIds.size ? base.clips.filter((clip) => !(clip.kind === "subtitle" && clearedSubtitleNodeIds.has(clip.nodeId))) : base.clips;
-        const normalized = normalizeTimelineProject({ ...base, clips: reconciledClips });
-        setSaving(true);
-        const error = await runTimelineDialogSaveAttempt(async () => {
-            await onSave(normalized);
-            // 整合方向：时间线字幕片段与节点字幕互通。保存时按视频节点回写 subtitleEntries（含空数组）。
-            // 回写集合 = 项目时间线原有字幕节点 ∪ 校准后仍有字幕片段的节点 ∪ 节点当前仍有字幕数据的节点：
-            // 覆盖“首次打开时间线（项目尚无 timeline）时删除字幕片段”这类 timeline 为空导致的漏回写，
-            // 保证删除全部字幕片段后节点字幕被同步清空，重开视频节点不再显示旧字幕。
-            const previousSubtitleNodeIds = new Set((timeline?.clips || []).filter((clip) => clip.kind === "subtitle").map((clip) => clip.nodeId));
-            const nextSubtitleNodeIds = new Set(normalized.clips.filter((clip) => clip.kind === "subtitle").map((clip) => clip.nodeId));
-            const nodeSubtitleNodeIds = new Set(nodes.filter((item) => (item.metadata?.subtitleEntries?.length ?? 0) > 0).map((item) => item.id));
-            const subtitleNodeIds = new Set([...previousSubtitleNodeIds, ...nextSubtitleNodeIds, ...nodeSubtitleNodeIds]);
-            subtitleNodeIds.forEach((subNodeId) => {
-                onSaveSubtitles(subNodeId, buildSubtitleEntriesForNode(subNodeId, normalized));
-            });
-            message.success("时间线已保存");
-        }, onClose);
-        if (error) message.error(error instanceof Error ? error.message : "时间线保存失败，请重试");
-        setSaving(false);
-    };
-
-    // 组装导出：把当前草稿按片段顺序合成一个 MP4 Blob（导出下载与生成新片段共用）。
-    const runExport = async (): Promise<Blob> => {
-        if (exportControllerRef.current) throw new Error("正在导出，请等待当前操作完成");
-        const mediaClips = getVisibleMediaClips(draft);
-        if (!mediaClips.length) throw new Error("时间线没有可渲染的媒体片段");
-        const sources: TimelineRenderSource[] = [];
-        for (const clip of mediaClips) {
-            const sourceNode = nodes.find((item) => item.id === clip.nodeId);
-            const media = clip.directMedia;
-            if (sources.some((source) => source.nodeId === clip.nodeId)) continue;
-            if (!sourceNode && !media) throw new Error("找不到素材：" + (clip.title || clip.nodeId));
-            sources.push({
-                nodeId: clip.nodeId,
-                fileName: "input-" + sources.length + ".mp4",
-                durationMs: clip.sourceDurationMs || clip.durationMs,
-                storageKey: media ? media.storageKey : sourceNode?.metadata?.storageKey,
-                url: media ? media.url || media.dataUrl || media.content : sourceNode?.metadata?.content || undefined,
-            });
-        }
-        if (!sources.length) throw new Error("找不到素材");
-        setExporting(true);
-        const controller = new AbortController();
-        exportControllerRef.current = controller;
-        setExportPercent(0);
-        setExportDetail("准备导出");
-        try {
-            return await exportTimelineToMp4(normalizeTimelineProject(draft), sources, {
-                signal: controller.signal,
-                onProgress: ({ percent, detail }) => {
-                    setExportPercent(percent);
-                    setExportDetail(detail);
-                },
-            });
-        } finally {
-            if (controller.signal.aborted) throw new DOMException("导出已取消", "AbortError");
-        }
-    };
-
-    const finishExport = () => {
-        exportControllerRef.current = null;
-        finalizingExportRef.current = false;
-        setExporting(false);
-        setFinalizingExport(false);
-        setExportPercent(0);
-        setExportDetail("");
-    };
-
-    const handleExport = async () => {
-        if (exportControllerRef.current) return;
-        try {
-            const blob = await runExport();
-            finalizingExportRef.current = true;
-            setFinalizingExport(true);
-            setExportDetail("正在保存成片");
-            const saved = await saveOwnedOrBrowserVideoBlob((node.title || "成片") + ".mp4", blob);
-            if (saved === "saved") message.success("成片导出完成");
-        } catch (error) {
-            if (!(error instanceof DOMException && error.name === "AbortError")) message.error(error instanceof Error ? error.message : "导出失败");
-        } finally {
-            finishExport();
-        }
-    };
-
-    // 组装能力闭环：合成结果不落地下载，而是作为新视频节点放回画布，可继续编辑字幕与样式。
-    const handleCreateAssembledNode = async () => {
-        if (exportControllerRef.current) return;
-        try {
-            const blob = await runExport();
-            finalizingExportRef.current = true;
-            setFinalizingExport(true);
-            setExportDetail("正在保存新片段");
-            const created = await onCreateAssembledNode(blob, (node.title || "成片") + "-新片段");
-            if (created) message.success("已生成新视频片段并放到画布，可继续编辑字幕与样式");
-        } catch (error) {
-            if (!(error instanceof DOMException && error.name === "AbortError")) message.error(error instanceof Error ? error.message : "生成新片段失败");
-        } finally {
-            finishExport();
-        }
-    };
-
-    const addableNodes = nodes.filter((item) => (item.type === "video" || item.type === "audio") && Boolean(item.metadata?.content || item.metadata?.storageKey) && !isNodeInTimeline(item.id, draft));
-
-    const selectedSubtitleClip = selectedClipId ? draft.clips.find((clip) => clip.id === selectedClipId && clip.kind === "subtitle") || null : null;
-    const selectedMediaClip = selectedClipId ? draft.clips.find((clip) => clip.id === selectedClipId && (clip.kind === "video" || clip.kind === "audio")) || null : null;
-    const selectedMediaRightEdgeMs = selectedMediaClip ? selectedMediaClip.startMs + selectedMediaClip.durationMs : 0;
-    const selectedMediaMinStartMs = selectedMediaClip ? (selectedMediaClip.sourceStartMs ? Math.max(0, selectedMediaClip.startMs - selectedMediaClip.sourceStartMs) : 0) : 0;
-    const selectedMediaMaxStartMs = selectedMediaClip ? Math.max(selectedMediaMinStartMs, selectedMediaRightEdgeMs - MIN_CLIP_DURATION_MS) : 0;
-    const selectedMediaSourceDurationMs = selectedMediaClip?.sourceDurationMs;
-    const selectedMediaMaxDurationMs = selectedMediaSourceDurationMs !== undefined ? Math.max(MIN_CLIP_DURATION_MS, selectedMediaSourceDurationMs) : 3_600_000;
-    const selectedMediaMaxSourceStartMs = selectedMediaSourceDurationMs !== undefined ? Math.max(0, selectedMediaSourceDurationMs - (selectedMediaClip?.durationMs || 0)) : 3_600_000;
-    const hasVideoClips = draft.clips.some((clip) => clip.kind === "video");
-
-    // 时间线全局时间 → 视频节点本地时间：以该节点视频片段起点为 0 基准重建 SrtEntry。
-    // source 传保存时校准后的时间线（normalized）：节点字幕已清空时直接回写空数组，
-    // 避免草稿残留的旧字幕片段把节点上已清空的字幕重新写回。
     const buildSubtitleEntriesForNode = (subNodeId: string, source: TimelineProject = draft): SrtEntry[] => {
         const currentNode = nodes.find((item) => item.id === subNodeId);
-        if ((currentNode?.metadata?.subtitleEntries?.length ?? 0) === 0) return [];
+        const authoredInTimeline = authoredSubtitleNodeIdsRef.current.has(subNodeId);
+        if (!authoredInTimeline && (currentNode?.metadata?.subtitleEntries?.length ?? 0) === 0) return [];
         const videoClip = source.clips.find((clip) => clip.nodeId === subNodeId && clip.kind === "video");
         const baseMs = videoClip?.startMs ?? 0;
         return source.clips
@@ -635,65 +617,77 @@ export function CanvasTimelineDialog({
             }));
     };
 
-    const trackLabel = (trackId: string) => draft.tracks.find((track) => track.id === trackId)?.label || trackId;
-    const renderTrackRow = (trackId: string, label: string) => {
-        const clips = draft.clips.filter((clip) => clip.trackId === trackId).sort((a, b) => a.startMs - b.startMs);
-        return (
-            <div key={trackId} className="relative border-b" style={{ height: TRACK_ROW_HEIGHT, borderColor: theme.timeline.trackBorder, background: theme.timeline.trackFill }}>
-                {clips.map((clip) => {
-                    const isSelected = clip.id === selectedClipId;
-                    const left = Math.round(clip.startMs * pxPerMs);
-                    const width = Math.max(8, Math.round(clip.durationMs * pxPerMs));
-                    const isSubtitle = clip.kind === "subtitle";
-                    const clipFill = isSubtitle ? theme.timeline.clipSubtitle : clip.kind === "audio" ? theme.timeline.clipAudio : theme.timeline.clipVideo;
-                    return (
-                        <div
-                            key={clip.id}
-                            data-timeline-clip-id={clip.id}
-                            data-timeline-clip-kind={clip.kind}
-                            data-selected={isSelected}
-                            data-timeline-clip-node-id={clip.nodeId}
-                            className={`absolute top-1 flex h-[calc(100%-8px)] cursor-grab touch-none select-none items-center overflow-hidden rounded-md border text-xs leading-none active:cursor-grabbing`}
-                            style={{
-                                left,
-                                width,
-                                background: isSelected ? theme.accent.primary : clipFill,
-                                borderColor: isSelected ? theme.timeline.clipSelectedBorder : theme.timeline.trackBorder,
-                                color: isSelected ? theme.accent.onPrimary : theme.node.text,
-                            }}
-                            onPointerDown={(event) => handleClipPointerDown(event, clip.id, "move")}
-                            onPointerMove={handleClipPointerMove}
-                            onPointerUp={handleClipPointerUp}
-                            onPointerCancel={handleClipPointerUp}
-                            onClick={(event) => event.stopPropagation()}
-                            title={`${clip.title || label} · ${formatTimelineTime(clip.startMs)}~${formatTimelineTime(clip.startMs + clip.durationMs)}`}
-                        >
-                            {!isSubtitle ? (
-                                <div
-                                    className="absolute bottom-0 left-0 top-0 w-2 cursor-ew-resize opacity-0 hover:opacity-100"
-                                    style={{ background: theme.timeline.handle }}
-                                    onPointerDown={(event) => handleClipPointerDown(event, clip.id, "trim-start")}
-                                />
-                            ) : null}
-                            <span className="pointer-events-none min-w-0 flex-1 truncate px-2">{clip.title || trackLabel(clip.trackId)}</span>
-                            {!isSubtitle ? (
-                                <div className="absolute bottom-0 right-0 top-0 w-2 cursor-ew-resize opacity-0 hover:opacity-100" style={{ background: theme.timeline.handle }} onPointerDown={(event) => handleClipPointerDown(event, clip.id, "trim-end")} />
-                            ) : null}
-                        </div>
-                    );
-                })}
-                <div className="pointer-events-none absolute inset-y-0" style={{ left: Math.round(playheadMs * pxPerMs), width: 2, background: theme.timeline.playhead }} />
-            </div>
+    const handleSave = async () => {
+        if (saving || isExportBusy()) return;
+        const clearedSubtitleNodeIds = new Set(
+            nodes
+                .filter((item) => !authoredSubtitleNodeIdsRef.current.has(item.id) && (item.metadata?.subtitleEntries?.length ?? 0) === 0)
+                .map((item) => item.id),
         );
+        const base = normalizeTimelineProject({ ...draft, updatedAt: new Date().toISOString() });
+        const reconciledClips = clearedSubtitleNodeIds.size ? base.clips.filter((clip) => !(clip.kind === "subtitle" && clearedSubtitleNodeIds.has(clip.nodeId))) : base.clips;
+        const normalized = normalizeTimelineProject({ ...base, clips: reconciledClips });
+        setSaving(true);
+        const error = await runTimelineDialogSaveAttempt(async () => {
+            await onSave(normalized);
+            const previousSubtitleNodeIds = new Set((timeline?.clips || []).filter((clip) => clip.kind === "subtitle").map((clip) => clip.nodeId));
+            const nextSubtitleNodeIds = new Set(normalized.clips.filter((clip) => clip.kind === "subtitle").map((clip) => clip.nodeId));
+            const nodeSubtitleNodeIds = new Set(nodes.filter((item) => (item.metadata?.subtitleEntries?.length ?? 0) > 0).map((item) => item.id));
+            const subtitleNodeIds = new Set([...previousSubtitleNodeIds, ...nextSubtitleNodeIds, ...nodeSubtitleNodeIds]);
+            subtitleNodeIds.forEach((subNodeId) => onSaveSubtitles(subNodeId, buildSubtitleEntriesForNode(subNodeId, normalized)));
+            message.success("时间线已保存");
+        }, onClose);
+        if (error) message.error(error instanceof Error ? error.message : "时间线保存失败，请重试");
+        setSaving(false);
     };
+
+    const addableNodes = nodes.filter((item) => (item.type === "video" || item.type === "audio" || item.type === "image") && Boolean(item.metadata?.content || item.metadata?.storageKey) && !isNodeInTimeline(item.id, draft));
+    const selectedSubtitleClip = selectedClipId ? draft.clips.find((clip) => clip.id === selectedClipId && clip.kind === "subtitle") || null : null;
+    const selectedMediaClip = selectedClipId ? draft.clips.find((clip) => clip.id === selectedClipId && (clip.kind === "video" || clip.kind === "audio" || clip.kind === "image")) || null : null;
+    const hasRenderableMedia = getVisibleMediaClips(draft).length > 0;
+    const hasSubtitleTargetNode = Boolean(selectedSubtitleClip?.nodeId && nodes.some((item) => item.id === selectedSubtitleClip.nodeId));
+
+    const resetPlayheadToStart = useCallback(() => {
+        setPreviewPlaying(false);
+        setPlayheadMs(0);
+        if (trackAreaRef.current) trackAreaRef.current.scrollLeft = 0;
+    }, []);
+
+    const pluginTimelineContext = useMemo<PluginTimelineContext>(() => ({
+        projectId: projectId ?? "",
+        projectTitle: node?.title || undefined,
+        timeline: draft,
+        nodes,
+        selectedClipIds,
+        playheadMs,
+        commitTimeline: (next) => {
+            const normalized = normalizeTimelineProject(next);
+            normalized.clips.forEach((clip) => {
+                if (clip.kind === "subtitle" && clip.nodeId) {
+                    authoredSubtitleNodeIdsRef.current.add(clip.nodeId);
+                }
+            });
+            commitDraft(() => normalized);
+        },
+    }), [commitDraft, draft, node?.title, nodes, playheadMs, projectId, selectedClipIds]);
 
     const title = (
         <div className="flex min-w-0 items-center gap-2.5 pr-10">
+            <button
+                type="button"
+                disabled={saving || finalizingExport}
+                onClick={handleClose}
+                className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border px-2 text-xs font-medium transition hover:opacity-85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-primary)] disabled:cursor-not-allowed disabled:opacity-40"
+                style={{ borderColor: theme.toolbar.border, background: theme.node.fill, color: theme.node.text }}
+            >
+                <ArrowLeft className="size-3.5" />
+                <span>返回</span>
+            </button>
             <span className="grid size-8 shrink-0 place-items-center rounded-lg" style={{ background: theme.accent.primarySoft, color: theme.accent.primary }}>
                 <Clapperboard className="size-4" />
             </span>
             <div className="min-w-0">
-                <div className="truncate text-[var(--fs-heading-lg)] font-semibold leading-6 tracking-[-0.02em]">多轨时间线</div>
+                <div className="truncate text-[var(--fs-heading-lg)] font-medium leading-6">多轨时间线</div>
             </div>
         </div>
     );
@@ -701,6 +695,7 @@ export function CanvasTimelineDialog({
     return (
         <AppModal
             className="canvas-timeline-dialog"
+            classNames={{ body: "text-sm" }}
             style={{
                 "--editor-bg": theme.node.panel,
                 "--editor-panel": theme.node.fill,
@@ -711,14 +706,16 @@ export function CanvasTimelineDialog({
                 "--editor-button-line": theme.toolbar.border,
                 "--editor-clip-text": canvasThemes.dark.node.text,
             } as CSSProperties}
+            styles={{
+                container: { height: "min(820px, calc(100dvh - 24px))", display: "flex", flexDirection: "column" },
+                header: { flexShrink: 0 },
+                body: { minHeight: 0, flex: "1 1 0px", display: "flex", flexDirection: "column", overflow: "hidden", color: theme.node.text },
+            }}
             title={title}
             open={open}
             centered
             footer={null}
-            // Keep the desktop LibTV proportions while allowing the editor to
-            // remain usable on narrow screens instead of rendering a clipped
-            // fixed-width modal.
-            width="min(1360px, calc(100vw - 32px))"
+            width="min(1360px, calc(100vw - 24px))"
             destroyOnHidden
             onCancel={handleClose}
             afterOpenChange={(visible) => {
@@ -726,284 +723,140 @@ export function CanvasTimelineDialog({
             }}
             flush
         >
-            <div className="media-editor-body timeline-editor-body flex flex-col text-sm" style={{ color: theme.node.text }}>
-                <div ref={toolbarRef} className="canvas-timeline-toolbar media-editor-toolbar flex flex-wrap items-center gap-2" style={{ borderColor: theme.toolbar.border, background: theme.toolbar.panel }}>
-                    <span className="min-w-24 rounded-md border px-2 py-1 text-xs font-semibold tabular-nums" style={{ borderColor: theme.toolbar.border, background: theme.node.fill, color: theme.accent.primary }}>
-                        {formatTimelineTime(playheadMs)}
-                    </span>
-                    <Tooltip title={snapEnabled ? "关闭吸附" : "开启吸附"}>
-                        <Button size="small" icon={<Scissors className="size-3.5" />} onClick={() => setSnapEnabled((value) => !value)}>
-                            {snapEnabled ? "吸附开" : "吸附关"}
-                        </Button>
-                    </Tooltip>
-                    <Button size="small" aria-label="缩小时间线" title="缩小时间线" icon={<ZoomOut className="size-3.5" />} onClick={() => setZoomLevel((value) => zoomOut(value))} />
-                    <Button size="small" aria-label="放大时间线" title="放大时间线" icon={<ZoomIn className="size-3.5" />} onClick={() => setZoomLevel((value) => zoomIn(value))} />
-                    <Button size="small" icon={<Maximize2 className="size-3.5" />} onClick={() => setZoomLevel(getFitTimelineZoom(durationMs, viewportWidth))}>
-                        适应
-                    </Button>
-                    {addGroupCollapsed ? (
-                        <Dropdown
-                            trigger={["click"]}
-                            placement="bottomLeft"
-                            menu={{
-                                items: [
-                                    ...(addableNodes.length
-                                        ? [
-                                              {
-                                                  key: "add",
-                                                  label: "添加素材",
-                                                  icon: <Plus className="size-3.5" />,
-                                                  children: addableNodes.map((item) => ({
-                                                      key: item.id,
-                                                      label: (
-                                                          <span className="inline-flex max-w-56 items-center gap-2 truncate">
-                                                              {item.type === "video" ? <Video className="size-3.5" /> : <Music2 className="size-3.5" />}
-                                                              {item.title || "未命名素材"}
-                                                          </span>
-                                                      ),
-                                                      onClick: () => addNodeToTimeline(item),
-                                                  })),
-                                              },
-                                          ]
-                                        : []),
-                                    { key: "upload", label: "上传本地", icon: <Upload className="size-3.5" />, onClick: () => uploadInputRef.current?.click() },
-                                    { key: "library", label: "素材库", icon: <Library className="size-3.5" />, disabled: !onOpenAssetLibrary, onClick: () => onOpenAssetLibrary?.() },
-                                    { key: "assets", label: "项目资产", icon: <FolderOpen className="size-3.5" />, disabled: !onOpenProjectAssets, onClick: () => onOpenProjectAssets?.() },
-                                ],
-                            }}
-                        >
-                            <span ref={moreBtnRef}>
-                                <Button size="small" icon={<MoreHorizontal className="size-3.5" />}>
-                                    更多
-                                </Button>
-                            </span>
-                        </Dropdown>
-                    ) : (
-                        <>
-                            <Dropdown
-                                trigger={["click"]}
-                                placement="bottomLeft"
-                                disabled={!addableNodes.length}
-                                menu={{
-                                    items: addableNodes.map((item) => ({
-                                        key: item.id,
-                                        label: (
-                                            <span className="inline-flex max-w-56 items-center gap-2 truncate">
-                                                {item.type === "video" ? <Video className="size-3.5" /> : <Music2 className="size-3.5" />}
-                                                {item.title || "未命名素材"}
-                                            </span>
-                                        ),
-                                        onClick: () => addNodeToTimeline(item),
-                                    })),
-                                }}
-                            >
-                                <Button size="small" icon={<Plus className="size-3.5" />} disabled={!addableNodes.length}>
-                                    添加素材
-                                </Button>
-                            </Dropdown>
-                            <Button size="small" icon={<Upload className="size-3.5" />} onClick={() => uploadInputRef.current?.click()}>
-                                上传本地
-                            </Button>
-                            <Button size="small" icon={<Library className="size-3.5" />} disabled={!onOpenAssetLibrary} onClick={() => onOpenAssetLibrary?.()}>
-                                素材库
-                            </Button>
-                            <Button size="small" icon={<FolderOpen className="size-3.5" />} disabled={!onOpenProjectAssets} onClick={() => onOpenProjectAssets?.()}>
-                                项目资产
-                            </Button>
-                        </>
-                    )}
-                    <div ref={addGroupProbeRef} aria-hidden="true" className="invisible pointer-events-none absolute left-0 top-0 flex items-center gap-2">
-                        <Dropdown trigger={["click"]} placement="bottomLeft" disabled={!addableNodes.length} menu={{ items: [] }}>
-                            <Button size="small" icon={<Plus className="size-3.5" />}>
-                                添加素材
-                            </Button>
-                        </Dropdown>
-                        <Button size="small" icon={<Upload className="size-3.5" />}>
-                            上传本地
-                        </Button>
-                        <Button size="small" icon={<Library className="size-3.5" />}>
-                            素材库
-                        </Button>
-                        <Button size="small" icon={<FolderOpen className="size-3.5" />}>
-                            项目资产
-                        </Button>
-                    </div>
-                    <input
-                        ref={uploadInputRef}
-                        type="file"
-                        accept="video/*,audio/mpeg,audio/wav,audio/x-wav,.mp3,.wav"
-                        multiple
-                        className="hidden"
-                        onChange={(event) => {
-                            void handleLocalUpload(event.target.files);
-                            event.target.value = "";
-                        }}
+            <div data-canvas-keyboard-scope className="flex min-h-0 flex-1 flex-col overflow-hidden">
+                <CanvasTimelineToolbar
+                    theme={theme}
+                    playheadMs={playheadMs}
+                    onResetPlayhead={resetPlayheadToStart}
+                    canUndo={canUndo}
+                    canRedo={canRedo}
+                    onUndo={undo}
+                    onRedo={redo}
+                    snapEnabled={snapEnabled}
+                    onToggleSnap={() => setSnapEnabled((value) => !value)}
+                    rippleEnabled={rippleEnabled}
+                    onToggleRipple={() => setRippleEnabled((value) => !value)}
+                    onCloseGaps={handleCloseGaps}
+                    onZoomOut={() => setZoomLevel((value) => zoomOut(value))}
+                    onZoomIn={() => setZoomLevel((value) => zoomIn(value))}
+                    onFitZoom={() => setZoomLevel(getFitTimelineZoom(durationMs, viewportWidth))}
+                    addGroupCollapsed={addGroupCollapsed}
+                    addableNodes={addableNodes}
+                    onAddNodeToTimeline={addNodeToTimeline}
+                    onOpenAssetLibrary={onOpenAssetLibrary}
+                    onOpenProjectAssets={onOpenProjectAssets}
+                    onUploadFiles={(files) => void handleLocalUpload(files)}
+                    onSplitClipAtPlayhead={splitClipAtPlayhead}
+                    selectedCount={selectedClipIds.length}
+                    onDeleteSelectedClip={deleteSelectedClip}
+                    autoSubtitleTrigger={
+                        <CanvasTimelineAutoSubtitlePopover
+                            theme={theme}
+                            models={autoSubtitle.models}
+                            model={autoSubtitle.model}
+                            onModelChange={autoSubtitle.setModel}
+                            localWhisperConfigured={autoSubtitle.localWhisperConfigured}
+                            loadingModels={autoSubtitle.loadingModels}
+                            onRefreshModels={() => void autoSubtitle.refreshModels()}
+                            onOpen={autoSubtitle.ensureModelsLoaded}
+                            running={autoSubtitle.running}
+                            status={autoSubtitle.status}
+                            targetsCount={autoSubtitle.targetsCount}
+                            fromSelection={autoSubtitle.fromSelection}
+                            onRun={() => void autoSubtitle.run()}
+                            onCancel={autoSubtitle.cancel}
+                            subtitleStyle={draft.output?.subtitleStyle}
+                            onChangeSubtitleStyle={updateSubtitleStyle}
+                        />
+                    }
+                    pluginToolbarActions={<CanvasTimelinePluginToolbarActions context={pluginTimelineContext} />}
+                    shortcutsTrigger={<CanvasTimelineShortcutsPopover theme={theme} />}
+                    toolbarRef={toolbarRef}
+                    moreBtnRef={moreBtnRef}
+                    addGroupProbeRef={addGroupProbeRef}
+                    uploadInputRef={uploadInputRef}
+                />
+
+                <div className="timeline-editor-scroll flex min-h-0 flex-1 flex-col overflow-y-auto">
+                    <CanvasTimelinePreview
+                        clips={draft.clips}
+                        tracks={draft.tracks}
+                        output={draft.output}
+                        nodes={nodes}
+                        playheadMs={playheadMs}
+                        playing={previewPlaying}
+                        theme={theme}
+                        onTogglePlay={() => setPreviewPlaying((value) => !value)}
+                        onRequestPause={() => setPreviewPlaying(false)}
+                        onPlayheadChange={(ms) => setPlayheadMs(clampPlayheadMs(ms))}
+                        onUpdateOutput={updateOutputOptions}
                     />
-                    <Button size="small" icon={<Scissors className="size-3.5" />} onClick={splitClipAtPlayhead}>
-                        分割
-                    </Button>
-                    <Button size="small" danger icon={<Trash2 className="size-3.5" />} disabled={!selectedClipId} onClick={deleteSelectedClip}>
-                        删除片段
-                    </Button>
+
+                    <CanvasTimelineTrackArea
+                        draft={draft}
+                        theme={theme}
+                        pxPerMs={pxPerMs}
+                        durationMs={durationMs}
+                        playheadMs={playheadMs}
+                        trackWidth={trackWidth}
+                        selectedClipIds={selectedClipIdSet}
+                        trackAreaRef={trackAreaRef}
+                        scrollRef={scrollRef}
+                        onSeek={(ms) => {
+                            setPreviewPlaying(false);
+                            setPlayheadMs(clampPlayheadMs(ms));
+                        }}
+                        onSelectClips={selectClips}
+                        onClipPointerDown={handleClipPointerDown}
+                        onClipPointerMove={handleClipPointerMove}
+                        onClipPointerUp={handleClipPointerUp}
+                        onToggleTrackMute={toggleTrackMute}
+                        onToggleTrackVisibility={toggleTrackVisibility}
+                        onUploadFiles={(files) => void handleLocalUpload(files)}
+                        onTriggerUpload={() => uploadInputRef.current?.click()}
+                    />
                 </div>
 
-                <CanvasTimelinePreview clips={draft.clips} tracks={draft.tracks} output={draft.output} nodes={nodes} playheadMs={playheadMs} playing={previewPlaying} theme={theme} onTogglePlay={() => setPreviewPlaying((value) => !value)} onRequestPause={() => setPreviewPlaying(false)} onPlayheadChange={setPlayheadMs} />
-
-                <div className="timeline-editor-tracks flex min-h-0 flex-1">
-                    <div className="flex w-44 shrink-0 flex-col border-r" style={{ borderColor: theme.toolbar.border, background: theme.toolbar.panel }}>
-                        <div className="shrink-0 border-b" style={{ height: 32, borderColor: theme.toolbar.border }} />
-                        {draft.tracks
-                            .slice()
-                            .sort((a, b) => a.order - b.order)
-                            .map((track) => (
-                                <div key={track.id} className="flex items-center gap-2 border-b px-3" style={{ height: TRACK_ROW_HEIGHT, borderColor: theme.toolbar.border }}>
-                                    <span className="grid size-6 shrink-0 place-items-center rounded-md text-xs font-semibold" style={{ background: theme.accent.primarySoft, color: theme.accent.primary }}>
-                                        {track.kind === "video" ? "V" : track.kind === "audio" ? "A" : "S"}
-                                    </span>
-                                    <span className="min-w-0 flex-1 truncate text-xs">{track.label}</span>
-                                    {track.locked ? <Lock className="size-3 opacity-40" /> : <LockOpen className="size-3 opacity-40" />}
-                                </div>
-                            ))}
-                    </div>
-
-                    <div ref={trackAreaRef} className="thin-scrollbar min-w-0 flex-1 overflow-auto" data-canvas-no-zoom>
-                        <div ref={scrollRef} style={{ width: trackWidth }} className="min-h-full">
-                            <CanvasTimelineRuler
-                                pxPerMs={pxPerMs}
-                                durationMs={durationMs}
-                                playheadMs={playheadMs}
-                                width={trackWidth}
-                                theme={theme}
-                                onSeek={(ms) => {
-                                    setPreviewPlaying(false);
-                                    setPlayheadMs(ms);
-                                }}
-                            />
-                            {draft.tracks
-                                .slice()
-                                .sort((a, b) => a.order - b.order)
-                                .map((track) => renderTrackRow(track.id, track.label))}
-                        </div>
-                    </div>
-                </div>
-
-                {exporting ? (
-                    <div className="border-t px-4 py-2" style={{ borderColor: theme.toolbar.border, background: theme.toolbar.panel }}>
-                        <Progress percent={exportPercent} size="small" format={() => exportDetail} />
-                        <Button
-                            size="small"
-                            disabled={finalizingExport}
-                            onClick={() => {
-                                if (!finalizingExportRef.current) exportControllerRef.current?.abort();
-                            }}
-                        >
-                            取消导出
-                        </Button>
-                    </div>
-                ) : null}
-
-                {selectedSubtitleClip ? (
-                    <div className="border-t px-4 py-2.5" style={{ borderColor: theme.toolbar.border, background: theme.toolbar.panel }}>
-                        <div className="mb-1.5 flex items-center gap-2 text-xs">
-                            <span className="font-semibold" style={{ color: theme.accent.primary }}>
-                                字幕编辑
-                            </span>
-                            <span className="opacity-45">保存后更新工程字幕</span>
-                            {onOpenSubtitleDialog && selectedSubtitleClip.nodeId ? (
-                                <Button size="small" className="ml-auto" icon={<Captions className="size-3.5" />} onClick={() => onOpenSubtitleDialog(selectedSubtitleClip.nodeId)}>
-                                    精细编辑（SRT/高亮/样式）
-                                </Button>
-                            ) : null}
-                        </div>
-                        <div className="flex items-start gap-3">
-                            <Input.TextArea autoSize={{ minRows: 1, maxRows: 3 }} value={selectedSubtitleClip.text || ""} placeholder="字幕文本" className="flex-1" onChange={(event) => updateClip(selectedSubtitleClip.id, { text: event.target.value })} />
-                            <div className="flex shrink-0 items-center gap-1.5 text-xs">
-                                <InputNumber size="small" min={0} step={100} value={selectedSubtitleClip.startMs} onChange={(startMs) => updateClip(selectedSubtitleClip.id, { startMs: startMs ?? 0 })} className="w-28" />
-                                <span className="opacity-40">→</span>
-                                <InputNumber
-                                    size="small"
-                                    min={0}
-                                    step={100}
-                                    value={selectedSubtitleClip.startMs + selectedSubtitleClip.durationMs}
-                                    onChange={(endMs) => updateClip(selectedSubtitleClip.id, { durationMs: Math.max(MIN_CLIP_DURATION_MS, (endMs ?? 0) - selectedSubtitleClip.startMs) })}
-                                    className="w-28"
-                                />
-                                <span className="opacity-40">毫秒</span>
-                            </div>
-                        </div>
-                    </div>
-                ) : null}
-
-                {selectedMediaClip ? (
-                    <div className="border-t px-4 py-2.5" style={{ borderColor: theme.toolbar.border, background: theme.toolbar.panel }}>
-                        <div className="mb-1.5 flex items-center gap-2 text-xs">
-                            <span className="font-semibold" style={{ color: theme.accent.primary }}>
-                                片段编辑
-                            </span>
-                            <span className="min-w-0 flex-1 truncate opacity-45">{selectedMediaClip.title || trackLabel(selectedMediaClip.trackId)}</span>
-                            <Button size="small" icon={<Scissors className="size-3.5" />} onClick={splitClipAtPlayhead}>
-                                在播放头分割
-                            </Button>
-                        </div>
-                        <div className="flex flex-wrap items-center gap-x-3 gap-y-2 text-xs">
-                            <span className="opacity-50">起点</span>
-                            <InputNumber
-                                size="small"
-                                min={selectedMediaMinStartMs}
-                                max={selectedMediaMaxStartMs}
-                                step={100}
-                                className="w-28"
-                                value={selectedMediaClip.startMs}
-                                onChange={(value) => updateSelectedMediaNumbers({ startMs: Math.max(selectedMediaMinStartMs, Math.min(selectedMediaMaxStartMs, value ?? selectedMediaClip.startMs)) })}
-                            />
-                            <span className="opacity-50">时长</span>
-                            <InputNumber
-                                size="small"
-                                min={MIN_CLIP_DURATION_MS}
-                                max={selectedMediaMaxDurationMs}
-                                step={100}
-                                className="w-28"
-                                value={selectedMediaClip.durationMs}
-                                onChange={(value) => updateSelectedMediaNumbers({ durationMs: Math.max(MIN_CLIP_DURATION_MS, Math.min(selectedMediaMaxDurationMs, value ?? selectedMediaClip.durationMs)) })}
-                            />
-                            <span className="opacity-50">源内起点</span>
-                            <InputNumber
-                                size="small"
-                                min={0}
-                                max={selectedMediaMaxSourceStartMs}
-                                step={100}
-                                className="w-28"
-                                value={selectedMediaClip.sourceStartMs ?? 0}
-                                onChange={(value) => updateSelectedMediaNumbers({ sourceStartMs: Math.max(0, Math.min(selectedMediaMaxSourceStartMs, value ?? (selectedMediaClip.sourceStartMs || 0))) })}
-                            />
-                            <span className="opacity-50">源内结束</span>
-                            <span className="tabular-nums" style={{ color: theme.accent.primary }}>
-                                {formatTimelineTime((selectedMediaClip.sourceStartMs || 0) + selectedMediaClip.durationMs)}
-                            </span>
-                            <span className="ml-auto hidden opacity-45 sm:inline">数值微调精确裁剪，播放头处可分割；拖拽手柄快速裁剪</span>
-                        </div>
-                    </div>
-                ) : null}
-
-                <div className="media-editor-footer flex flex-wrap items-center gap-3" style={{ borderColor: theme.toolbar.border, background: theme.toolbar.panel }}>
-                    <span className="text-xs opacity-60">
-                        总时长 {formatTimelineTime(durationMs)} · {draft.clips.length} 个片段 · {draft.tracks.length} 条轨道
-                    </span>
-                    <div className="ml-auto flex items-center gap-2">
-                        <Button size="small" type="primary" icon={<Clapperboard className="size-3.5" />} loading={exporting} disabled={!hasVideoClips} onClick={() => void handleExport()}>
-                            导出成片
-                        </Button>
-                        <Button size="small" icon={<Wand2 className="size-3.5" />} loading={exporting} disabled={!hasVideoClips} onClick={() => void handleCreateAssembledNode()}>
-                            生成新片段
-                        </Button>
-                        <Button size="small" disabled={saving || finalizingExport} onClick={handleClose}>
-                            取消
-                        </Button>
-                        <Button size="small" type="primary" loading={saving} disabled={saving || exporting || !draft.clips.length} onClick={() => void handleSave()}>
-                            保存
-                        </Button>
-                    </div>
-                </div>
+                <CanvasTimelineInspector
+                    draft={draft}
+                    theme={theme}
+                    durationMs={durationMs}
+                    exporting={exporting}
+                    exportPercent={exportPercent}
+                    exportDetail={exportDetail}
+                    finalizingExport={finalizingExport}
+                    saving={saving}
+                    hasRenderableMedia={hasRenderableMedia}
+                    hasSubtitleTargetNode={hasSubtitleTargetNode}
+                    selectedCount={selectedClipIds.length}
+                    selectedSubtitleClip={selectedSubtitleClip}
+                    selectedMediaClip={selectedMediaClip}
+                    subtitleStyle={draft.output?.subtitleStyle}
+                    onChangeSubtitleStyle={updateSubtitleStyle}
+                    onOpenSubtitleDialog={onOpenSubtitleDialog}
+                    onUpdateClip={(clipId, patch) => updateClip(clipId, patch)}
+                    onUpdateSelectedMediaNumbers={updateSelectedMediaNumbers}
+                    onPreviewSelectedMediaNumbers={previewSelectedMediaNumbers}
+                    onCommitMediaNumberGesture={commitMediaNumberGesture}
+                    onSplitClipAtPlayhead={splitClipAtPlayhead}
+                    onDeleteSelected={deleteSelectedClip}
+                    onCloseGaps={handleCloseGaps}
+                    onClearSelection={() => selectClips([], null)}
+                    onAbortExport={abortExport}
+                    onExport={() => void handleExport()}
+                    onExportFcpxml={() => void handleExportFcpxml()}
+                    projectExportAction={(
+                        <CanvasTimelineProjectExportAction
+                            context={pluginTimelineContext}
+                            exporting={exporting}
+                            hasRenderableMedia={hasRenderableMedia}
+                            onExportFcpxml={() => void handleExportFcpxml()}
+                        />
+                    )}
+                    onCreateAssembledNode={() => void handleCreateAssembledNode()}
+                    onClose={handleClose}
+                    onSave={() => void handleSave()}
+                />
             </div>
         </AppModal>
     );

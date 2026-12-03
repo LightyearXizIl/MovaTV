@@ -1,6 +1,5 @@
 import { AudioLines, Bot, Film, Image, MessageSquareText, ScanEye } from "lucide-react";
 import { Button, Select } from "antd";
-import { useEffect, useRef } from "react";
 
 import { assistantModelOptions, normalizeAssistantModel } from "@/lib/assistant-model";
 import { mediaReviewModelOptions, normalizeMediaReviewModel } from "@/lib/media-review-model";
@@ -14,8 +13,6 @@ import {
     type ModelCapability,
 } from "@/stores/use-config-store";
 import { workspaceCapabilities } from "@/services/workspace-mode";
-
-import { recordModelPickerChange, recordModelPickerOpenChange, recordModelPickerPress, watchModelPickerBlockers, type ModelPickerSnapshot } from "./model-settings-diagnostics";
 
 export type DefaultModelKey = "imageModel" | "videoModel" | "textModel" | "audioModel" | "assistantModel" | "mediaReviewModel";
 
@@ -47,15 +44,12 @@ const rows: Array<CapabilityRow | AssistantRow> = [
 
 export function ModelDefaultGrid({ config, onChange, onOpenChannels }: { config: AiConfig; onChange: (key: DefaultModelKey, model: string) => void; onOpenChannels?: () => void }) {
     const localMode = workspaceCapabilities().local;
-    const rootRef = useRef<HTMLDivElement>(null);
-    useEffect(() => (rootRef.current ? watchModelPickerBlockers(rootRef.current) : undefined), []);
-    const buildStartedAt = performance.now();
     const assistantModel = normalizeAssistantModel(config, config.assistantModel);
     const assistantOptions = assistantModelOptions(config);
     const mediaReviewModel = normalizeMediaReviewModel(config, config.mediaReviewModel);
     const mediaReviewOptions = mediaReviewModelOptions(config);
     return (
-        <div ref={rootRef} className="model-default-settings">
+        <div className="model-default-settings">
             {rows.map((row) => {
                 const isAssistant = row.kind === "assistant";
                 const isMediaReview = row.kind === "media-review";
@@ -71,25 +65,25 @@ export function ModelDefaultGrid({ config, onChange, onOpenChannels }: { config:
                     const channel = isBuiltinBeefTVChannel(modelChannel) ? "BeefTV" : modelChannel.name || "未命名渠道";
                     return { value: model, label, searchLabel: `${label} ${channel}`, channel };
                 });
-                if (isAssistant) options.unshift({ value: "", label: "跟随默认文本模型", searchLabel: "跟随默认文本模型", channel: "" });
+                if (isAssistant) {
+                    const followUnsupported = Boolean(config.textModel?.trim()) && !normalizeAssistantModel(config, config.textModel);
+                    const followLabel = followUnsupported ? "跟随默认文本模型（当前默认模型不支持助手）" : "跟随默认文本模型";
+                    options.unshift({ value: "", label: followLabel, searchLabel: "跟随默认文本模型", channel: "" });
+                }
                 if (isMediaReview) options.unshift({ value: "", label: "不使用独立多模态模型", searchLabel: "不使用独立多模态模型", channel: "" });
                 const unavailable = isAssistant || isMediaReview ? Boolean(config[row.modelKey] && !selected) : Boolean(selected && !options.some((option) => option.value === selected));
                 const value = unavailable ? undefined : (isAssistant || isMediaReview) && !config[row.modelKey] ? "" : options.some((option) => option.value === selected) ? selected : undefined;
                 const Icon = row.icon;
-                const snapshot: ModelPickerSnapshot = { pickerId: row.id, title: row.title, optionCount: options.length, hasValue: value !== undefined && value !== "", unavailable, disabled: !options.length, buildMs: performance.now() - buildStartedAt };
                 return (
                     <section key={row.id} className="model-default-setting-row" aria-labelledby={`default-${row.id}-title`}>
                         <div className="model-default-setting-label">
                             <Icon className="size-4 shrink-0 text-foreground/50" />
                             <h3 id={`default-${row.id}-title`}>{row.title}</h3>
                         </div>
-                        <div className="model-default-setting-control" onPointerDownCapture={(event) => {
-                            if (event.target instanceof Element && event.target.closest(".model-default-select")) recordModelPickerPress(snapshot, { x: event.clientX, y: event.clientY });
-                        }}>
+                        <div className="model-default-setting-control">
                             <Select
                                 aria-label={row.title}
                                 className="model-default-select"
-                                data-model-picker-id={row.id}
                                 value={value}
                                 options={options}
                                 placeholder={unavailable ? "已选模型不可用，请重新选择" : options.length ? "选择模型" : "暂无可用模型"}
@@ -104,11 +98,7 @@ export function ModelDefaultGrid({ config, onChange, onOpenChannels }: { config:
                                         {option.data.channel ? <span className="model-default-select-channel">{option.data.channel}</span> : null}
                                     </div>
                                 )}
-                                onOpenChange={(open) => recordModelPickerOpenChange(snapshot, open)}
-                                onChange={(model) => {
-                                    recordModelPickerChange(snapshot);
-                                    onChange(row.modelKey, model);
-                                }}
+                                onChange={(model) => onChange(row.modelKey, model)}
                             />
                             {!options.length && localMode && onOpenChannels ? <Button type="link" size="small" onClick={onOpenChannels}>添加模型渠道</Button> : null}
                         </div>

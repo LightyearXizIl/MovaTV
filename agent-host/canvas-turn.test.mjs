@@ -12,7 +12,7 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { AssistantEntry, CompactionEntry, defineDoc } from "@earendil-works/pi-durable";
 
-import { collectTurnEffects, extendWriteChain, modelTurnCompletion, newTurnAccumulator, rebaseOntoWriteChain, providerRegistration, providerUnavailableReason,
+import { appendExternalReferencesToContent, collectTurnEffects, extendWriteChain, formatExternalReferencesSummary, modelTurnCompletion, newTurnAccumulator, parseHostBaseUrlEnv, rebaseOntoWriteChain, providerRegistration, providerUnavailableReason, resolveHostModelRequestUrl,
   resetTurnAccumulator, sessionTitle, turnChange, turnContextPrefix, unflushedSessionHistory } from "./canvas-turn.mjs";
 import { createDurableSessionStore, HOST_STATE_CHECKPOINT_DELTAS } from "./durable-session-owner.mjs";
 import { createDurableTurnProjection } from "./durable-turn-projection.mjs";
@@ -30,6 +30,20 @@ describe("本轮画布变更", () => {
         collectTurnEffects(turn, "canvas.node.configure", { revision: 8, nodeId: "video-draft" }, "configure-op");
         expect(turnChange(turn)).toEqual({ revisionBefore: 7, revisionAfter: 8,
             createdNodeIds: [], updatedNodeIds: ["video-draft"], createdEdgeIds: [], operationIds: ["configure-op"] });
+    });
+    test("批量参数配置记录全部改动节点与单次操作回执", () => {
+        const turn = resetTurnAccumulator(newTurnAccumulator(), 7);
+        collectTurnEffects(turn, "canvas.nodes.configure", {
+            canvasId: "c1",
+            revision: 8,
+            nodes: [
+                { nodeId: "img-1", draftConfigured: true },
+                { nodeId: "img-2", draftConfigured: true },
+                { nodeId: "img-1", draftConfigured: true },
+            ],
+        }, "batch-configure-op");
+        expect(turnChange(turn)).toEqual({ revisionBefore: 7, revisionAfter: 8,
+            createdNodeIds: [], updatedNodeIds: ["img-1", "img-2"], createdEdgeIds: [], operationIds: ["batch-configure-op"] });
     });
     test("从成功的工具结果累计新建节点、改动节点与新建连线", () => {
         const turn = resetTurnAccumulator(newTurnAccumulator(), 7);
@@ -181,6 +195,16 @@ describe("付费生成提议", () => {
             model: "wan3.0-video", modelKey: "beeftv::wan3.0-video", note: "两段镜头" }]);
     });
 
+    test("原地重做提议透传 regenerate: true，确保确认卡片向用户说明将原地替换", () => {
+        const turn = resetTurnAccumulator(newTurnAccumulator(), 4);
+        collectTurnEffects(turn, "canvas.generation.propose", {
+            proposalId: "gp-regen", kind: "image", nodeIds: ["n1"],
+            model: "seedream-4", modelKey: "beeftv::seedream-4", regenerate: true,
+        });
+        expect(turn.proposals[0].regenerate).toBe(true);
+        expect(turnChange(turn)).toBeNull();
+    });
+
     test("技能脚本提议在需确认与本对话始终允许自动完成时均记入 turn.scriptProposals 且按 proposalId 去重", () => {
         const turn = resetTurnAccumulator(newTurnAccumulator(), 4);
         const pendingProposal = { proposalId: "sp-1", status: "pending", scriptPath: "scripts/a.js" };
@@ -221,9 +245,24 @@ describe("供应商定义", () => {
     test("协议不受支持或缺少模型/地址/密钥时给出机器可读原因", () => {
         expect(providerUnavailableReason({ modelId: "m", baseUrl: "https://x/v1", apiKey: "k", api: "openai-completions" })).toBe("");
         expect(providerUnavailableReason({ modelId: "m", baseUrl: "https://x", apiKey: "k", api: "anthropic-messages" })).toBe("");
+        expect(providerUnavailableReason({ modelId: "m", baseUrl: "https://x/v1beta", apiKey: "k", api: "google-generative-ai" })).toBe("");
         expect(providerUnavailableReason({ modelId: "", baseUrl: "https://x/v1", apiKey: "k", api: "openai-completions" })).toBe("model_not_configured");
         expect(providerUnavailableReason({ modelId: "m", baseUrl: "https://x/v1", apiKey: "", api: "openai-completions" })).toBe("model_not_configured");
         expect(providerUnavailableReason({ modelId: "m", baseUrl: "https://x/v1", apiKey: "k", api: "newapi-channel-1" })).toBe("model_protocol_unsupported");
+    });
+
+    test("Claude 渠道末尾 # 无版本前缀标记在宿主请求层剥掉 SDK 默认补齐的 /v1", () => {
+        const parsed = parseHostBaseUrlEnv("http://127.0.0.1:8080/custom/#");
+        expect(parsed).toEqual({ baseUrl: "http://127.0.0.1:8080/custom", isRaw: true });
+        expect(resolveHostModelRequestUrl("http://127.0.0.1:8080/custom/v1/messages", { ...parsed, api: "anthropic-messages" }))
+            .toBe("http://127.0.0.1:8080/custom/messages");
+        const rootRaw = parseHostBaseUrlEnv("http://127.0.0.1:8080#");
+        expect(resolveHostModelRequestUrl("http://127.0.0.1:8080/v1/messages", { ...rootRaw, api: "anthropic-messages" }))
+            .toBe("http://127.0.0.1:8080/messages");
+        const nonRaw = parseHostBaseUrlEnv("http://127.0.0.1:8080");
+        expect(nonRaw).toEqual({ baseUrl: "http://127.0.0.1:8080", isRaw: false });
+        expect(resolveHostModelRequestUrl("http://127.0.0.1:8080/v1/messages", { ...nonRaw, api: "anthropic-messages" }))
+            .toBe("http://127.0.0.1:8080/v1/messages");
     });
 
     test("密钥以环境变量引用登记，内置目录模型继承能力与网关缓存兼容配置", () => {
@@ -247,9 +286,106 @@ describe("供应商定义", () => {
         for (const api of ["openai-completions", "openai-responses"]) {
             const unknown = providerRegistration({ api, baseUrl: "https://relay.example.com/v1", modelId: "m", maxTokens: 16384, contextWindow: 200000 }).models[0];
             expect(unknown.reasoning).toBe(false);
+            expect(unknown.cost).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
             if (api === "openai-completions") {
                 expect(unknown.compat).toEqual({ promptCacheKeyMode: "enabled" });
             }
+        }
+    });
+
+    test("Qwen 模型在 openai-completions 下解析 thinkingFormat=qwen，关闭/开启思考时分别发送 enable_thinking=false/true", async () => {
+        const directory = fs.mkdtempSync(path.join(os.tmpdir(), "beeftv-qwen-thinking-"));
+        const payloads = [];
+        const server = createServer(async (req, res) => {
+            let raw = "";
+            for await (const chunk of req) raw += chunk;
+            payloads.push(JSON.parse(raw));
+            res.writeHead(200, { "content-type": "text/event-stream" });
+            res.write("data: " + JSON.stringify({ id: "c1", object: "chat.completion.chunk", choices: [{ index: 0, delta: { role: "assistant", content: "ok" }, finish_reason: null }] }) + "\n\n");
+            res.write("data: " + JSON.stringify({ id: "c1", object: "chat.completion.chunk", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }) + "\n\n");
+            res.end("data: [DONE]\n\n");
+        });
+        await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+        const port = server.address().port;
+        const prevKey = process.env.BEEFTV_AGENT_API_KEY;
+        process.env.BEEFTV_AGENT_API_KEY = "sk-test-qwen-thinking";
+        try {
+            // 1. 静态注册校验：catalog 内的 qwen3.6-plus / qwen3.8-max、未收录的 qwen3.5-plus、以及 DashScope 托管的第三方模型都解析为 qwen thinkingFormat
+            const qwen36 = providerRegistration({ api: "openai-completions", baseUrl: "https://relay.example.com/v1", modelId: "qwen3.6-plus", maxTokens: 16384, contextWindow: 200000 }).models[0];
+            expect(qwen36.reasoning).toBe(true);
+            expect(qwen36.compat).toMatchObject({ thinkingFormat: "qwen", promptCacheKeyMode: "enabled" });
+
+            const qwen38 = providerRegistration({ api: "openai-completions", baseUrl: "https://relay.example.com/v1", modelId: "qwen3.8-max", maxTokens: 16384, contextWindow: 200000 }).models[0];
+            expect(qwen38.reasoning).toBe(true);
+            expect(qwen38.compat).toMatchObject({ thinkingFormat: "qwen", supportsReasoningEffort: true, promptCacheKeyMode: "enabled" });
+
+            const qwen35 = providerRegistration({ api: "openai-completions", baseUrl: "https://relay.example.com/v1", modelId: "qwen3.5-plus", maxTokens: 16384, contextWindow: 200000 }).models[0];
+            expect(qwen35.reasoning).toBe(true);
+            expect(qwen35.compat).toMatchObject({ thinkingFormat: "qwen", supportsReasoningEffort: false, promptCacheKeyMode: "enabled" });
+
+            const dashscopeDeepSeek = providerRegistration({ api: "openai-completions", baseUrl: "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1", modelId: "deepseek-v4.1-flash", maxTokens: 16384, contextWindow: 200000 }).models[0];
+            expect(dashscopeDeepSeek.compat).toMatchObject({ thinkingFormat: "qwen", promptCacheKeyMode: "enabled" });
+
+            // 2. 真实经由 Durable 会话宿主（与 BEEFTV_AGENT_THINKING=off/low 同路径）发送 HTTP 请求：
+            //    thinkingLevel=off 发出 enable_thinking=false，thinkingLevel=low 发出 enable_thinking=true
+            const runtime = await ModelRuntime.create({
+                authPath: path.join(directory, "auth.json"),
+                modelsPath: null,
+                refreshOnCreate: false,
+            });
+            for (const modelId of ["qwen3.6-plus", "qwen3.8-max", "qwen3.5-plus"]) {
+                runtime.registerProvider("beeftv", providerRegistration({
+                    api: "openai-completions",
+                    baseUrl: `http://127.0.0.1:${port}/v1`,
+                    modelId,
+                    maxTokens: 4096,
+                    contextWindow: 200000,
+                }));
+                const models = createModels();
+                models.setProvider(runtime.getProvider("beeftv"));
+                for (const thinkingLevel of ["off", "low"]) {
+                    const tag = `${modelId}-${thinkingLevel}`;
+                    const store = createDurableSessionStore({
+                        sessionRoot: path.join(directory, `${tag}-sessions`),
+                        workspaceRoot: path.join(directory, `${tag}-workspace`),
+                        getModels: () => models,
+                        getModelRef: () => ({ provider: "beeftv", modelId }),
+                        buildTools: () => [],
+                        authorizeTurn: async () => ({ open: true, canvasId: "c1", permissionMode: "canvas" }),
+                        settings: { retry: { maxRetries: 0 } },
+                        thinkingLevel,
+                    });
+                    try {
+                        const entry = await store.ensureSession("c1");
+                        const sub = await store.submit(entry, { turnId: `t-${tag}`, requestId: `r-${tag}`, content: "hi", userText: "hi", revisionBefore: 1 });
+                        await store.wait(entry, sub);
+                    } finally {
+                        await store.disposeAll();
+                    }
+                }
+            }
+            expect(payloads).toHaveLength(6);
+            // qwen3.6-plus: off -> enable_thinking=false, low -> enable_thinking=true (no reasoning_effort)
+            expect(payloads[0].enable_thinking).toBe(false);
+            expect(payloads[0].reasoning_effort).toBeUndefined();
+            expect(payloads[1].enable_thinking).toBe(true);
+            expect(payloads[1].reasoning_effort).toBeUndefined();
+            // qwen3.8-max: off -> enable_thinking=false, low -> enable_thinking=true + reasoning_effort=low
+            expect(payloads[2].enable_thinking).toBe(false);
+            expect(payloads[2].reasoning_effort).toBeUndefined();
+            expect(payloads[3].enable_thinking).toBe(true);
+            expect(payloads[3].reasoning_effort).toBe("low");
+            // qwen3.5-plus: off -> enable_thinking=false, low -> enable_thinking=true
+            expect(payloads[4].enable_thinking).toBe(false);
+            expect(payloads[4].reasoning_effort).toBeUndefined();
+            expect(payloads[5].enable_thinking).toBe(true);
+            expect(payloads[5].reasoning_effort).toBeUndefined();
+        } finally {
+            if (prevKey === undefined) delete process.env.BEEFTV_AGENT_API_KEY;
+            else process.env.BEEFTV_AGENT_API_KEY = prevKey;
+            server.closeAllConnections();
+            await new Promise((resolve) => server.close(resolve));
+            fs.rmSync(directory, { recursive: true, force: true });
         }
     });
 
@@ -274,6 +410,62 @@ describe("供应商定义", () => {
             expect(models.getModel("openai", "gpt-5")).toBeUndefined();
             expect(models.getModel("beeftv", "claude-opus-5-5")?.api).toBe("anthropic-messages");
         } finally {
+            fs.rmSync(directory, { recursive: true, force: true });
+        }
+    });
+
+    test("google-generative-ai 协议通过官方目录与原生 SSE 接口完成文本流式对话", async () => {
+        const directory = fs.mkdtempSync(path.join(os.tmpdir(), "beeftv-gemini-native-"));
+        const requests = [];
+        const server = createServer((req, res) => {
+            let body = "";
+            req.on("data", (chunk) => { body += chunk; });
+            req.on("end", () => {
+                requests.push({ method: req.method, url: req.url, apiKey: req.headers["x-goog-api-key"], body });
+                res.writeHead(200, { "content-type": "text/event-stream" });
+                res.end(`data: ${JSON.stringify({ candidates: [{ content: { role: "model", parts: [{ text: "native gemini ok" }] }, finishReason: "STOP" }] })}\n\n`);
+            });
+        });
+        await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+        const port = server.address().port;
+        const prevKey = process.env.BEEFTV_AGENT_API_KEY;
+        process.env.BEEFTV_AGENT_API_KEY = "sk-test-gemini-native";
+        try {
+            const registration = providerRegistration({
+                api: "google-generative-ai",
+                baseUrl: `http://127.0.0.1:${port}/v1beta`,
+                modelId: "gemini-2.5-flash",
+                maxTokens: 4096,
+                contextWindow: 200000,
+            });
+            expect(registration.api).toBe("google-generative-ai");
+            expect(registration.models[0]).toMatchObject({ id: "gemini-2.5-flash", reasoning: true });
+
+            const runtime = await ModelRuntime.create({
+                authPath: path.join(directory, "auth.json"),
+                modelsPath: null,
+                refreshOnCreate: false,
+            });
+            runtime.registerProvider("beeftv", registration);
+            const model = runtime.getModel("beeftv", "gemini-2.5-flash");
+            expect(model?.api).toBe("google-generative-ai");
+
+            const stream = runtime.models.stream(model, {
+                systemPrompt: "sys",
+                messages: [{ role: "user", content: [{ type: "text", text: "hi" }], timestamp: Date.now() }],
+            });
+            const finalMsg = await stream.result();
+            expect(finalMsg.stopReason).toBe("stop");
+            expect(finalMsg.content).toEqual([{ type: "text", text: "native gemini ok" }]);
+            expect(requests).toHaveLength(1);
+            expect(requests[0].method).toBe("POST");
+            expect(requests[0].url).toBe("/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse");
+            expect(requests[0].apiKey).toBe("sk-test-gemini-native");
+        } finally {
+            if (prevKey === undefined) delete process.env.BEEFTV_AGENT_API_KEY;
+            else process.env.BEEFTV_AGENT_API_KEY = prevKey;
+            server.closeAllConnections();
+            await new Promise((resolve) => server.close(resolve));
             fs.rmSync(directory, { recursive: true, force: true });
         }
     });
@@ -312,7 +504,11 @@ describe("供应商定义", () => {
                 } catch { /* wait for listen */ }
                 await new Promise((resolve) => setTimeout(resolve, 40));
             }
-            expect(health).toMatchObject({ ok: false, reason: "model_not_configured" });
+            expect(health).toMatchObject({
+                ok: false,
+                reason: "model_not_configured",
+                requests: { perTurnRequests: 0, perTurnToolSteps: 0 },
+            });
         } finally {
             child.kill("SIGTERM");
             await new Promise((resolve) => child.once("close", resolve));
@@ -337,6 +533,34 @@ describe("回合上下文", () => {
         expect(turnContextPrefix({ canvasId: "c1", references: [
             { kind: "asset", id: "a1" }, { kind: "canvas", id: "c2" }, { kind: "asset", id: "a2" }, { kind: "unknown", id: "x" },
         ] })).toBe("[当前画布 c1｜可修改当前画布，其他画布只读｜已引用素材: a1, a2｜已引用画布（只读）: c2]");
+        const extPrefix = turnContextPrefix({
+            canvasId: "c1",
+            references: [
+                {
+                    kind: "external",
+                    id: "external:ysdui:actor-1",
+                    externalAsset: {
+                        id: "external:ysdui:actor-1",
+                        title: '林晚晚 "女主播"\n第一版',
+                        kind: "image",
+                        providerAsset: {
+                            uri: "asset://asset-ysd-actor-1",
+                            sourceName: '银盛"素材库"',
+                            protocols: ["ysdui-video"],
+                            models: ["doubao-seedance-2-0"],
+                        },
+                    },
+                },
+            ],
+        });
+        expect(extPrefix).toContain("已引用外部素材: {");
+        expect(extPrefix).toContain("id=external:ysdui:actor-1");
+        expect(extPrefix).toContain('title="林晚晚 \\"女主播\\"\\n第一版"');
+        expect(extPrefix).toContain("kind=image");
+        expect(extPrefix).toContain("uri=asset://asset-ysd-actor-1");
+        expect(extPrefix).toContain('source="银盛\\"素材库\\""');
+        expect(extPrefix).toContain("protocols=ysdui-video");
+        expect(extPrefix).toContain("models=doubao-seedance-2-0");
     });
 });
 
@@ -815,5 +1039,46 @@ describe('模型终态投影', () => {
       stopReason: 'stop',
     });
     expect(result).toEqual({ reply: '<thinking>draft</thinking>可见答复', error: null, errorReason: null });
+  });
+});
+
+describe('外部素材引用摘要与 /steer 透传', () => {
+  const externalRef = {
+    kind: 'external',
+    id: 'external:partner:folder/clip-1',
+    externalAsset: {
+      id: 'external:partner:folder/clip-1',
+      title: '夜景运镜',
+      kind: 'video',
+      providerAsset: {
+        uri: 'qasset://partner/clip-1',
+        sourceName: '合作方素材库',
+        protocols: ['partner-video'],
+        models: ['partner-v1'],
+      },
+    },
+  };
+
+  test('turnContextPrefix 与 appendExternalReferencesToContent 共用同一外部素材摘要格式', () => {
+    const summary = formatExternalReferencesSummary([externalRef, { kind: 'asset', id: 'a1' }]);
+    expect(summary).toContain('已引用外部素材:');
+    expect(summary).toContain('id=external:partner:folder/clip-1');
+    expect(summary).toContain('uri=qasset://partner/clip-1');
+    expect(summary).toContain('protocols=partner-video');
+
+    const prefix = turnContextPrefix({ canvasId: 'c1', references: [externalRef] });
+    expect(prefix).toContain(summary);
+
+    const baseContent = [
+      { type: 'text', text: '把刚补充的 @[external:partner:folder/clip-1] 加进镜头2' },
+      { type: 'image', data: 'abc', mimeType: 'image/png' },
+    ];
+    const steered = appendExternalReferencesToContent(baseContent, [externalRef]);
+    expect(steered).toHaveLength(2);
+    expect(steered[0].text).toBe(`把刚补充的 @[external:partner:folder/clip-1] 加进镜头2\n[${summary}]`);
+    expect(steered[1]).toEqual(baseContent[1]);
+
+    // 没有有效外部素材时不改动原内容。
+    expect(appendExternalReferencesToContent(baseContent, [{ kind: 'asset', id: 'a1' }])).toBe(baseContent);
   });
 });

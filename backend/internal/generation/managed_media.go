@@ -120,15 +120,6 @@ func managedReference(media Media, role string) beeftv.LocalMediaReference {
 	return beeftv.LocalMediaReference{MediaReference: beeftv.MediaReference{Kind: "image", Role: role, URL: media.URL}, StorageKey: media.StorageKey, DataURL: media.DataURL, MIME: media.MimeType, Bytes: media.Bytes}
 }
 
-func validateManagedImageReference(input *Input, size int64) error {
-	if size <= 0 {
-		return errors.New("参考素材为空")
-	}
-	if input.ImageCapability != nil && input.ImageCapability.References.MaxImageBytes > 0 && size > input.ImageCapability.References.MaxImageBytes {
-		return errors.New("参考图片文件超过当前模型大小限制")
-	}
-	return nil
-}
 func managedImageOptions(input Input) map[string]any {
 	config := input.Config
 	options := map[string]any{}
@@ -141,19 +132,15 @@ func managedImageOptions(input Input) map[string]any {
 	if n, err := strconv.Atoi(config.Count); err == nil && n > 0 {
 		options["n"] = n
 	}
-	if config.TransparentBackground == "true" {
-		options["background"] = "transparent"
-		options["output_format"] = "png"
-	}
 	family := providerpreset.SeedreamFamily(config.Model)
-	if config.SeedreamOutputFormat != "" {
-		format := config.SeedreamOutputFormat
+	if format := resolvedImageOutputFormat(input.ImageCapability, config, false); format != "" {
 		if family != "" && strings.EqualFold(format, "webp") {
 			format = "png"
 		}
 		options["output_format"] = format
 	}
 	if config.TransparentBackground == "true" {
+		options["background"] = "transparent"
 		options["output_format"] = "png"
 	}
 	if config.SeedreamMode == "layers" {
@@ -175,6 +162,7 @@ func managedImageOptions(input Input) map[string]any {
 	if family != "" {
 		options["watermark"] = config.SeedreamWatermark == "true"
 	}
+	applyDeclaredImageControls(input.ImageCapability, config, options)
 	return options
 }
 
@@ -214,8 +202,24 @@ func managedImageSize(profile *ImageCapabilityConfig, raw string) string {
 		}
 		return value
 	}
+	if strings.EqualFold(strings.TrimSpace(profile.Size.Parameter), "none") {
+		return ""
+	}
 	if profile.Size.Parameter == "aspect_ratio" {
 		return NormalizeImageAspectRatio(value)
+	}
+	if strings.EqualFold(value, "3360x1440") {
+		has3376, has3360 := false, false
+		for _, allowed := range profile.Size.Values {
+			if strings.EqualFold(allowed, "3376x1440") {
+				has3376 = true
+			} else if strings.EqualFold(allowed, "3360x1440") {
+				has3360 = true
+			}
+		}
+		if has3376 && !has3360 {
+			value = "3376x1440"
+		}
 	}
 	ratioW, ratioH, isRatio := parseImageRatio(value)
 	pixelW, pixelH, isPixel := parseImagePixels(value)
@@ -232,7 +236,18 @@ func managedImageSize(profile *ImageCapabilityConfig, raw string) string {
 	if isRatio {
 		defaultTier := strings.TrimSpace(profile.Size.Default)
 		for _, preset := range profile.Size.Presets {
+			if strings.EqualFold(preset.Size, defaultTier) && preset.Tier != "" {
+				defaultTier = preset.Tier
+				break
+			}
+		}
+		for _, preset := range profile.Size.Presets {
 			if preset.Ratio == value && preset.Size != "" && (preset.Tier == "" || defaultTier == "" || strings.EqualFold(preset.Tier, defaultTier)) {
+				return preset.Size
+			}
+		}
+		for _, preset := range profile.Size.Presets {
+			if preset.Ratio == value && preset.Size != "" {
 				return preset.Size
 			}
 		}

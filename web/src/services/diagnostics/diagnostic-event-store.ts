@@ -1,4 +1,5 @@
 import type { ClientDiagnosticEvent } from "./client-diagnostics";
+import { DIAGNOSTIC_RETENTION_HOURS } from "./diagnostic-window";
 
 export type ClientDiagnosticCoverage = {
     status: "available" | "partial" | "unavailable";
@@ -22,7 +23,7 @@ type SavedEvents = { version: 1; events: ClientDiagnosticEvent[]; droppedCount: 
 type Storage = { getItem(name: string): unknown; setItem(name: string, value: string): unknown };
 type ScopeState = SavedEvents & { ready: Promise<void>; writes: Promise<void>; persisted: boolean; revision: number; queued: boolean; readPending: boolean };
 const key = "client-diagnostics-v3";
-const limits = { maxAgeHours: 24, maxEvents: 500, maxBytes: 512 * 1024 };
+const limits = { maxAgeHours: DIAGNOSTIC_RETENTION_HOURS, maxEvents: 500, maxBytes: 512 * 1024 };
 
 /** A captured state owns its storage queue even after the visible user changes. */
 export function createDiagnosticEventStore(options: {
@@ -31,6 +32,7 @@ export function createDiagnosticEventStore(options: {
     launchId: string;
     now?: () => number;
     timeoutMs?: number;
+    snapshotTimeoutMs?: number;
 }) {
     const now = options.now ?? Date.now;
     const scopes = new Map<string, ScopeState>();
@@ -49,8 +51,34 @@ export function createDiagnosticEventStore(options: {
         state.expiredCount += before - state.events.length;
         const bytes = () => new TextEncoder().encode(JSON.stringify(state.events)).byteLength;
         while (state.events.length > limits.maxEvents || bytes() > limits.maxBytes) {
+            const completedSpans = new Set(
+                state.events
+                    .filter(event => event.category === "request" && event.code !== "request_started" && event.spanId)
+                    .map(event => event.spanId!),
+            );
+            // Evict redundant paired request_started first before dropping completed
+            // info responses, otherwise removing responses turns paired starts into
+            // apparent orphans that can evict decisive errors during write bursts.
+            const pairedStarted = state.events.findIndex(
+                event => event.category === "request" && event.level === "info" && event.code === "request_started" && Boolean(event.spanId && completedSpans.has(event.spanId)),
+            );
+            if (pairedStarted >= 0) {
+                state.events.splice(pairedStarted, 1);
+                state.droppedCount += 1;
+                continue;
+            }
             const routine = state.events.findIndex(event => event.category === "request" && event.level === "info" && event.code !== "request_started");
-            state.events.splice(routine >= 0 ? routine : 0, 1);
+            if (routine >= 0) {
+                state.events.splice(routine, 1);
+                state.droppedCount += 1;
+                continue;
+            }
+            const staleStarted = state.events.findIndex(event => {
+                if (event.category !== "request" || event.level !== "info" || event.code !== "request_started") return false;
+                const ts = Date.parse(event.timestamp);
+                return Number.isFinite(ts) && now() - ts > 60_000;
+            });
+            state.events.splice(staleStarted >= 0 ? staleStarted : 0, 1);
             state.droppedCount += 1;
         }
     }
@@ -134,19 +162,30 @@ export function createDiagnosticEventStore(options: {
             const state = current;
             const capturedEpoch = epoch;
             if (!state) throw new Error("诊断记录尚未初始化");
-            await state.ready;
-            await state.writes;
+            const deadlineMs = options.snapshotTimeoutMs ?? 500;
+            let timedOut = false;
+            await Promise.race([
+                Promise.all([state.ready, state.writes]).then(() => undefined),
+                new Promise<void>((resolve) => {
+                    const timer = setTimeout(() => {
+                        timedOut = true;
+                        resolve();
+                    }, deadlineMs);
+                    (timer as { unref?: () => void }).unref?.();
+                }),
+            ]);
             if (current !== state || epoch !== capturedEpoch) throw new Error("账号已切换，请重新导出诊断包");
             trim(state);
             const events = this.events(range);
+            const persisted = !timedOut && state.persisted;
             const coverage: ClientDiagnosticCoverage = {
-                status: state.readErrorCount || state.writeErrorCount || state.droppedCount || state.expiredCount ? "partial" : state.persisted ? "available" : "unavailable",
+                status: timedOut || state.readErrorCount || state.writeErrorCount || state.droppedCount || state.expiredCount ? "partial" : persisted ? "available" : "unavailable",
                 launchId: options.launchId,
                 sessionCount: new Set(state.events.map(event => event.launchId).filter(Boolean)).size,
                 retainedCount: state.events.length, exportedCount: events.length,
                 droppedCount: state.droppedCount, expiredCount: state.expiredCount, writeErrorCount: state.writeErrorCount, readErrorCount: state.readErrorCount,
                 oldestAt: state.events[0]?.timestamp, newestAt: state.events.at(-1)?.timestamp,
-                ...limits, persisted: state.persisted,
+                ...limits, persisted,
             };
             return { events, coverage };
         },

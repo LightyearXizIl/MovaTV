@@ -1,4 +1,4 @@
-import { Image as AntImage, Popover } from "antd";
+import { Image as AntImage, Popover, Tooltip as AntTooltip } from "antd";
 import { Fragment, useState } from "react";
 import { ArrowLeftRight, AtSign, FileText, GripVertical, ImageIcon, Link2, Maximize2, Music2, Pencil, SlidersHorizontal, UserRound, Video, X } from "lucide-react";
 
@@ -7,6 +7,7 @@ import { canvasThemes } from "@/lib/canvas-theme";
 import { CanvasNodeType, type CanvasNodeMetadata } from "@/types/canvas";
 import { canvasResourceDisplayName, type CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
 import type { VideoReferenceModeState } from "@/lib/canvas/video-reference-mode";
+import { isProtectedResourceFileUrl } from "@/services/api/resources";
 
 type CanvasTheme = (typeof canvasThemes)[keyof typeof canvasThemes];
 
@@ -47,7 +48,7 @@ export function VideoReferenceModeSwitch({
             aria-disabled={!state.canSelectFrames}
             aria-label={state.endFrameSupported ? "首尾帧模式" : "首帧模式"}
             data-canvas-no-drag
-            className={`inline-flex h-5 items-center rounded-[var(--r-sm)] px-2 text-[var(--fs-tiny)] font-medium leading-none transition-colors ${state.canSelectFrames ? "cursor-pointer" : "cursor-not-allowed opacity-45"}`}
+            className={`inline-flex h-5 items-center rounded-[var(--r-sm)] px-2 text-[length:var(--canvas-composer-ui-fs,var(--fs-tiny))] font-medium leading-[var(--canvas-composer-ui-lh,1)] transition-colors ${state.canSelectFrames ? "cursor-pointer" : "cursor-not-allowed opacity-45"}`}
             style={{
                 background: framesActive ? theme.node.panel : "transparent",
                 color: framesActive ? theme.node.text : theme.node.muted,
@@ -71,7 +72,7 @@ export function VideoReferenceModeSwitch({
             aria-disabled={!state.canSelectAll}
             aria-label="全能参考模式"
             data-canvas-no-drag
-            className={`inline-flex h-5 items-center rounded-[var(--r-sm)] px-2 text-[var(--fs-tiny)] font-medium leading-none transition-colors ${state.canSelectAll ? "cursor-pointer" : "cursor-not-allowed opacity-45"}`}
+            className={`inline-flex h-5 items-center rounded-[var(--r-sm)] px-2 text-[length:var(--canvas-composer-ui-fs,var(--fs-tiny))] font-medium leading-[var(--canvas-composer-ui-lh,1)] transition-colors ${state.canSelectAll ? "cursor-pointer" : "cursor-not-allowed opacity-45"}`}
             style={{
                 background: allActive ? theme.node.panel : "transparent",
                 color: allActive ? theme.node.text : theme.node.muted,
@@ -102,8 +103,8 @@ export function VideoReferenceModeSwitch({
             style={{ background: theme.toolbar.itemHover }}
             onPointerDown={(event) => event.stopPropagation()}
         >
-            {state.framesDisabledReason ? <Tooltip title={state.framesDisabledReason}>{framesButton}</Tooltip> : framesButton}
             {allButton}
+            {state.framesDisabledReason ? <Tooltip title={state.framesDisabledReason}>{framesButton}</Tooltip> : framesButton}
         </div>
     );
 }
@@ -129,8 +130,11 @@ export function ReferenceToolsPopover({
     compact: boolean;
     label?: string;
 }) {
-    return (
+    const [open, setOpen] = useState(false);
+    const picker = (
         <Popover
+            open={open}
+            onOpenChange={setOpen}
             trigger="click"
             placement="topRight"
             rootClassName="canvas-reference-tools-popover"
@@ -185,13 +189,19 @@ export function ReferenceToolsPopover({
             <button
                 type="button"
                 className={`canvas-node-composer-settings-trigger canvas-node-composer-reference-tools-trigger inline-flex shrink-0 items-center gap-1 ${compact ? "is-compact" : ""}`}
-                aria-label={label === "引用" ? "打开智能引用" : label}
-                title={label === "引用" ? "智能引用" : label}
+                aria-label="智能引用"
+                aria-expanded={open}
             >
                 <SlidersHorizontal className="size-3.5" />
                 {!compact ? <span>{label}</span> : null}
             </button>
         </Popover>
+    );
+
+    return (
+        <AntTooltip title={open ? null : "智能引用"} trigger={["hover", "focus"]} mouseEnterDelay={0.12}>
+            <span className="inline-flex shrink-0">{picker}</span>
+        </AntTooltip>
     );
 }
 
@@ -211,7 +221,6 @@ export function ConnectedReferenceShelf({
     onReplaceReferenceFiles,
     videoModeState,
     onVideoMetadataChange,
-    onTogglePromptFirstFrame,
 }: {
     targetNodeId?: string;
     references: CanvasResourceReference[];
@@ -223,7 +232,6 @@ export function ConnectedReferenceShelf({
     onReplaceReferenceFiles?: (oldReference: CanvasResourceReference, files: File[]) => void;
     videoModeState?: VideoReferenceModeState;
     onVideoMetadataChange?: (patch: Partial<CanvasNodeMetadata>) => void;
-    onTogglePromptFirstFrame?: (reference: CanvasResourceReference) => void;
 }) {
     const activeReferences = references.filter((item) => item.active && item.kind !== "skill");
     const [imagePreview, setImagePreview] = useState<CanvasResourceReference | null>(null);
@@ -293,30 +301,32 @@ export function ConnectedReferenceShelf({
             swapStartAndEndFrames();
             return;
         }
-        if (imageReferences.length === 1 && videoModeState.endFrameSupported) {
-            const isStart = videoModeState.startFrameNodeId === reference.nodeId;
+        // 单图模式下已经作为首帧时不再点击翻成单尾帧；仅当历史状态误设为尾帧或未设首帧时允许点击恢复为首帧。
+        if (imageReferences.length === 1 && videoModeState.startFrameNodeId !== reference.nodeId) {
             onVideoMetadataChange({
                 videoEditOperation: "image_to_video",
-                videoStartFrameNodeId: isStart ? undefined : reference.nodeId,
-                videoEndFrameNodeId: isStart ? reference.nodeId : undefined,
+                videoStartFrameNodeId: reference.nodeId,
+                videoEndFrameNodeId: undefined,
             });
         }
     };
 
     const renderVideoRoleAction = (reference: CanvasResourceReference) => {
-        if (!videoModeState || reference.kind !== "image") return null;
+        if (!videoModeState) return null;
         if (videoModeState.mode === "frames") {
+            if (reference.kind !== "image") return null;
             const isStart = videoModeState.startFrameNodeId === reference.nodeId;
             const isEnd = videoModeState.endFrameNodeId === reference.nodeId;
             const badgeLabel = isStart ? "首帧" : isEnd ? "尾帧" : "设为首帧";
-            const interactive = videoModeState.endFrameSupported && imageReferences.length >= 1 && imageReferences.length <= 2;
+            const interactive =
+                videoModeState.endFrameSupported && (imageReferences.length === 2 || (imageReferences.length === 1 && !isStart));
             const tooltipText =
                 !isStart && !isEnd
                     ? "点击设为首帧"
                     : imageReferences.length === 2 && videoModeState.endFrameSupported
                       ? `当前为${badgeLabel}（点击互换首尾帧）`
-                      : imageReferences.length === 1 && videoModeState.endFrameSupported
-                        ? `当前为${badgeLabel}（点击切换为${isStart ? "尾帧" : "首帧"}）`
+                      : imageReferences.length === 1 && !isStart && videoModeState.endFrameSupported
+                        ? "当前为尾帧（点击恢复为首帧）"
                         : `当前作为视频${badgeLabel}`;
             return (
                 <Tooltip title={tooltipText}>
@@ -353,34 +363,29 @@ export function ConnectedReferenceShelf({
             );
         }
 
-        if (!onTogglePromptFirstFrame) return null;
-        const isPromptStart = videoModeState.promptFirstFrameNodeId === reference.nodeId;
+        if (reference.kind !== "image" && reference.kind !== "video" && reference.kind !== "audio") return null;
         const displayName = canvasResourceDisplayName(reference);
+        if (displayName === reference.label) return null;
         return (
-            <Tooltip title={isPromptStart ? `已写入「@${displayName} 作为首帧」（点击取消）` : `设为本镜头起始画面（自动写入 @${displayName} 作为首帧）`}>
+            <Tooltip title={`槽位 @${reference.label}（点击插入引用）`}>
                 <button
                     type="button"
-                    aria-pressed={isPromptStart}
-                    aria-label={isPromptStart ? `取消 ${reference.label} 提示词首帧` : `将 ${reference.label} 写入提示词首帧`}
-                    data-reference-omni-first-frame={isPromptStart ? "true" : "false"}
-                    className="mr-1.5 inline-flex h-5 shrink-0 cursor-pointer items-center self-center rounded px-1.5 text-[var(--fs-micro)] font-medium leading-none transition-colors hover:opacity-90"
-                    style={
-                        isPromptStart
-                            ? { background: theme.node.activeStroke, color: theme.canvas.background }
-                            : {
-                                  background: theme.node.panel,
-                                  color: theme.node.muted,
-                                  boxShadow: "inset 0 0 0 1px color-mix(in srgb, currentColor 24%, transparent)",
-                              }
-                    }
+                    aria-label={`插入 @${reference.label}`}
+                    data-reference-slot-label={reference.label}
+                    className="mr-1.5 inline-flex h-5 shrink-0 cursor-pointer items-center self-center rounded px-1.5 text-[var(--fs-micro)] font-medium leading-none transition-colors hover:opacity-85"
+                    style={{
+                        background: theme.node.panel,
+                        color: theme.node.muted,
+                        boxShadow: "inset 0 0 0 1px color-mix(in srgb, currentColor 20%, transparent)",
+                    }}
                     onPointerDown={(event) => event.stopPropagation()}
                     onMouseDown={(event) => event.stopPropagation()}
                     onClick={(event) => {
                         event.stopPropagation();
-                        onTogglePromptFirstFrame(reference);
+                        onInsert(reference);
                     }}
                 >
-                    首帧
+                    {reference.label}
                 </button>
             </Tooltip>
         );
@@ -392,7 +397,8 @@ export function ConnectedReferenceShelf({
                 <div className="canvas-node-composer-references-track thin-scrollbar">
                     {activeReferences.map((reference, index) => {
                         const displayName = canvasResourceDisplayName(reference);
-                        const canPreview = Boolean(reference.previewUrl) && (reference.kind === "image" || reference.kind === "character" || reference.kind === "video");
+                        const safePreview = reference.previewUrl && !isProtectedResourceFileUrl(reference.previewUrl) ? reference.previewUrl : "";
+                        const canPreview = Boolean(safePreview) && (reference.kind === "image" || reference.kind === "character" || reference.kind === "video");
                         const isDropTarget = dropTargetReferenceId === reference.id;
                         const showSwapAfter =
                             videoModeState?.mode === "frames" &&
@@ -494,27 +500,28 @@ export function ConnectedReferenceShelf({
                                         type="button"
                                         className="canvas-node-reference-preview"
                                         style={{ background: theme.toolbar.itemHover, color: theme.node.text, outlineColor: theme.node.activeStroke }}
-                                        title={canPreview ? `点击插入 @${displayName}（双击预览大图）` : `点击插入 @${displayName}`}
-                                        aria-label={canPreview ? `点击插入 @${displayName}（双击预览大图）` : `点击插入 @${displayName}`}
+                                        title={canPreview ? `预览 ${displayName}` : `点击插入 @${displayName}`}
+                                        aria-label={canPreview ? `预览 ${displayName}` : `点击插入 @${displayName}`}
+                                        onPointerDown={(event) => event.stopPropagation()}
+                                        onMouseDown={(event) => event.stopPropagation()}
                                         onClick={(event) => {
                                             event.stopPropagation();
+                                            if (canPreview) {
+                                                setImagePreview(reference);
+                                                return;
+                                            }
                                             onInsert(reference);
                                         }}
                                         onDoubleClick={(event) => {
                                             event.stopPropagation();
-                                            return canPreview ? setImagePreview(reference) : onInsert(reference);
+                                            if (canPreview) setImagePreview(reference);
                                         }}
                                     >
                                         <ReferenceThumbnail reference={reference} />
                                         {canPreview ? (
                                             <span
-                                                className="canvas-node-reference-preview-hint"
+                                                className="canvas-node-reference-preview-hint pointer-events-none"
                                                 aria-hidden="true"
-                                                title={`预览 ${reference.title}`}
-                                                onClick={(event) => {
-                                                    event.stopPropagation();
-                                                    setImagePreview(reference);
-                                                }}
                                             >
                                                 <Maximize2 className="size-3" />
                                             </span>
@@ -597,9 +604,11 @@ export function ConnectedReferenceShelf({
 }
 
 function ReferenceThumbnail({ reference }: { reference: CanvasResourceReference }) {
-    if (reference.kind === "image" && reference.previewUrl) return <img src={reference.previewUrl} alt="" className="size-full object-cover" />;
-    if (reference.kind === "video" && reference.previewUrl) return <img src={reference.previewUrl} alt="" className="size-full bg-black object-cover" loading="lazy" decoding="async" />;
-    if (reference.kind === "character" && reference.previewUrl) return <img src={reference.previewUrl} alt="" className="size-full bg-black/5 object-contain" />;
+    const [failedUrl, setFailedUrl] = useState<string | null>(null);
+    const previewUrl = reference.previewUrl && !isProtectedResourceFileUrl(reference.previewUrl) && reference.previewUrl !== failedUrl ? reference.previewUrl : "";
+    if (reference.kind === "image" && previewUrl) return <img src={previewUrl} alt="" className="size-full object-cover" onError={() => setFailedUrl(previewUrl)} />;
+    if (reference.kind === "video" && previewUrl) return <img src={previewUrl} alt="" className="size-full bg-black object-cover" loading="lazy" decoding="async" onError={() => setFailedUrl(previewUrl)} />;
+    if (reference.kind === "character" && previewUrl) return <img src={previewUrl} alt="" className="size-full bg-black/5 object-contain" onError={() => setFailedUrl(previewUrl)} />;
 
     const Icon = reference.sourceType === CanvasNodeType.Drawing ? Pencil : reference.kind === "character" ? UserRound : reference.kind === "audio" ? Music2 : reference.kind === "video" ? Video : reference.kind === "image" ? ImageIcon : FileText;
     return (

@@ -28,6 +28,7 @@ var skillCategoryLabels = map[string]string{
 	"ecommerce": "电商营销",
 	"creative":  "创意设计",
 	"social":    "社媒内容",
+	"workflow":  "协作工作流",
 	"others":    "其他",
 }
 
@@ -113,6 +114,7 @@ type SkillMutationRequest struct {
 	SkillName     string               `json:"skillName"`
 	Description   string               `json:"description"`
 	Instruction   string               `json:"instruction"`
+	Files         map[string]string    `json:"files,omitempty"`
 	Tag           string               `json:"tag"`
 	IsPrivate     bool                 `json:"isPrivate"`
 	MarkdownURL   string               `json:"markdownUrl"`
@@ -437,8 +439,8 @@ func normalizeSkillMutationRequest(req SkillMutationRequest, requireInstruction 
 	if req.Description == "" || utf8.RuneCountInString(req.Description) > maxSkillDescriptionRunes {
 		return req, "", kernel.BadAuthRequest("技能简介必须为 1-1024 个字符")
 	}
-	if (requireInstruction && req.Instruction == "") || utf8.RuneCountInString(req.Instruction) > 100000 {
-		return req, "", kernel.BadAuthRequest("技能指令必须为 1-100000 个字符")
+	if (requireInstruction && req.Instruction == "") || len(req.Instruction) > maxSkillPackageBytes || !utf8.ValidString(req.Instruction) {
+		return req, "", kernel.BadAuthRequest("技能指令不能为空且必须是有效的 UTF-8 文本")
 	}
 	if _, ok := skillCategoryLabels[req.Tag]; !ok {
 		return req, "", kernel.BadAuthRequest("请选择有效的技能分类")
@@ -485,6 +487,7 @@ func skillCategories() []SkillCategory {
 		{Value: "ecommerce", Label: skillCategoryLabels["ecommerce"]},
 		{Value: "creative", Label: skillCategoryLabels["creative"]},
 		{Value: "social", Label: skillCategoryLabels["social"]},
+		{Value: "workflow", Label: skillCategoryLabels["workflow"]},
 		{Value: "others", Label: skillCategoryLabels["others"]},
 	}
 }

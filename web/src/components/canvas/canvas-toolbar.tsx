@@ -1,3 +1,4 @@
+import { hasCanvasKeyboardHost } from "@/lib/canvas/canvas-keyboard-scope";
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import { Hand, MousePointer2, ScanFace } from "lucide-react";
@@ -16,6 +17,7 @@ import type { CanvasAppearance } from "@/lib/canvas/canvas-appearance";
 import type { CanvasWheelBehavior } from "@/lib/canvas/canvas-wheel";
 import { canvasThemes, type CanvasBackgroundMode, type CanvasTheme } from "@/lib/canvas-theme";
 import { defaultToolbarPrefs, readToolbarPrefs, resolveToolbarEntries, type ToolContext, type ToolbarHandlers, type ToolbarPrefs } from "@/lib/canvas/tool-registry";
+import { usePluginSlot } from "@/lib/plugins/slot-registry";
 import { useActiveTheme } from "@/stores/canvas/use-canvas-theme-store";
 import type { CanvasNodeTypeId, CanvasToolMode, CanvasWorkspaceMode } from "@/types/canvas";
 
@@ -37,7 +39,6 @@ export function CanvasToolbar({
     onAddText,
     onChooseStyle,
     onAddScript,
-    onAddFrame,
     onAddFolder,
     onAddDrawing,
     onAddExtensionNode,
@@ -82,7 +83,6 @@ export function CanvasToolbar({
     onAddText: () => void;
     onChooseStyle: () => void;
     onAddScript: () => void;
-    onAddFrame: () => void;
     onAddFolder: () => void;
     onAddDrawing: () => void;
     onAddExtensionNode: (type: CanvasNodeTypeId) => void;
@@ -114,6 +114,7 @@ export function CanvasToolbar({
     // layer below lifts the dock above expanded node panels while staying below
     // the Agent drawer.
     const { bringToFront, zIndex } = useCanvasOverlayLayer("main-toolbar", "calc(var(--z-modal-overlay) + 10)");
+    usePluginSlot("canvas.toolbar.main");
     const dockRef = useRef<HTMLDivElement>(null);
     const colorTheme = useActiveTheme();
     const theme = canvasThemes[colorTheme];
@@ -191,7 +192,7 @@ export function CanvasToolbar({
             const target = event.target instanceof HTMLElement ? event.target : null;
             if (target?.isContentEditable || target?.closest("input, textarea, select, [contenteditable='true']")) return;
             const key = event.key.toLowerCase();
-            if (key !== "v" && key !== "h") return;
+            if ((key !== "v" && key !== "h") || hasCanvasKeyboardHost()) return;
             event.preventDefault();
             onToolChange(key === "h" ? "move" : "box-select");
             setModeMenuOpen(false);
@@ -212,7 +213,6 @@ export function CanvasToolbar({
         onAddVideo,
         onAddAudio,
         onAddScript,
-        onAddFrame,
         onAddFolder,
         onAddDrawing,
         onAddExtensionNode,
@@ -235,7 +235,7 @@ export function CanvasToolbar({
         onNodeInfo: () => {}, onNodeDelete: () => {}, onNodeRetry: () => {}, onNodeEditText: () => {}, onNodeDecreaseFont: () => {}, onNodeIncreaseFont: () => {},
         onNodeToggleDialog: () => {}, onNodeAnnotate: () => {}, onNodeGenerateImage: () => {}, onNodeUpload: () => {}, onNodeDownload: () => {}, onNodeSaveAsset: () => {},
         onNodeMaskEdit: () => {}, onNodeEmotion: () => {}, onNodePortraitTexture: () => {}, onNodeCrop: () => {}, onNodeSplit: () => {}, onNodeUpscale: () => {},
-        onNodeSuperResolve: () => {}, onNodeAngle: () => {}, onNodeViewImage: () => {}, onNodeExtractVideoFrames: () => {}, onNodeExtractAudioFromVideo: () => {}, onNodeTrimVideoSegments: () => {}, onNodeCropVideo: () => {}, onNodeSubtitleErase: () => {}, onNodeDepthCapture: () => {}, onNodeSubtitles: () => {}, onNodeTimeline: () => {}, onNodeReversePrompt: () => {},
+        onNodeSuperResolve: () => {}, onNodeAngle: () => {}, onNodeViewImage: () => {}, onNodeExtractVideoFrames: () => {}, onNodeExtractAudioFromVideo: () => {}, onNodeTrimVideoSegments: () => {}, onNodeCropVideo: () => {}, onNodeSubtitleErase: () => {}, onNodeStemSeparation: () => {}, onNodeVideoDubbing: () => {}, onNodeVideoTranslation: () => {}, onNodeDepthCapture: () => {}, onNodeSubtitles: () => {}, onNodeTimeline: () => {}, onNodeReversePrompt: () => {},
         onNodeToggleFreeResize: () => {}, onNodeToggleLocked: () => {}, onNodeCopyPrompt: () => {},
     } as ToolbarHandlers;
 

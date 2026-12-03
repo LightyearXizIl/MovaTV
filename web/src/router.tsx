@@ -1,15 +1,15 @@
 import { lazy, Suspense, useEffect, type ReactNode } from "react";
-import { Navigate, Outlet, useLocation, useParams } from "react-router";
+import { Navigate, Outlet, useLocation, useNavigate, useParams } from "react-router";
 
 import { createWorkspaceRouter } from "@/lib/app-routing";
 import "@/lib/plugins/builtin";
 import { syncActiveClientPlugins } from "@/lib/plugins/plugin-client-loader";
+import { setPluginHostNavigator } from "@/lib/plugins/plugin-host-runtime";
 import { usePluginSlot } from "@/lib/plugins/slot-registry";
 import { FullScreenLoader, WorkspaceRouteLoader } from "@/components/ui/aceternity/full-screen-loader";
-import { loadAgentsPage, loadAssetsPage, loadCanvasPage, loadCanvasProjectPage, loadCreatePage, loadHomePage, loadProjectDetailPage } from "@/lib/workspace-route-modules";
+import { loadAgentsPage, loadAssetsPage, loadCanvasPage, loadCanvasProjectPage, loadCreatePage, loadHomePage } from "@/lib/workspace-route-modules";
 import { CanvasRefreshShell } from "@/pages/canvas/canvas-refresh-shell";
 import RouteErrorPage from "@/pages/route-error";
-import { isLocalWorkspaceMode } from "@/services/workspace-mode";
 
 const AgentsPage = lazy(loadAgentsPage);
 const AssetsPage = lazy(loadAssetsPage);
@@ -18,12 +18,9 @@ const CanvasPage = lazy(loadCanvasPage);
 const CanvasProjectPage = lazy(loadCanvasProjectPage);
 const CreatePage = lazy(loadCreatePage);
 const NotFound = lazy(() => import("@/pages/not-found"));
-const EagleLibraryPage = lazy(() => import("@/pages/plugins/eagle"));
 const PluginsPage = lazy(() => import("@/pages/plugins"));
-const ProjectDetailPage = lazy(loadProjectDetailPage);
 const SettingsPage = lazy(() => import("@/pages/settings"));
 const SkillsPage = lazy(() => import("@/pages/skills/marketplace"));
-const TestVoiceRecording = lazy(() => import("@/pages/test-voice-recording"));
 const UserLayout = lazy(() => import("@/layouts/user-layout"));
 const RequireFeature = lazy(() => import("@/components/workspace/require-feature").then((module) => ({ default: module.RequireFeature })));
 
@@ -37,21 +34,23 @@ function fullScreenDeferred(element: ReactNode) {
 
 function WorkspaceLayout() {
     const { pathname } = useLocation();
+    const navigate = useNavigate();
+    useEffect(() => {
+        setPluginHostNavigator((targetPath) => {
+            void navigate(targetPath);
+        });
+        return () => {
+            setPluginHostNavigator(null);
+        };
+    }, [navigate]);
     const isCanvasProjectRoute = pathname.startsWith("/canvas/");
     const fallback = isCanvasProjectRoute ? <CanvasRefreshShell /> : <FullScreenLoader label="正在打开创作空间" detail="准备当前页面" />;
     return <Suspense fallback={fallback}><UserLayout><Outlet /></UserLayout></Suspense>;
 }
 
-function LocalAwareProjectRoute() {
+function LegacyProjectRedirectRoute() {
     const { projectId } = useParams();
-    const localMode = isLocalWorkspaceMode();
-    if (localMode && projectId) return <Navigate to={`/canvas/${projectId}`} replace />;
-    return deferred(<ProjectDetailPage />);
-}
-
-function LegacyProjectAliasRoute() {
-    const { projectId, "*": rest } = useParams();
-    return <Navigate to={`/projects/${projectId}${rest ? `/${rest}` : ""}`} replace />;
+    return <Navigate to={projectId ? `/canvas/${projectId}` : "/canvas"} replace />;
 }
 
 function PluginHostPageRoute() {
@@ -69,9 +68,6 @@ function PluginHostPageRoute() {
         ) ?? pageEntries.find((entry) => entry.pluginId === pluginId);
 
     if (!matched) {
-        if (pluginId === "eagle-asset-connector") {
-            return deferred(<EagleLibraryPage />);
-        }
         return deferred(<NotFound />);
     }
     const PageComp = matched.payload.component;
@@ -103,11 +99,13 @@ export const router = createWorkspaceRouter([
         element: <WorkspaceLayout />,
         errorElement: <RouteErrorPage />,
         children: [
-            { path: "/", element: deferred(<HomePage />) },
+            { path: "/", element: deferred(<CreatePage />) },
+            { path: "/home", element: deferred(<HomePage />) },
             { path: "/create", element: deferred(<CreatePage />) },
+            { path: "/launch", element: deferred(<CreatePage />) },
             {
                 path: "/tasks",
-                // 任务页暂不开放，保留路由以避免旧链接进入半成品界面。
+                // 独立任务页已下线，保留旧链接重定向回首页避免 404。
                 element: <Navigate to="/" replace />,
             },
             { path: "/assets", element: deferred(<AssetsPage />) },
@@ -120,7 +118,11 @@ export const router = createWorkspaceRouter([
             },
             {
                 path: "/plugins/eagle",
-                element: <Navigate to="/p/eagle-asset-connector" replace />,
+                element: <Navigate to="/p/beeftv-plugin-eagle-asset-connector" replace />,
+            },
+            {
+                path: "/p/eagle-asset-connector",
+                element: <Navigate to="/p/beeftv-plugin-eagle-asset-connector" replace />,
             },
             {
                 path: "/p/:pluginId",
@@ -132,7 +134,6 @@ export const router = createWorkspaceRouter([
             },
             { path: "/settings", element: deferred(<SettingsPage />) },
             { path: "/agents", element: deferred(<AgentsPage />) },
-            { path: "/test-voice-recording", element: deferred(<TestVoiceRecording />) },
             {
                 path: "/projects",
                 element: deferred(<CanvasPage />),
@@ -143,24 +144,10 @@ export const router = createWorkspaceRouter([
                 path: "/project",
                 element: deferred(<CanvasPage />),
             },
-            {
-                path: "/projects/:projectId",
-                element: <LocalAwareProjectRoute />,
-            },
-            { path: "/project/:projectId", element: <LegacyProjectAliasRoute /> },
-            { path: "/project/:projectId/*", element: <LegacyProjectAliasRoute /> },
-            {
-                path: "/projects/:projectId/:view",
-                element: <LocalAwareProjectRoute />,
-            },
-            {
-                path: "/projects/:projectId/chapters/:chapterId",
-                element: <LocalAwareProjectRoute />,
-            },
-            {
-                path: "/projects/:projectId/workflow/:unitId/:stage",
-                element: <LocalAwareProjectRoute />,
-            },
+            { path: "/projects/:projectId", element: <LegacyProjectRedirectRoute /> },
+            { path: "/projects/:projectId/*", element: <LegacyProjectRedirectRoute /> },
+            { path: "/project/:projectId", element: <LegacyProjectRedirectRoute /> },
+            { path: "/project/:projectId/*", element: <LegacyProjectRedirectRoute /> },
             { path: "/canvas", element: deferred(<CanvasPage />) },
             { path: "/canvas/:id", element: <CanvasProjectPage /> },
         ],

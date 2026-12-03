@@ -1,13 +1,39 @@
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 
-import { afterEach, describe, expect, test } from "bun:test";
-
+import { CanvasTimelineInspector } from "@/components/canvas/canvas-timeline-tracks";
+import { canvasThemes } from "@/lib/canvas-theme";
+import { createDefaultTracks, normalizeTimelineProject } from "@/lib/timeline/timeline-tracks";
 import { ownedResourceIdFromMediaRef } from "@/services/api/resources";
 import { apiClient, configureApiRuntime } from "@/services/api/request";
-import { downloadOwnedOrBrowserMedia, isWailsNativeShell, reportOwnedMediaSave, saveOwnedNativeArchiveFiles, saveOwnedOrBrowserBlob, saveOwnedOrBrowserVideoBlob } from "@/services/desktop-media-save";
 import { sanitizeDownloadFileName } from "@/lib/canvas/canvas-media-download";
 import { getActiveUserScope, setActiveUserScope } from "@/lib/user-scope";
+
+const saveAsCalls: unknown[][] = [];
+
+mock.module("file-saver", () => ({
+    saveAs: (...args: unknown[]) => {
+        saveAsCalls.push(args);
+    },
+}));
+
+const {
+    downloadBrowserMediaSafely,
+    downloadOwnedOrBrowserMedia,
+    isSafeDirectBrowserDownloadUrl,
+    isWailsNativeShell,
+    MAX_OWNED_ARTIFACT_BYTES,
+    reportOwnedMediaSave,
+    saveOwnedNativeArchiveFiles,
+    saveOwnedNativeMediaBatch,
+    saveOwnedOrBrowserBlob,
+    saveOwnedOrBrowserVideoBlob,
+} = await import("@/services/desktop-media-save");
+
+beforeEach(() => {
+    saveAsCalls.length = 0;
+});
 
 const originalWindow = globalThis.window;
 const originalFetch = globalThis.fetch;
@@ -27,6 +53,8 @@ describe("native media save", () => {
         configureApiRuntime("http://127.0.0.1:43123/api", "token");
         expect(ownedResourceIdFromMediaRef("resource:abc123")).toBe("abc123");
         expect(ownedResourceIdFromMediaRef(undefined, "http://127.0.0.1:43123/api/resources/abc123/file")).toBe("abc123");
+        expect(ownedResourceIdFromMediaRef(undefined, "http://wails.localhost/api/resources/abc123/file")).toBe("abc123");
+        expect(ownedResourceIdFromMediaRef(undefined, "https://wails.localhost/resources/abc123/file")).toBe("abc123");
         expect(ownedResourceIdFromMediaRef(undefined, "/api/resources/abc123/file")).toBe("abc123");
         expect(ownedResourceIdFromMediaRef(undefined, "https://cdn.example.com/api/resources/abc123/file")).toBe("");
         expect(ownedResourceIdFromMediaRef(undefined, "data:video/mp4;base64,AAAA")).toBe("");
@@ -58,6 +86,8 @@ describe("native media save", () => {
         expect(isWailsNativeShell()).toBe(true);
         expect(await downloadOwnedOrBrowserMedia({ fileName: "clip.mp4", resourceId: "abc123", browserUrl: "https://example.com/secret.mp4" })).toBe("cancelled");
         expect(calls).toEqual([["clip.mp4", "abc123"]]);
+        Object.assign(globalThis, { window: { location: { protocol: "http:", hostname: "wails.localhost", host: "wails.localhost" } } });
+        expect(isWailsNativeShell()).toBe(true);
     });
 
     test("native shell does not fetch remote URLs when a resource id is missing", async () => {
@@ -76,37 +106,43 @@ describe("native media save", () => {
         expect(fetched).toBe(false);
     });
 
-    test("browser path keeps saveAs and does not require a Wails binding", () => {
+    test("browser path keeps saveAs and does not require a Wails binding", async () => {
         Object.assign(globalThis, { window: { location: { protocol: "http:" } } });
         expect(isWailsNativeShell()).toBe(false);
-        const nodeEditor = readFileSync(resolve(import.meta.dir, "../src/pages/canvas/use-canvas-node-editor.ts"), "utf8");
-        const assets = readFileSync(resolve(import.meta.dir, "../src/pages/assets/index.tsx"), "utf8");
-        const projectAssets = readFileSync(resolve(import.meta.dir, "../src/pages/projects/detail/assets.tsx"), "utf8");
-        expect(nodeEditor).toContain("downloadOwnedOrBrowserMedia");
-        expect(nodeEditor).not.toContain("saveAs(");
-        expect(assets).toContain("downloadOwnedOrBrowserMedia");
-        expect(projectAssets).toContain("downloadOwnedOrBrowserMedia");
-        const runtime = readFileSync(resolve(import.meta.dir, "../src/services/desktop-runtime.ts"), "utf8");
-        expect(runtime).toContain("SaveOwnedMedia");
-        expect(runtime).toContain("SaveOwnedArtifact");
-        const helper = readFileSync(resolve(import.meta.dir, "../src/services/desktop-media-save.ts"), "utf8");
-        expect(helper).toContain("saveAs(browserUrl, fileName)");
-        expect(helper).toContain("SaveOwnedArtifact");
-        expect(helper).toContain("bytesToBase64");
-        expect(helper).not.toContain("Array.from(bytes)");
-        expect(helper).toContain("32 * 1024 * 1024");
-        expect(readFileSync(resolve(import.meta.dir, "../src/lib/canvas/canvas-export.ts"), "utf8")).toContain("saveOwnedNativeArchiveFiles");
-        expect(readFileSync(resolve(import.meta.dir, "../src/pages/assets/asset-transfer.ts"), "utf8")).toContain("saveOwnedOrBrowserBlob");
-        const timeline = readFileSync(resolve(import.meta.dir, "../src/components/canvas/canvas-timeline-dialog.tsx"), "utf8");
-        expect(timeline).toContain("saveOwnedOrBrowserVideoBlob");
-        const handleExport = timeline.slice(timeline.indexOf("const handleExport ="), timeline.indexOf("const handleCreateAssembledNode ="));
-        expect(handleExport.indexOf("setFinalizingExport(true)")).toBeLessThan(handleExport.indexOf("await saveOwnedOrBrowserVideoBlob"));
-        expect(handleExport).toContain('if (saved === "saved") message.success');
-        expect(timeline).toContain("disabled={finalizingExport}");
-        const saveGo = readFileSync(resolve(import.meta.dir, "../../backend/internal/bootstrap/owned_media_save.go"), "utf8");
-        expect(saveGo).toContain("os.Rename(tmpPath, dest)");
-        expect(saveGo).not.toContain(".beeftv-old");
-        expect(saveGo).toContain("32 << 20");
+        expect(MAX_OWNED_ARTIFACT_BYTES).toBe(32 * 1024 * 1024);
+        expect(await downloadOwnedOrBrowserMedia({ fileName: "镜头 01.mp4", browserUrl: "https://example.com/v.mp4" })).toBe("saved");
+        expect(saveAsCalls).toEqual([["https://example.com/v.mp4", "镜头 01.mp4"]]);
+
+        const baseInspectorProps = {
+            draft: normalizeTimelineProject({ version: 2, tracks: createDefaultTracks(), clips: [], durationMs: 0 }),
+            theme: canvasThemes.dark,
+            durationMs: 0,
+            exporting: true,
+            exportPercent: 50,
+            exportDetail: "正在导出",
+            saving: false,
+            hasVideoClips: true,
+            selectedSubtitleClip: null,
+            selectedMediaClip: null,
+            onUpdateClip: () => undefined,
+            onUpdateSelectedMediaNumbers: () => undefined,
+            onSplitClipAtPlayhead: () => undefined,
+            onAbortExport: () => undefined,
+            onExport: () => undefined,
+            onCreateAssembledNode: () => undefined,
+            onClose: () => undefined,
+            onSave: () => undefined,
+        };
+        const cancelButtonPattern = /<button\b[^>]*>(?:(?!<\/button>)[\s\S])*?取消导出[\s\S]*?<\/button>/;
+        const activeHtml = renderToStaticMarkup(createElement(CanvasTimelineInspector, { ...baseInspectorProps, finalizingExport: false }));
+        const activeButton = activeHtml.match(cancelButtonPattern)?.[0] ?? "";
+        expect(activeButton).toContain("取消导出");
+        expect(activeButton).not.toMatch(/\bdisabled\b/);
+
+        const finalizingHtml = renderToStaticMarkup(createElement(CanvasTimelineInspector, { ...baseInspectorProps, finalizingExport: true }));
+        const finalizingButton = finalizingHtml.match(cancelButtonPattern)?.[0] ?? "";
+        expect(finalizingButton).toContain("取消导出");
+        expect(finalizingButton).toMatch(/\bdisabled\b/);
     });
 
     test("native ZIP artifacts use the bounded Wails save binding", async () => {
@@ -130,13 +166,16 @@ describe("native media save", () => {
         expect(await saveOwnedOrBrowserBlob("画布.zip", blob)).toBe("saved");
         expect(calls[0]?.[0]).toBe("画布.zip");
         expect(calls[0]?.[1]).toBe("AQID");
+
+        const largeBytes = new Uint8Array(128 * 1024);
+        largeBytes.fill(0x5a);
+        expect(await saveOwnedOrBrowserBlob("large.zip", new Blob([largeBytes], { type: "application/zip" }))).toBe("saved");
+        expect(calls[1]?.[0]).toBe("large.zip");
+        expect(Buffer.from(calls[1]![1], "base64").byteLength).toBe(128 * 1024);
+        expect(Buffer.from(calls[1]![1], "base64").subarray(0, 4)).toEqual(Buffer.from([0x5a, 0x5a, 0x5a, 0x5a]));
     });
 
     test("subtitle export saves UTF-8 SRT through the native artifact binding and reports cancel/error correctly", async () => {
-        const subtitle = readFileSync(resolve(import.meta.dir, "../src/components/canvas/canvas-subtitle-dialog.tsx"), "utf8");
-        const exportSrt = subtitle.slice(subtitle.indexOf("const exportSrt ="), subtitle.indexOf("const runAiHighlight ="));
-        expect(exportSrt).toContain("reportOwnedMediaSave(message, saveOwnedOrBrowserBlob(");
-        expect(exportSrt).not.toContain("saveAs(");
         const content = "1\n00:00:00,000 --> 00:00:01,500\n你好，字幕。\n";
         const calls: Array<[string, string]> = [];
         let outcome: boolean | Error = true;
@@ -268,5 +307,83 @@ describe("native video export resource save", () => {
         apiClient.defaults.adapter = async () => { requests++; throw new Error("unexpected upload"); };
         expect(await saveOwnedOrBrowserVideoBlob("clip.mp4", new Blob(["video"]))).toBe("saved");
         expect(requests).toBe(0);
+    });
+
+    test("native media batch save streams resource IDs, passes directory token, and honors cancellation", async () => {
+        const calls: Array<{ items: Array<{ fileName: string; resourceId?: string; data?: string }>; token: string }> = [];
+        Object.assign(globalThis, {
+            window: {
+                location: { protocol: "wails:" },
+                go: {
+                    main: {
+                        DesktopApp: {
+                            SaveOwnedMediaBatch: async (items: Array<{ fileName: string; resourceId?: string; data?: string }>, token: string) => {
+                                calls.push({ items, token });
+                                return { saved: items.length, failed: 0, cancelled: false, directory: "/tmp/out" };
+                            },
+                        },
+                    },
+                },
+            },
+        });
+        expect(isWailsNativeShell()).toBe(true);
+        const outcome = await saveOwnedNativeMediaBatch([
+            { fileName: "../01:shot?.mp4", resourceId: "res-1" },
+            { fileName: "02_note.png", blob: new Blob(["abc"], { type: "image/png" }) },
+            { fileName: "03_empty.png" },
+        ], "dir-token-1");
+        expect(outcome).toEqual({
+            saved: 2,
+            failed: 1,
+            cancelled: false,
+            failures: [{ fileName: "03_empty.png", reason: "缺少可保存的本地内容" }],
+        });
+        expect(calls).toEqual([{
+            token: "dir-token-1",
+            items: [
+                { fileName: "01_shot.mp4", resourceId: "res-1" },
+                { fileName: "02_note.png", data: "YWJj" },
+            ],
+        }]);
+
+        window.go!.main!.DesktopApp!.SaveOwnedMediaBatch = async () => ({ saved: 0, failed: 0, cancelled: true });
+        expect(await saveOwnedNativeMediaBatch([{ fileName: "01_shot.mp4", resourceId: "res-1" }])).toEqual({
+            saved: 0,
+            failed: 0,
+            cancelled: true,
+        });
+    });
+
+    test("safe browser download allowlist blocks loopback, private LAN, and protected API URLs", async () => {
+        Object.assign(globalThis, { window: { location: { protocol: "http:" } } });
+        expect(isSafeDirectBrowserDownloadUrl("blob:http://127.0.0.1:3000/abc")).toBe(true);
+        expect(isSafeDirectBrowserDownloadUrl("data:image/png;base64,AA==")).toBe(true);
+        expect(isSafeDirectBrowserDownloadUrl("https://cdn.example.com/a.mp4")).toBe(true);
+        expect(isSafeDirectBrowserDownloadUrl("http://127.0.0.1:54321/raw.mp4")).toBe(false);
+        expect(isSafeDirectBrowserDownloadUrl("http://127.0.0.2:8080/raw.mp4")).toBe(false);
+        expect(isSafeDirectBrowserDownloadUrl("http://0.0.0.0:8080/raw.mp4")).toBe(false);
+        expect(isSafeDirectBrowserDownloadUrl("http://localhost.:8080/raw.mp4")).toBe(false);
+        expect(isSafeDirectBrowserDownloadUrl("http://[::ffff:127.0.0.1]:8080/raw.mp4")).toBe(false);
+        expect(isSafeDirectBrowserDownloadUrl("http://192.168.1.20/raw.mp4")).toBe(false);
+        expect(isSafeDirectBrowserDownloadUrl("/\\127.0.0.1:8080/raw.mp4")).toBe(false);
+        expect(isSafeDirectBrowserDownloadUrl("/\t/127.0.0.1:8080/raw.mp4")).toBe(false);
+        expect(isSafeDirectBrowserDownloadUrl("/api/resources/res-1/file")).toBe(false);
+
+        const loaded: string[] = [];
+        await downloadBrowserMediaSafely({
+            fileName: "clip.mp4",
+            browserUrl: "http://127.0.0.1:54321/api/resources/res-auth/file",
+            loadResourceBlob: async (storageKey) => {
+                loaded.push(storageKey);
+                return new Blob(["mp4"], { type: "video/mp4" });
+            },
+        });
+        expect(loaded).toEqual(["resource:res-auth"]);
+        expect(saveAsCalls).toHaveLength(1);
+        expect(saveAsCalls[0]?.[0]).toBeInstanceOf(Blob);
+
+        await expect(
+            downloadBrowserMediaSafely({ fileName: "bad.mp4", browserUrl: "http://0.0.0.0:8080/raw.mp4" }),
+        ).rejects.toThrow("当前链接无法直接下载");
     });
 });

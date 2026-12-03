@@ -218,8 +218,11 @@ func ResolveImageCapability(repo *repository.Repository, readLocalConfig func() 
 		if err != nil {
 			return err
 		}
+		input.Config.ImageCapabilitiesVersion = nil
+		input.Config.CapabilityConfig = nil
+		input.ImageCapability = nil
 		for _, item := range modelcatalog.ParseLocalChannelModels(body) {
-			if item.ChannelID != "beeftv" || item.Model != input.Config.Model || item.ImageCapabilitiesVersion == nil || strings.TrimSpace(*item.ImageCapabilitiesVersion) == "" {
+			if item.ChannelID != "beeftv" || !item.Enabled || item.Model != input.Config.Model || item.ImageCapabilitiesVersion == nil || strings.TrimSpace(*item.ImageCapabilitiesVersion) == "" {
 				continue
 			}
 			raw, err := json.Marshal(item.CapabilityConfig)
@@ -490,18 +493,6 @@ func AllowedSystemModelKey(value, sku, authorizedUpstream string) bool {
 	return value == "" || value == sku || (authorizedUpstream != "" && value == authorizedUpstream)
 }
 
-func TaskMediaFromProvider(media Media) modelcatalog.MediaRef {
-	return taskMediaFromProvider(media)
-}
-
-func TaskMediaListFromProvider(items []Media) []modelcatalog.MediaRef {
-	return taskMediaListFromProvider(items)
-}
-
 func TaskInputFromCanvas(input Input) modelcatalog.TaskInput {
 	return taskInputFromCanvas(input)
-}
-
-func ApplyTaskConfigToCanvas(input *Input, task modelcatalog.TaskInput) {
-	applyTaskConfigToCanvas(input, task)
 }

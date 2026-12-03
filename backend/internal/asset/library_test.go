@@ -392,6 +392,48 @@ func TestPersistPreparedAssetsRejectsResourceSwapAfterCanvasReference(t *testing
 	}
 }
 
+func TestGuardCanvasReferencesProtectsImageHistoryOnlyAsset(t *testing.T) {
+	lib, db := newLibraryFixture(t)
+	now := time.Now().UTC()
+	for _, id := range []string{"res-v1", "res-v2", "res-other"} {
+		res := model.Resource{ID: id, UserID: "owner", Kind: "image", Status: model.ResourceStatusReady, Provider: "local", ObjectKey: id + ".png", CreatedAt: now, UpdatedAt: now}
+		if err := db.Create(&res).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	v1Raw := mustLibraryResourceAssetJSON(t, "asset-v1", "res-v1")
+	v2Raw := mustLibraryResourceAssetJSON(t, "asset-v2", "res-v2")
+	swapRaw := mustLibraryResourceAssetJSON(t, "asset-v1", "res-other")
+	if _, err := lib.UpsertUserAsset("owner", v1Raw); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lib.UpsertUserAsset("owner", v2Raw); err != nil {
+		t.Fatal(err)
+	}
+	v2Item, err := AssetFromJSON("owner", v2Raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	swapItem, err := AssetFromJSON("owner", swapRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	canvas := model.CanvasProject{
+		ID: "canvas-history", UserID: "owner", Title: "画布抽卡历史", Revision: 1,
+		PayloadJSON: `{"nodes":[{"id":"node-1","type":"image","metadata":{"assetId":"asset-v2","storageKey":"resource:res-v2","imageHistory":[{"id":"task-1:0","assetId":"asset-v1","storageKey":"resource:res-v1"},{"id":"task-2:0","storageKey":"resource:res-v2"}]}}]}`,
+		CreatedAt:   now, UpdatedAt: now,
+	}
+	if err := db.Create(&canvas).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := lib.GuardCanvasReferences("owner", swapItem); err == nil || !strings.Contains(err.Error(), "不能替换为其他资源") {
+		t.Fatalf("expected history asset resource swap rejection, got %v", err)
+	}
+	if err := lib.GuardReplacementCanvasReferences("owner", []model.Asset{v2Item}); err == nil || !strings.Contains(err.Error(), "不能从素材库移除") {
+		t.Fatalf("expected replacement dropping history-only asset to fail, got %v", err)
+	}
+}
+
 func mustLibraryAssetJSON(t *testing.T, id string) json.RawMessage {
 	t.Helper()
 	raw, err := json.Marshal(testLibraryAssetPayload("image", map[string]any{"id": id}))
@@ -462,5 +504,125 @@ func TestUserAssetsPageAppliesGeneratedFilterAndSidebarCounts(t *testing.T) {
 	}
 	if page.GeneratedKindCounts["image"] != 1 || page.GeneratedKindCounts["audio"] != 1 {
 		t.Fatalf("generated kind counts = %#v", page.GeneratedKindCounts)
+	}
+}
+
+func TestUserAssetsPageAppliesPersonalFilterAndSidebarCounts(t *testing.T) {
+	lib, db := newLibraryFixture(t)
+	now := time.Now().UTC()
+	for _, asset := range []model.Asset{
+		{ID: "hist-1", UserID: "owner", Kind: "image", Category: model.AssetCategoryMaterial, Status: model.AssetVersionStatusConfirmed, Title: "历史图", PayloadJSON: `{"id":"hist-1","kind":"image","title":"历史图","coverUrl":"","tags":[],"source":"生成任务","metadata":{"projectName":"历史项目"},"data":{"dataUrl":"https://example.com/a.png","width":1,"height":1,"bytes":1,"mimeType":"image/png"}}`, CreatedAt: now, UpdatedAt: now.Add(2 * time.Second)},
+		{ID: "saved-1", UserID: "owner", Kind: "image", Category: model.AssetCategoryMaterial, Status: model.AssetVersionStatusConfirmed, Title: "已入库图", PayloadJSON: `{"id":"saved-1","kind":"image","title":"已入库图","coverUrl":"","tags":[],"source":"生成任务","metadata":{"savedToLibrary":true,"projectName":"正式项目"},"data":{"dataUrl":"https://example.com/a.png","width":1,"height":1,"bytes":1,"mimeType":"image/png"}}`, CreatedAt: now, UpdatedAt: now.Add(time.Second)},
+		{ID: "plain-1", UserID: "owner", Kind: "video", Category: model.AssetCategoryMaterial, Status: model.AssetVersionStatusConfirmed, Title: "本地视频", PayloadJSON: `{"id":"plain-1","kind":"video","title":"本地视频","coverUrl":"","tags":[],"data":{"url":"https://example.com/a.mp4","bytes":1,"mimeType":"video/mp4"}}`, CreatedAt: now, UpdatedAt: now},
+	} {
+		if err := db.Create(&asset).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	page, err := lib.UserAssetsPage("owner", 1, 40, UserAssetPageFilter{Status: "active", Personal: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page.Total != 2 || len(page.Assets) != 2 || page.GeneratedTotal != 2 || page.RecentTotal != 2 || page.HasMore {
+		t.Fatalf("personal page = %#v", page)
+	}
+	if page.KindCounts["image"] != 1 || page.KindCounts["video"] != 1 || page.ProjectCounts["历史项目"] != 0 || page.ProjectCounts["正式项目"] != 1 || page.ProjectCounts["未关联项目"] != 1 {
+		t.Fatalf("personal facets = kinds %#v projects %#v", page.KindCounts, page.ProjectCounts)
+	}
+}
+
+func TestUpsertUserAssetSkipsCanvasScanOnMetadataEditAndScansOnceOnResourceSwap(t *testing.T) {
+	lib, db := newLibraryFixture(t)
+	now := time.Now().UTC()
+	for _, id := range []string{"res-keep", "res-swap"} {
+		res := model.Resource{ID: id, UserID: "owner", Kind: "image", Status: model.ResourceStatusReady, Provider: "local", ObjectKey: id + ".png", CreatedAt: now, UpdatedAt: now}
+		if err := db.Create(&res).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	initialRaw := json.RawMessage(`{"id":"asset-meta","kind":"image","title":"旧标题","coverUrl":"","tags":["a"],"data":{"storageKey":"resource:res-keep","dataUrl":"/api/resources/res-keep/file","width":1,"height":1,"bytes":1,"mimeType":"image/png"}}`)
+	if _, err := lib.UpsertUserAsset("owner", initialRaw); err != nil {
+		t.Fatal(err)
+	}
+	canvas := model.CanvasProject{
+		ID: "canvas-ref", UserID: "owner", Title: "引用画布", Revision: 1,
+		PayloadJSON: `{"nodes":[{"id":"n1","type":"image","metadata":{"assetId":"asset-meta","storageKey":"resource:res-keep"}}]}`,
+		CreatedAt:   now, UpdatedAt: now,
+	}
+	if err := db.Create(&canvas).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	canvasSelects := 0
+	if err := db.Callback().Query().After("gorm:query").Register("test:count_canvas_selects", func(tx *gorm.DB) {
+		if tx.Statement != nil && tx.Statement.Table == "canvas_projects" {
+			canvasSelects++
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Metadata-only edit (title/tags changed, resource untouched) does zero canvas scans.
+	renamedRaw := json.RawMessage(`{"id":"asset-meta","kind":"image","title":"新标题","coverUrl":"","tags":["a","b"],"data":{"storageKey":"resource:res-keep","dataUrl":"/api/resources/res-keep/file","width":1,"height":1,"bytes":1,"mimeType":"image/png"}}`)
+	if _, err := lib.UpsertUserAsset("owner", renamedRaw); err != nil {
+		t.Fatalf("metadata-only UpsertUserAsset() error = %v", err)
+	}
+	if canvasSelects != 0 {
+		t.Fatalf("metadata-only asset update scanned canvas_projects %d times, want 0", canvasSelects)
+	}
+
+	// 2. Resource swap still rejects and scans canvas_projects at most once (inside TX, not twice).
+	swappedRaw := json.RawMessage(`{"id":"asset-meta","kind":"image","title":"新标题","coverUrl":"","tags":["a","b"],"data":{"storageKey":"resource:res-swap","dataUrl":"/api/resources/res-swap/file","width":1,"height":1,"bytes":1,"mimeType":"image/png"}}`)
+	err := func() error {
+		_, upsertErr := lib.UpsertUserAsset("owner", swappedRaw)
+		return upsertErr
+	}()
+	if err == nil || !strings.Contains(err.Error(), "不能替换为其他资源") {
+		t.Fatalf("resource-swap UpsertUserAsset() error = %v, want reference guard error", err)
+	}
+	if canvasSelects != 1 {
+		t.Fatalf("resource-swap asset update scanned canvas_projects %d times, want 1", canvasSelects)
+	}
+}
+
+func TestGuardCanvasReferencesProtectsQuotedAndBackslashAssetID(t *testing.T) {
+	lib, db := newLibraryFixture(t)
+	now := time.Now().UTC()
+	for _, id := range []string{"res-esc-old", "res-esc-new"} {
+		res := model.Resource{ID: id, UserID: "owner", Kind: "image", Status: model.ResourceStatusReady, Provider: "local", ObjectKey: id + ".png", CreatedAt: now, UpdatedAt: now}
+		if err := db.Create(&res).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	escapedID := `asset"quote\slash`
+	oldRaw := mustLibraryResourceAssetJSON(t, escapedID, "res-esc-old")
+	newRaw := mustLibraryResourceAssetJSON(t, escapedID, "res-esc-new")
+	if _, err := lib.UpsertUserAsset("owner", oldRaw); err != nil {
+		t.Fatal(err)
+	}
+	canvasPayload, err := json.Marshal(map[string]any{
+		"nodes": []map[string]any{
+			{
+				"id":   "node-1",
+				"type": "image",
+				"metadata": map[string]any{
+					"assetId":    escapedID,
+					"storageKey": "resource:res-esc-old",
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	canvas := model.CanvasProject{
+		ID: "canvas-escaped", UserID: "owner", Title: "特殊ID画布", Revision: 1,
+		PayloadJSON: string(canvasPayload), CreatedAt: now, UpdatedAt: now,
+	}
+	if err := db.Create(&canvas).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lib.UpsertUserAsset("owner", newRaw); err == nil || !strings.Contains(err.Error(), "不能替换为其他资源") {
+		t.Fatalf("expected quote/backslash asset ID resource swap to be rejected, got %v", err)
 	}
 }

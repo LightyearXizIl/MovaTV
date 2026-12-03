@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { canvasThemes } from "../src/lib/canvas-theme";
 import { ConnectedReferenceShelf, VideoReferenceModeSwitch } from "../src/components/canvas/canvas-node-reference-shelf";
-import { findPromptFirstFrameNodeId, resolveVideoReferenceCapabilities, resolveVideoReferenceModeState, stripPromptFirstFrameClauses, togglePromptFirstFrameMention } from "../src/lib/canvas/video-reference-mode";
+import { findPromptFirstFrameNodeId, resolveVideoReferenceCapabilities, resolveVideoReferenceModeState, stripPromptFirstFrameClauses } from "../src/lib/canvas/video-reference-mode";
 import { managedVideoCatalogItem } from "./managed-video-fixture";
 import type { CanvasResourceReference } from "../src/lib/canvas/canvas-resource-references";
 
@@ -44,6 +44,13 @@ describe("resolveVideoReferenceModeState", () => {
         expect(switchedToAll.canSelectFrames).toBe(true);
         expect(switchedToAll.startFrameNodeId).toBeUndefined();
         expect(switchedToAll.endFrameNodeId).toBeUndefined();
+
+        const refs = makeImageRefs(2);
+        expect(resolveVideoReferenceModeState({ references: refs, preferredMode: "all" }).mode).toBe("all");
+        expect(resolveVideoReferenceModeState({ references: refs, preferredMode: "frames" }).startFrameNodeId).toBe("img-1");
+        expect(resolveVideoReferenceModeState({
+            references: refs, preferredMode: "all", metadata: { videoEditOperation: "image_to_video" },
+        }).mode).toBe("frames");
     });
 
     test("3 张及以上参考图或包含视频/音频时自动锁定全能参考并给出禁用原因", () => {
@@ -88,7 +95,7 @@ describe("resolveVideoReferenceModeState", () => {
             ),
         ).toBe("");
 
-        // 万相 3.0 / Kling v3 / H3 Max Turbo / 带版本号 H3 等统一驱动首尾帧、全能参考与中间帧开关
+        // 万相 3.0 / Kling v3 / H3 Max Turbo / 声明式能力目录统一驱动首尾帧、全能参考、中间帧、参考顺序与高级参数开关
         const wanCaps = resolveVideoReferenceCapabilities("beeftv::wan3.0-video", managedVideoCatalogItem("wan3.0-video").videoCapabilities, true);
         expect(wanCaps).toEqual({
             maxFrameImages: 2,
@@ -97,6 +104,11 @@ describe("resolveVideoReferenceModeState", () => {
             maxFrameAudios: 0,
             middleFrameSupport: "unsupported",
             middleFrameSupported: false,
+            referenceOrderSupport: "unsupported",
+            referenceOrderSupported: false,
+            controlsSupport: "unsupported",
+            controlsSupported: false,
+            preferReferenceMode: false,
         });
         const wanWithAudioState = resolveVideoReferenceModeState({
             metadata: { videoEditOperation: "image_to_video", videoStartFrameNodeId: "img-1" },
@@ -117,6 +129,11 @@ describe("resolveVideoReferenceModeState", () => {
             maxFrameAudios: 0,
             middleFrameSupport: "unsupported",
             middleFrameSupported: false,
+            referenceOrderSupport: "unsupported",
+            referenceOrderSupported: false,
+            controlsSupport: "unsupported",
+            controlsSupported: false,
+            preferReferenceMode: false,
         });
 
         const h3TurboCaps = resolveVideoReferenceCapabilities("beeftv::minimax-h3-max-turbo", managedVideoCatalogItem("minimax-h3-max-turbo").videoCapabilities, true);
@@ -127,52 +144,106 @@ describe("resolveVideoReferenceModeState", () => {
             maxFrameAudios: 1,
             middleFrameSupport: "unsupported",
             middleFrameSupported: false,
+            referenceOrderSupport: "supported",
+            referenceOrderSupported: true,
+            controlsSupport: "supported",
+            controlsSupported: true,
+            preferReferenceMode: false,
         });
 
-        // 真实线上目录 minimax-h3（省略 operationReferences）保留首尾帧最多 1 段音频，2 段音频升为全能参考
-        const h3LiveCaps = resolveVideoReferenceCapabilities("beeftv::minimax-h3", managedVideoCatalogItem("minimax-h3").videoCapabilities, true);
-        expect(h3LiveCaps).toEqual({
+        // 声明式 operationReferences（含任意不透明模型名）保留首尾帧最多 1 段音频，2 段音频升为全能参考；preferReferenceMode 让未标帧图片默认全能参考
+        const declaredMultiAudioCaps = resolveVideoReferenceCapabilities(
+            "beeftv::opaque-omni-video",
+            {
+                ...managedVideoCatalogItem("minimax-h3").videoCapabilities!,
+                operationReferences: { image_to_video: { maxImages: 2, maxVideos: 0, maxAudios: 1 } },
+                preferReferenceMode: true,
+                controls: { seed: true, promptExpansionModes: ["balanced", "quality", "fast", "disabled"] },
+            },
+            true,
+        );
+        expect(declaredMultiAudioCaps).toEqual({
             maxFrameImages: 2,
             endFrameSupported: true,
             referenceVideoSupported: true,
             maxFrameAudios: 1,
             middleFrameSupport: "unsupported",
             middleFrameSupported: false,
+            referenceOrderSupport: "unsupported",
+            referenceOrderSupported: false,
+            controlsSupport: "supported",
+            controlsSupported: true,
+            preferReferenceMode: true,
         });
-        const h3OneAudioState = resolveVideoReferenceModeState({
+        const oneAudioExplicitFrameState = resolveVideoReferenceModeState({
+            metadata: { videoEditOperation: "image_to_video" },
             references: [...makeImageRefs(1), { nodeId: "aud-1", kind: "audio", label: "音频1", title: "对白", active: true }],
-            h3Model: true,
-            ...h3LiveCaps,
+            ...declaredMultiAudioCaps,
         });
-        expect(h3OneAudioState.mode).toBe("frames");
-        expect(h3OneAudioState.canSelectFrames).toBe(true);
-        const h3TwoAudioState = resolveVideoReferenceModeState({
+        expect(oneAudioExplicitFrameState.mode).toBe("frames");
+        expect(oneAudioExplicitFrameState.canSelectFrames).toBe(true);
+        const untaggedPreferRefState = resolveVideoReferenceModeState({
+            references: makeImageRefs(1),
+            ...declaredMultiAudioCaps,
+        });
+        expect(untaggedPreferRefState.mode).toBe("all");
+        const twoAudioState = resolveVideoReferenceModeState({
+            metadata: { videoEditOperation: "image_to_video" },
             references: [
                 ...makeImageRefs(1),
                 { nodeId: "aud-1", kind: "audio", label: "音频1", title: "对白", active: true },
                 { nodeId: "aud-2", kind: "audio", label: "音频2", title: "环境音", active: true },
             ],
-            h3Model: true,
-            ...h3LiveCaps,
+            ...declaredMultiAudioCaps,
         });
-        expect(h3TwoAudioState.mode).toBe("all");
-        expect(h3TwoAudioState.canSelectFrames).toBe(false);
+        expect(twoAudioState.mode).toBe("all");
+        expect(twoAudioState.canSelectFrames).toBe(false);
 
-        // 真实线上目录 minimax-h3-max（省略 middleFrame）从契约补齐中间帧支持；显式 middleFrame: false 强制关闭
-        const h3MaxLiveCaps = resolveVideoReferenceCapabilities("beeftv::minimax-h3-max", managedVideoCatalogItem("minimax-h3-max").videoCapabilities, true);
-        expect(h3MaxLiveCaps.middleFrameSupport).toBe("supported");
-        expect(h3MaxLiveCaps.middleFrameSupported).toBe(true);
+        // 显式 middleFrame / referenceOrder / controls 完全由 videoCapabilities 决定，不按模型名猜
+        const opaqueMidCaps = resolveVideoReferenceCapabilities(
+            "beeftv::opaque-mid-video",
+            {
+                ...managedVideoCatalogItem("minimax-h3-max").videoCapabilities!,
+                middleFrame: true,
+                referenceOrder: true,
+                controls: { seed: true },
+            },
+            true,
+        );
+        expect(opaqueMidCaps.middleFrameSupport).toBe("supported");
+        expect(opaqueMidCaps.middleFrameSupported).toBe(true);
+        expect(opaqueMidCaps.referenceOrderSupport).toBe("supported");
+        expect(opaqueMidCaps.referenceOrderSupported).toBe(true);
+        expect(opaqueMidCaps.controlsSupport).toBe("supported");
+        expect(opaqueMidCaps.controlsSupported).toBe(true);
+        const h3MaxOmittedMidCaps = resolveVideoReferenceCapabilities(
+            "beeftv::minimax-h3-max",
+            { ...managedVideoCatalogItem("minimax-h3-max").videoCapabilities!, middleFrame: undefined, referenceOrder: undefined, controls: undefined },
+            true,
+        );
+        expect(h3MaxOmittedMidCaps.middleFrameSupport).toBe("opaque");
+        expect(h3MaxOmittedMidCaps.middleFrameSupported).toBe(false);
+        expect(h3MaxOmittedMidCaps.referenceOrderSupport).toBe("opaque");
+        expect(h3MaxOmittedMidCaps.referenceOrderSupported).toBe(false);
+        expect(h3MaxOmittedMidCaps.controlsSupport).toBe("opaque");
+        expect(h3MaxOmittedMidCaps.controlsSupported).toBe(false);
         const h3MaxExplicitOffCaps = resolveVideoReferenceCapabilities(
             "beeftv::minimax-h3-max",
-            { ...managedVideoCatalogItem("minimax-h3-max").videoCapabilities!, middleFrame: false },
+            { ...managedVideoCatalogItem("minimax-h3-max").videoCapabilities!, middleFrame: false, referenceOrder: false, controls: {} },
             true,
         );
         expect(h3MaxExplicitOffCaps.middleFrameSupport).toBe("unsupported");
         expect(h3MaxExplicitOffCaps.middleFrameSupported).toBe(false);
+        expect(h3MaxExplicitOffCaps.referenceOrderSupport).toBe("unsupported");
+        expect(h3MaxExplicitOffCaps.controlsSupport).toBe("unsupported");
 
-        // 自定义/BYOK 渠道同名模型不套用 BeefTV 渠道契约
-        const customH3MaxCaps = resolveVideoReferenceCapabilities("custom::minimax-h3-max", managedVideoCatalogItem("minimax-h3").videoCapabilities, true);
-        expect(customH3MaxCaps.middleFrameSupport).toBe("unsupported");
+        // 自定义/BYOK 渠道同名模型不套用 BeefTV 渠道契约；省略标志保持 opaque 且不展示不支持的控件
+        const customH3MaxCaps = resolveVideoReferenceCapabilities(
+            "custom::minimax-h3-max",
+            { ...managedVideoCatalogItem("minimax-h3").videoCapabilities!, middleFrame: undefined, operationReferences: undefined },
+            true,
+        );
+        expect(customH3MaxCaps.middleFrameSupport).toBe("opaque");
         expect(customH3MaxCaps.middleFrameSupported).toBe(false);
         expect(customH3MaxCaps.maxFrameAudios).toBe(0);
         const customKlingCaps = resolveVideoReferenceCapabilities(
@@ -203,27 +274,29 @@ describe("resolveVideoReferenceModeState", () => {
     });
 });
 
-describe("togglePromptFirstFrameMention", () => {
-    test("在全能参考模式下切换 @[node:id] 作为首帧，支持清理开头或句中旧子句", () => {
+describe("stripPromptFirstFrameClauses", () => {
+    test("识别并清理历史提示词开头或句中遗留的「作为首帧」子句", () => {
         const refs = makeImageRefs(5);
-        const initialPrompt = "镜头推进，树藤疯狂生长";
-
-        const withImg5 = togglePromptFirstFrameMention(initialPrompt, { nodeId: "img-5", token: "@[node:img-5]" }, refs);
-        expect(withImg5).toBe("@[node:img-5] 作为首帧，镜头推进，树藤疯狂生长");
+        const withImg5 = "@[node:img-5] 作为首帧，镜头推进，树藤疯狂生长";
         expect(findPromptFirstFrameNodeId(withImg5, refs)).toBe("img-5");
-
-        const switchedToImg2 = togglePromptFirstFrameMention(withImg5, { nodeId: "img-2", token: "@[node:img-2]" }, refs);
-        expect(switchedToImg2).toBe("@[node:img-2] 作为首帧，镜头推进，树藤疯狂生长");
-        expect(findPromptFirstFrameNodeId(switchedToImg2, refs)).toBe("img-2");
-
-        const toggledOff = togglePromptFirstFrameMention(switchedToImg2, { nodeId: "img-2", token: "@[node:img-2]" }, refs);
-        expect(toggledOff).toBe("镜头推进，树藤疯狂生长");
-        expect(findPromptFirstFrameNodeId(toggledOff, refs)).toBeUndefined();
+        expect(stripPromptFirstFrameClauses(withImg5)).toBe("镜头推进，树藤疯狂生长");
 
         const midSentencePrompt = "镜头推进，@[node:img-1] 作为首帧，树藤疯狂生长";
         expect(findPromptFirstFrameNodeId(midSentencePrompt, refs)).toBe("img-1");
-        expect(togglePromptFirstFrameMention(midSentencePrompt, { nodeId: "img-1", token: "@[node:img-1]" }, refs)).toBe("镜头推进，树藤疯狂生长");
-        expect(stripPromptFirstFrameClauses(withImg5)).toBe("镜头推进，树藤疯狂生长");
+        expect(stripPromptFirstFrameClauses(midSentencePrompt)).toBe("镜头推进，树藤疯狂生长");
+
+        const withAlias = "@iMaGe1 作为首帧，镜头推进";
+        expect(findPromptFirstFrameNodeId(withAlias, refs)).toBe("img-1");
+        expect(stripPromptFirstFrameClauses(withAlias)).toBe("镜头推进");
+
+        const withShortZhAlias = "镜头推进，@图2 作为首帧，保持构图";
+        expect(findPromptFirstFrameNodeId(withShortZhAlias, refs)).toBe("img-2");
+        expect(stripPromptFirstFrameClauses(withShortZhAlias)).toBe("镜头推进，保持构图");
+
+        const multilineLeading = "\n@iMaGe1 作为首帧\n镜头推进";
+        expect(stripPromptFirstFrameClauses(multilineLeading)).toBe("镜头推进");
+        const midNewline = "景别切换\n@iMaGe1 作为首帧\n镜头推进";
+        expect(stripPromptFirstFrameClauses(midNewline)).toBe("景别切换\n镜头推进");
     });
 });
 
@@ -326,6 +399,25 @@ describe("buildVideoGenerationMetadata default frame roles", () => {
         const { mergeFetchedChannelModelProfiles } = await import("../src/lib/channel-model-catalog");
         const { createModelChannel, defaultConfig, normalizeConfigSnapshot } = await import("../src/stores/use-config-store");
         const { defaultModelCapabilityConfig } = await import("../src/lib/model-capabilities");
+        const declaredBaseCapItem = {
+            ...managedVideoCatalogItem("minimax-h3"),
+            id: "opaque-controls-no-order",
+            videoCapabilities: {
+                ...managedVideoCatalogItem("minimax-h3").videoCapabilities!,
+                referenceOrder: false,
+                controls: { seed: true, promptExpansionModes: ["balanced", "fast", "disabled"] as const },
+            },
+        };
+        const declaredFullCapItem = {
+            ...managedVideoCatalogItem("minimax-h3"),
+            id: "opaque-full-controls",
+            videoCapabilities: {
+                ...managedVideoCatalogItem("minimax-h3").videoCapabilities!,
+                middleFrame: true,
+                referenceOrder: true,
+                controls: { seed: true, promptExpansionModes: ["balanced", "quality", "disabled"] as const },
+            },
+        };
         const beeftvChannel = createModelChannel({
             id: "beeftv",
             name: "BeefTV",
@@ -333,11 +425,12 @@ describe("buildVideoGenerationMetadata default frame roles", () => {
             pinned: true,
             credentialRef: "beeftv",
             baseUrl: "https://beeftv.app/v1",
-            models: ["wan3.0-video", "minimax-h3-max"],
+            models: ["wan3.0-video", "opaque-controls-no-order", "opaque-full-controls"],
         });
         beeftvChannel.modelProfiles = mergeFetchedChannelModelProfiles(beeftvChannel, [
             managedVideoCatalogItem("wan3.0-video"),
-            managedVideoCatalogItem("minimax-h3-max"),
+            declaredBaseCapItem,
+            declaredFullCapItem,
         ]);
         const declaredWanConfig = normalizeConfigSnapshot({
             config: { ...defaultConfig, channels: [beeftvChannel], model: "beeftv::wan3.0-video", videoModel: "beeftv::wan3.0-video" },
@@ -366,6 +459,70 @@ describe("buildVideoGenerationMetadata default frame roles", () => {
         expect(switchedFromH3Meta.videoStartFrameNodeId).toBe("img-1");
         expect(switchedFromH3Meta.videoMiddleFrameNodeId).toBeUndefined();
         expect(switchedFromH3Meta.videoMiddleFrameTime).toBeUndefined();
+
+        const switchedFromH3OrderMeta = buildVideoGenerationMetadata(
+            {
+                id: "vid-wan-from-h3-order",
+                type: CanvasNodeType.Video,
+                title: "Video",
+                position: { x: 0, y: 100 },
+                width: 100,
+                height: 100,
+                metadata: {
+                    model: "beeftv::wan3.0-video",
+                    videoEditOperation: "reference_to_video",
+                    videoReferenceOrder: ["img-2", "img-1"],
+                    videoH3Options: { seed: 9 },
+                },
+            },
+            { referenceImages: twoImageNodes, referenceVideos: [], referenceAudios: [] },
+            declaredWanConfig,
+        );
+        expect(switchedFromH3OrderMeta.videoEditOperation).toBe("reference_to_video");
+        expect(switchedFromH3OrderMeta.videoReferenceOrder).toBeUndefined();
+        expect(switchedFromH3OrderMeta.videoH3Options).toBeUndefined();
+
+        const controlsNoOrderMeta = buildVideoGenerationMetadata(
+            {
+                id: "vid-controls-no-order",
+                type: CanvasNodeType.Video,
+                title: "Video",
+                position: { x: 0, y: 100 },
+                width: 100,
+                height: 100,
+                metadata: {
+                    model: "beeftv::opaque-controls-no-order",
+                    videoEditOperation: "reference_to_video",
+                    videoReferenceOrder: ["img-2", "img-1"],
+                    videoH3Options: { seed: 5 },
+                },
+            },
+            { referenceImages: twoImageNodes, referenceVideos: [], referenceAudios: [] },
+            { ...declaredWanConfig, model: "beeftv::opaque-controls-no-order", videoModel: "beeftv::opaque-controls-no-order" },
+        );
+        expect(controlsNoOrderMeta.videoReferenceOrder).toBeUndefined();
+        expect(controlsNoOrderMeta.videoH3Options).toEqual({ seed: 5 });
+
+        const fullControlsOrderMeta = buildVideoGenerationMetadata(
+            {
+                id: "vid-full-order",
+                type: CanvasNodeType.Video,
+                title: "Video",
+                position: { x: 0, y: 100 },
+                width: 100,
+                height: 100,
+                metadata: {
+                    model: "beeftv::opaque-full-controls",
+                    videoEditOperation: "reference_to_video",
+                    videoReferenceOrder: ["img-2", "img-1"],
+                    videoH3Options: { seed: 7 },
+                },
+            },
+            { referenceImages: twoImageNodes, referenceVideos: [], referenceAudios: [] },
+            { ...declaredWanConfig, model: "beeftv::opaque-full-controls", videoModel: "beeftv::opaque-full-controls" },
+        );
+        expect(fullControlsOrderMeta.videoReferenceOrder).toEqual(["img-2", "img-1"]);
+        expect(fullControlsOrderMeta.videoH3Options).toEqual({ seed: 7 });
 
         const partialConfigMeta = buildVideoGenerationMetadata(
             {
@@ -425,7 +582,7 @@ describe("buildVideoGenerationMetadata default frame roles", () => {
 });
 
 describe("VideoReferenceModeSwitch & ConnectedReferenceShelf UI", () => {
-    test("首尾帧模式渲染 [首尾帧 | 全能参考] 切换器、缩略图首帧/尾帧角标与 ⇄ 互换按钮", () => {
+    test("首尾帧模式渲染 [全能参考 | 首尾帧] 切换器、缩略图首帧/尾帧角标与 ⇄ 互换按钮", () => {
         const refs = makeImageRefs(2);
         const state = resolveVideoReferenceModeState({ references: refs });
         const switchHtml = renderToStaticMarkup(
@@ -433,6 +590,7 @@ describe("VideoReferenceModeSwitch & ConnectedReferenceShelf UI", () => {
         );
         expect(switchHtml).toContain("首尾帧");
         expect(switchHtml).toContain("全能参考");
+        expect(switchHtml.indexOf("全能参考模式")).toBeLessThan(switchHtml.indexOf("首尾帧模式"));
 
         const shelfHtml = renderToStaticMarkup(
             <ConnectedReferenceShelf
@@ -448,21 +606,64 @@ describe("VideoReferenceModeSwitch & ConnectedReferenceShelf UI", () => {
         expect(shelfHtml).toContain("互换首尾帧");
     });
 
-    test("全能参考模式在图片缩略图上渲染提示词首帧快捷按钮", () => {
-        const refs = makeImageRefs(5);
-        const prompt = "@[node:img-5] 作为首帧，镜头推进";
-        const state = resolveVideoReferenceModeState({ references: refs, prompt });
-        const shelfHtml = renderToStaticMarkup(
+    test("单张参考图已为首帧时角标锁定不可翻转，历史尾帧状态仍可点击恢复首帧", () => {
+        const refs = makeImageRefs(1);
+        const startState = resolveVideoReferenceModeState({ references: refs });
+        const startHtml = renderToStaticMarkup(
             <ConnectedReferenceShelf
                 references={refs}
                 theme={canvasThemes.dark}
-                videoModeState={state}
+                videoModeState={startState}
                 onInsert={() => {}}
-                onTogglePromptFirstFrame={() => {}}
+                onVideoMetadataChange={() => {}}
             />,
         );
-        expect(shelfHtml).toContain("将 图片4 写入提示词首帧");
-        expect(shelfHtml).toContain("取消 图片5 提示词首帧");
-        expect(state.promptFirstFrameNodeId).toBe("img-5");
+        expect(startHtml).toContain('data-reference-frame-role="first_frame"');
+        expect(startHtml).toContain("cursor-default");
+        expect(startHtml).not.toContain("切换为尾帧");
+
+        const legacyEndState = resolveVideoReferenceModeState({
+            references: refs,
+            metadata: { videoEndFrameNodeId: "img-1" },
+        });
+        const endHtml = renderToStaticMarkup(
+            <ConnectedReferenceShelf
+                references={refs}
+                theme={canvasThemes.dark}
+                videoModeState={legacyEndState}
+                onInsert={() => {}}
+                onVideoMetadataChange={() => {}}
+            />,
+        );
+        expect(endHtml).toContain('data-reference-frame-role="last_frame"');
+        expect(endHtml).toContain("cursor-pointer");
+    });
+
+    test("全能参考模式不渲染误导性的首帧按钮，改为在自定义命名素材上展示固定槽位角标", () => {
+        const refs = makeImageRefs(5);
+        const unnamedRef: CanvasResourceReference = {
+            id: "img-6",
+            nodeId: "img-6",
+            kind: "image",
+            label: "图片6",
+            title: "图片6",
+            active: true,
+            previewUrl: "https://example.com/img-6.png",
+        };
+        const state = resolveVideoReferenceModeState({ references: [...refs, unnamedRef] });
+        const shelfHtml = renderToStaticMarkup(
+            <ConnectedReferenceShelf
+                references={[...refs, unnamedRef]}
+                theme={canvasThemes.dark}
+                videoModeState={state}
+                onInsert={() => {}}
+            />,
+        );
+        expect(shelfHtml).not.toContain("data-reference-omni-first-frame");
+        expect(shelfHtml).not.toContain("提示词首帧");
+        expect(shelfHtml).toContain('data-reference-slot-label="图片1"');
+        expect(shelfHtml).toContain('data-reference-slot-label="图片5"');
+        // 未自定义标题、displayName 已等于 图片6 的筹码不再重复渲染第二份槽位角标
+        expect(shelfHtml).not.toContain('data-reference-slot-label="图片6"');
     });
 });

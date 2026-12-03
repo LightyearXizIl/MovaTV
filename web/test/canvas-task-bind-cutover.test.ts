@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
-import { beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 
 import { bindBackendCanvasGenerationResult, CanvasBindFlushError, CanvasBindProjectionAdoptionError } from "@/services/canvas-generation-consumer";
 import { ApiError } from "@/services/api/request";
@@ -16,7 +16,6 @@ import { getClientDiagnosticEvents, recordDiagnosticEvent, setDiagnosticUserScop
 
 const generationSource = readFileSync(resolve(import.meta.dir, "../src/pages/canvas/use-canvas-generation.ts"), "utf8");
 const consumerSource = readFileSync(resolve(import.meta.dir, "../src/services/canvas-generation-consumer.ts"), "utf8");
-const syncSource = readFileSync(resolve(import.meta.dir, "../src/services/project-asset-sync.ts"), "utf8");
 
 const completeImageAsset = {
     id: "generation_abc",
@@ -137,24 +136,14 @@ describe("backend canvas bind cutover", () => {
         expect(consumerSource).toContain("runtime.persistDocument ?? persistCanvasDocument");
         expect(consumerSource).toContain("return adopt(project);");
     });
-
-    test("message consumers hydrate backend outputs instead of rematerializing", () => {
-        const start = syncSource.indexOf("export async function consumeGenerationTaskMessage");
-        const end = syncSource.indexOf("export function generationTaskMaterializedUrls", start);
-        const consume = syncSource.slice(start, end);
-        expect(consume).toContain("hasBackendDeliveredGenerationOutputs");
-        expect(consume).toContain("hydrateBackendGeneratedOutputs");
-        expect(consume).toContain("bindBackendConversationMessageResult");
-        expect(consume).not.toContain("uploadGeneratedAssetToConfiguredSources");
-    });
 });
 
 test("late bind after switching canvases never projects the old graph into the new canvas", async () => {
-    const oldNode = canvasNode("node-1", "旧画布", { taskId: "task-1" });
+    const oldNode = canvasNode("node-1", "旧画布", { taskId: "task-1", status: "loading" });
     const replacement = canvasNode("node-2", "当前画布", {});
     const server = canvasProject("canvas-1", [oldNode], 4);
     useCanvasStore.setState({ projects: [server] });
-    const nodesRef = { current: [replacement] };
+    const nodesRef = { current: [oldNode] };
     let current = true;
     let uiWrites = 0;
     await bindBackendCanvasGenerationResult({
@@ -164,6 +153,7 @@ test("late bind after switching canvases never projects the old graph into the n
             hydrateOutputs: async () => undefined, persistDocument: async () => undefined,
             bindOutput: async (input) => {
                 current = false;
+                nodesRef.current = [replacement];
                 return { op: "canvas.task.bind", opId: input.operationId, replayed: false, revision: 4,
                     result: { applied: true, bindingStatus: "bound", canvasId: "canvas-1", nodeId: oldNode.id, taskId: "task-1", canvas: server, revision: 4 } };
             },
@@ -172,6 +162,78 @@ test("late bind after switching canvases never projects the old graph into the n
     });
     expect(uiWrites).toBe(0);
     expect(nodesRef.current).toEqual([replacement]);
+});
+
+test("deleted live target node aborts before flush/bind and never resurrects if deleted mid-bind", async () => {
+    const server = canvasProject("canvas-1", [], 4);
+    useCanvasStore.setState({ projects: [server] });
+    let hydrateCalls = 0;
+    let persistCalls = 0;
+    let bindCalls = 0;
+    let caught: unknown;
+    try {
+        await bindBackendCanvasGenerationResult({
+            canvasId: "canvas-1",
+            nodeId: "node-1",
+            task: succeededTask(),
+            isCurrent: () => true,
+            nodesRef: { current: [] },
+            setNodes: () => { throw new Error("deleted node must not write live state"); },
+            runtime: {
+                hydrateOutputs: async () => { hydrateCalls++; },
+                persistDocument: async () => { persistCalls++; },
+                bindOutput: async () => {
+                    bindCalls++;
+                    throw new Error("deleted node must not call bindOutput");
+                },
+            },
+        });
+    } catch (error) {
+        caught = error;
+    }
+    expect(caught instanceof Error && caught.name === "AbortError").toBe(true);
+    expect(hydrateCalls).toBe(0);
+    expect(persistCalls).toBe(0);
+    expect(bindCalls).toBe(0);
+
+    const loadingNode = canvasNode("node-1", "生成中", { taskId: "task-1", status: "loading" });
+    const staleReceiptCanvas = canvasProject("canvas-1", [{ ...loadingNode, metadata: { ...loadingNode.metadata, status: "success", content: "/api/resources/res-1/file" } }], 5);
+    useCanvasStore.setState({ projects: [canvasProject("canvas-1", [loadingNode], 4)] });
+    const liveNodesRef = { current: [loadingNode] };
+    let uiWrites = 0;
+    await bindBackendCanvasGenerationResult({
+        canvasId: "canvas-1",
+        nodeId: "node-1",
+        task: succeededTask(),
+        isCurrent: () => true,
+        nodesRef: liveNodesRef,
+        setNodes: () => { uiWrites++; },
+        runtime: {
+            hydrateOutputs: async () => undefined,
+            persistDocument: async () => undefined,
+            bindOutput: async (input) => {
+                liveNodesRef.current = [];
+                return {
+                    op: "canvas.task.bind",
+                    opId: input.operationId,
+                    replayed: false,
+                    revision: 5,
+                    result: {
+                        applied: true,
+                        bindingStatus: "bound",
+                        canvasId: "canvas-1",
+                        nodeId: "node-1",
+                        taskId: "task-1",
+                        canvas: staleReceiptCanvas,
+                        revision: 5,
+                    },
+                };
+            },
+            adoptConfirmedProjection: async () => staleReceiptCanvas,
+        },
+    });
+    expect(uiWrites).toBe(0);
+    expect(liveNodesRef.current).toEqual([]);
 });
 
 describe("hydrateBackendGeneratedAsset", () => {
@@ -254,6 +316,12 @@ function bindReceipt(project: CanvasProject, nodeId: string, extra: Partial<Canv
 describe("bindBackendCanvasGenerationResult", () => {
     beforeEach(() => {
         useCanvasStore.setState({ projects: [] });
+        useAssetStore.setState({ assets: [] });
+    });
+
+    afterEach(() => {
+        useCanvasStore.setState({ projects: [] });
+        useAssetStore.setState({ assets: [] });
     });
 
     test("flushes drafts then overlays generation fields without replacing title or sibling drafts", async () => {
@@ -807,299 +875,5 @@ describe("bindBackendCanvasGenerationResult", () => {
         });
         expect(nodesRef.current.find((item) => item.id === "node-remote")?.title).toBe("别人刚加的镜头");
         expect(useCanvasStore.getState().projects[0]?.nodes.find((item) => item.id === "node-remote")?.metadata?.prompt).toBe("远程编辑");
-    });
-
-    test("self-heals unbound reference media and batch roots when flush hits canvas media asset guard error", async () => {
-        const target = canvasNode("node-target", "生成目标", { taskId: "task-1", status: "loading", prompt: "猫" });
-        const unboundRef = canvasNode("node-ref", "参考图", {
-            status: "success",
-            content: "/api/resources/res-ref/file",
-            storageKey: "resource:res-ref",
-        });
-        const batchPrimary = canvasNode("node-batch-child", "子图", {
-            status: "success",
-            content: "/api/resources/res-batch/file",
-            storageKey: "resource:res-batch",
-            assetId: "asset-batch",
-            batchRootId: "node-batch-root",
-        });
-        const batchRoot = canvasNode("node-batch-root", "组图根", {
-            status: "success",
-            content: "/api/resources/res-batch/file",
-            storageKey: "resource:res-batch",
-            isBatchRoot: true,
-            primaryImageId: "node-batch-child",
-        });
-        const live = canvasProject("canvas-1", [target, unboundRef, batchPrimary, batchRoot], 3);
-        const server = canvasProject("canvas-1", [
-            { ...target, metadata: { ...target.metadata, status: "success", content: "/api/resources/res-1/file", storageKey: "resource:res-1", assetId: "generation_abc" } },
-            { ...unboundRef, metadata: { ...unboundRef.metadata, assetId: "asset-ref-healed" } },
-            batchPrimary,
-            { ...batchRoot, metadata: { ...batchRoot.metadata, assetId: "asset-batch" } },
-        ], 4);
-        useCanvasStore.setState({ projects: [live] });
-        const nodesRef = { current: [target, unboundRef, batchPrimary, batchRoot] };
-        const ensuredNodeIds: string[] = [];
-        let persistAttempts = 0;
-
-        await bindBackendCanvasGenerationResult({
-            canvasId: "canvas-1",
-            nodeId: "node-target",
-            task: succeededTask(),
-            isCurrent: () => true,
-            nodesRef,
-            setNodes: (value) => {
-                nodesRef.current = typeof value === "function" ? value(nodesRef.current) : value;
-            },
-            runtime: {
-                hydrateOutputs: async () => undefined,
-                ensureNodeAsset: async ({ node }) => {
-                    ensuredNodeIds.push(node.id);
-                    return {
-                        assetId: node.id === "node-ref" ? "asset-ref-healed" : "asset-batch",
-                        created: true,
-                        linkedToProject: false,
-                        confirmed: true,
-                    };
-                },
-                persistDocument: async (_id, patch) => {
-                    persistAttempts += 1;
-                    const batchRootNode = patch.nodes?.find((item) => item.id === "node-batch-root");
-                    expect(batchRootNode?.metadata?.assetId).toBe("asset-batch");
-                    const refNode = patch.nodes?.find((item) => item.id === "node-ref");
-                    if (persistAttempts === 1) {
-                        expect(refNode?.metadata?.assetId).toBeUndefined();
-                        throw new ApiError("画布媒体尚未进入素材库，请等待同步完成后重试", { status: 400 });
-                    }
-                    expect(refNode?.metadata?.assetId).toBe("asset-ref-healed");
-                },
-                bindOutput: async (input) => ({
-                    op: "canvas.task.bind",
-                    opId: input.operationId,
-                    replayed: false,
-                    revision: 4,
-                    result: bindReceipt(server, "node-target", { effectKey: input.operationId }),
-                }),
-                adoptConfirmedProjection: async (project) => {
-                    useCanvasStore.setState({ projects: [project] });
-                    return project;
-                },
-            },
-        });
-
-        expect(persistAttempts).toBe(2);
-        expect(ensuredNodeIds).toContain("node-ref");
-        expect(nodesRef.current.find((item) => item.id === "node-target")?.metadata?.status).toBe("success");
-        expect(nodesRef.current.find((item) => item.id === "node-ref")?.metadata?.assetId).toBe("asset-ref-healed");
-        expect(nodesRef.current.find((item) => item.id === "node-batch-root")?.metadata?.assetId).toBe("asset-batch");
-    });
-
-    test("preserves distinct assetIds on nodes sharing a resource and clears mismatched assetId on open canvas when ensure returns empty", async () => {
-        useAssetStore.setState({
-            assets: [
-                {
-                    id: "asset-wrong",
-                    kind: "image",
-                    title: "错误关联素材",
-                    coverUrl: "/api/resources/res-other/file",
-                    tags: [],
-                    createdAt: "2026-09-24T00:00:00.000Z",
-                    updatedAt: "2026-09-24T00:00:00.000Z",
-                    data: {
-                        dataUrl: "/api/resources/res-other/file",
-                        storageKey: "resource:res-other",
-                        width: 100,
-                        height: 100,
-                        bytes: 10,
-                        mimeType: "image/png",
-                    },
-                },
-            ],
-        });
-        const target = canvasNode("node-target", "目标节点", { taskId: "task-1", status: "loading" });
-        const copyA = canvasNode("node-copy-a", "副本A", {
-            status: "success",
-            content: "/api/resources/res-shared/file",
-            storageKey: "resource:res-shared",
-            assetId: "asset-copy-a",
-        });
-        const copyB = canvasNode("node-copy-b", "副本B", {
-            status: "success",
-            content: "/api/resources/res-shared/file",
-            storageKey: "resource:res-shared",
-            assetId: "asset-copy-b",
-        });
-        const mismatched = canvasNode("node-mismatched", "错配节点", {
-            status: "success",
-            content: "/api/resources/res-unensured/file",
-            storageKey: "resource:res-unensured",
-            assetId: "asset-wrong",
-        });
-        const live = canvasProject("canvas-1", [target, copyA, copyB, mismatched], 3);
-        const server = canvasProject("canvas-1", [
-            { ...target, metadata: { ...target.metadata, status: "success", content: "/api/resources/res-1/file", storageKey: "resource:res-1", assetId: "generation_abc" } },
-            copyA,
-            copyB,
-            { ...mismatched, metadata: { ...mismatched.metadata, assetId: undefined } },
-        ], 4);
-        useCanvasStore.setState({ projects: [live] });
-        const nodesRef = { current: [target, copyA, copyB, mismatched] };
-        let persistAttempts = 0;
-
-        await bindBackendCanvasGenerationResult({
-            canvasId: "canvas-1",
-            nodeId: "node-target",
-            task: succeededTask(),
-            isCurrent: () => true,
-            nodesRef,
-            setNodes: (value) => {
-                nodesRef.current = typeof value === "function" ? value(nodesRef.current) : value;
-            },
-            runtime: {
-                hydrateOutputs: async () => undefined,
-                ensureNodeAsset: async ({ node }) => ({
-                    assetId: node.id === "node-mismatched" ? "" : (node.metadata?.assetId || ""),
-                    created: false,
-                    linkedToProject: false,
-                    confirmed: node.id !== "node-mismatched",
-                }),
-                persistDocument: async (_id, patch) => {
-                    persistAttempts += 1;
-                    if (persistAttempts === 1) {
-                        throw new ApiError("画布媒体与素材库记录不一致，请重新同步", { status: 400 });
-                    }
-                    expect(patch.nodes?.find((item) => item.id === "node-copy-a")?.metadata?.assetId).toBe("asset-copy-a");
-                    expect(patch.nodes?.find((item) => item.id === "node-copy-b")?.metadata?.assetId).toBe("asset-copy-b");
-                    expect(patch.nodes?.find((item) => item.id === "node-mismatched")?.metadata?.assetId).toBeUndefined();
-                },
-                bindOutput: async (input) => ({
-                    op: "canvas.task.bind",
-                    opId: input.operationId,
-                    replayed: false,
-                    revision: 4,
-                    result: bindReceipt(server, "node-target", { effectKey: input.operationId }),
-                }),
-                adoptConfirmedProjection: async (project) => {
-                    useCanvasStore.setState({ projects: [project] });
-                    return project;
-                },
-            },
-        });
-
-        expect(persistAttempts).toBe(2);
-        expect(nodesRef.current.find((item) => item.id === "node-copy-a")?.metadata?.assetId).toBe("asset-copy-a");
-        expect(nodesRef.current.find((item) => item.id === "node-copy-b")?.metadata?.assetId).toBe("asset-copy-b");
-        expect(nodesRef.current.find((item) => item.id === "node-mismatched")?.metadata?.assetId).toBeUndefined();
-    });
-
-    test("keeps declared assetId when local asset row is missing or has no readable resourceId yet, and aborts heal cleanly if canvas unmounts mid-heal", async () => {
-        useAssetStore.setState({
-            assets: [
-                {
-                    id: "asset-no-res-id",
-                    kind: "image",
-                    title: "尚未解析资源ID的素材",
-                    coverUrl: "blob:http://localhost/local-preview",
-                    tags: [],
-                    createdAt: "2026-09-24T00:00:00.000Z",
-                    updatedAt: "2026-09-24T00:00:00.000Z",
-                    data: {
-                        dataUrl: "blob:http://localhost/local-preview",
-                        width: 100,
-                        height: 100,
-                        bytes: 10,
-                        mimeType: "image/png",
-                    },
-                },
-            ],
-        });
-        const target = canvasNode("node-target", "目标节点", { taskId: "task-1", status: "loading" });
-        const missingRowNode = canvasNode("node-missing-row", "远端已确认但本地未水合", {
-            status: "success",
-            content: "/api/resources/res-missing-row/file",
-            storageKey: "resource:res-missing-row",
-            assetId: "asset-server-only",
-        });
-        const noResIdNode = canvasNode("node-no-res-id", "本地无资源ID素材", {
-            status: "success",
-            content: "/api/resources/res-no-res-id/file",
-            storageKey: "resource:res-no-res-id",
-            assetId: "asset-no-res-id",
-        });
-        const live = canvasProject("canvas-1", [target, missingRowNode, noResIdNode], 3);
-        const server = canvasProject("canvas-1", [
-            { ...target, metadata: { ...target.metadata, status: "success", content: "/api/resources/res-1/file", storageKey: "resource:res-1", assetId: "generation_abc" } },
-            missingRowNode,
-            noResIdNode,
-        ], 4);
-        useCanvasStore.setState({ projects: [live] });
-        const nodesRef = { current: [target, missingRowNode, noResIdNode] };
-        let persistAttempts = 0;
-        let currentMounted = true;
-        const observedExplicitIds: Array<string | undefined> = [];
-
-        let bindAttempts = 0;
-
-        await expect(
-            bindBackendCanvasGenerationResult({
-                canvasId: "canvas-1",
-                nodeId: "node-target",
-                task: succeededTask(),
-                isCurrent: () => currentMounted,
-                nodesRef,
-                setNodes: (value) => {
-                    nodesRef.current = typeof value === "function" ? value(nodesRef.current) : value;
-                },
-                runtime: {
-                    hydrateOutputs: async () => undefined,
-                    ensureNodeAsset: async ({ node }) => {
-                        observedExplicitIds.push(node.metadata?.assetId);
-                        if (node.id === "node-missing-row") {
-                            currentMounted = false;
-                            return {
-                                assetId: "asset-server-only-updated",
-                                created: false,
-                                linkedToProject: false,
-                                confirmed: true,
-                            };
-                        }
-                        return {
-                            assetId: node.metadata?.assetId || "fallback-id",
-                            created: false,
-                            linkedToProject: false,
-                            confirmed: true,
-                        };
-                    },
-                    persistDocument: async () => {
-                        persistAttempts += 1;
-                        if (persistAttempts === 1) {
-                            throw new ApiError("画布媒体尚未进入素材库，请等待同步完成后重试", { status: 400 });
-                        }
-                    },
-                    bindOutput: async (input) => {
-                        bindAttempts += 1;
-                        return {
-                            op: "canvas.task.bind",
-                            opId: input.operationId,
-                            replayed: false,
-                            revision: 4,
-                            result: bindReceipt(server, "node-target", { effectKey: input.operationId }),
-                        };
-                    },
-                    adoptConfirmedProjection: async (project) => {
-                        useCanvasStore.setState({ projects: [project] });
-                        return project;
-                    },
-                },
-            }),
-        ).rejects.toMatchObject({ name: "AbortError" });
-
-        expect(persistAttempts).toBe(1);
-        expect(bindAttempts).toBe(0);
-        expect(observedExplicitIds).toEqual(["asset-server-only"]);
-        expect(nodesRef.current.find((item) => item.id === "node-missing-row")?.metadata?.assetId).toBe("asset-server-only");
-        expect(nodesRef.current.find((item) => item.id === "node-no-res-id")?.metadata?.assetId).toBe("asset-no-res-id");
-        expect(useCanvasStore.getState().projects[0]?.nodes.find((item) => item.id === "node-missing-row")?.metadata?.assetId).toBe("asset-server-only");
-        expect(useCanvasStore.getState().projects[0]?.nodes.find((item) => item.id === "node-no-res-id")?.metadata?.assetId).toBe("asset-no-res-id");
     });
 });

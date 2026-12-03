@@ -46,19 +46,19 @@ func TestMCPTimelineUpdateSchemaHasNoRootCombinator(t *testing.T) {
 	defer server.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	session := connectFixtureMCP(t, ctx, server.URL)
+	session := connectFixtureMCP(t, ctx, server.URL, "--all-ops")
 	listed, err := session.ListTools(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var tool *mcp.Tool
 	for _, candidate := range listed.Tools {
-		if candidate.Name == "canvas.timeline.update" {
+		if candidate.Name == "canvas_timeline_update" {
 			tool = candidate
 		}
 	}
 	if tool == nil {
-		t.Fatal("MCP omitted canvas.timeline.update")
+		t.Fatal("MCP omitted canvas_timeline_update")
 	}
 	encoded, err := json.Marshal(tool.InputSchema)
 	if err != nil {

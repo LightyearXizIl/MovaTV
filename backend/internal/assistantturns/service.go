@@ -81,9 +81,6 @@ func beginCollision() *Error {
 // snapshot revision. A different scope on that ID is refused. Legacy files
 // are read-only migration inputs; this method never writes them.
 func (s *Service) Begin(userID, canvasID, turnID string, input Input) (int64, error) {
-	if len(input.SkillPins) > 4 {
-		return 0, errors.New("每轮最多选择 4 个技能")
-	}
 	seenSkill := map[string]bool{}
 	for _, pin := range input.SkillPins {
 		if err := skills.ValidatePin(pin); err != nil {
@@ -140,22 +137,25 @@ func (s *Service) Begin(userID, canvasID, turnID string, input Input) (int64, er
 		}
 		associatedAssets, associatedTasks := AssociatedReferences(raw)
 		rec = Record{
-			PermissionMode:      Mode(input.PermissionMode),
-			TurnID:              id,
-			UserID:              userID,
-			CanvasID:            canvasID,
-			RevisionBefore:      DocumentRevision(doc),
-			CreatedAt:           s.now(),
-			State:               StateOpen,
-			Document:            raw,
-			SelectedNodeIDs:     uniqueSorted(input.SelectedNodeIDs),
-			ReferencedAssetIDs:  uniqueSorted(input.AssetIDs),
-			ReferencedCanvasIDs: uniqueSorted(input.CanvasIDs),
-			AssociatedAssetIDs:  associatedAssets,
-			AssociatedTaskIDs:   associatedTasks,
-			SkillPins:           SortedSkillPins(input.SkillPins),
+			PermissionMode:        Mode(input.PermissionMode),
+			TurnID:                id,
+			UserID:                userID,
+			CanvasID:              canvasID,
+			RevisionBefore:        DocumentRevision(doc),
+			CreatedAt:             s.now(),
+			State:                 StateOpen,
+			Document:              raw,
+			SelectedNodeIDs:       uniqueSorted(input.SelectedNodeIDs),
+			ReferencedAssetIDs:    uniqueSorted(input.AssetIDs),
+			ReferencedCanvasIDs:   uniqueSorted(input.CanvasIDs),
+			ReferencedResourceIDs: uniqueSorted(input.ResourceIDs),
+			ExternalAssets:        NormalizeExternalAssetRefs(input.ExternalAssets),
+			AssociatedAssetIDs:    associatedAssets,
+			AssociatedTaskIDs:     associatedTasks,
+			SkillPins:             SortedSkillPins(input.SkillPins),
 		}
-		inserted, insErr := s.store.Insert(tx, recordToModel(rec, s.now()))
+		now := s.now()
+		inserted, insErr := s.store.Insert(tx, recordToModel(rec, now))
 		if insErr != nil {
 			return insErr
 		}
@@ -216,7 +216,11 @@ func (s *Service) ScopeForHost(userID, turnID string) (Scope, bool, error) {
 		return Scope{}, false, err
 	}
 	for _, receipt := range receipts {
-		if receipt.Op != "canvas.timeline.render" && receipt.Op != "canvas.generation.submit" {
+		if receipt.Op != "canvas.timeline.render" &&
+			receipt.Op != "canvas.generation.submit" &&
+			receipt.Op != "canvas.generation.regenerate" &&
+			receipt.Op != "canvas.media.upscale" &&
+			receipt.Op != "canvas.video.smart_erase" {
 			continue
 		}
 		var result struct {
@@ -257,16 +261,49 @@ func (s *Service) ScopeForHost(userID, turnID string) (Scope, bool, error) {
 			return Scope{}, false, queryErr
 		}
 	}
+	sessionResources, err := s.sessionResourceIDs(rec)
+	if err != nil {
+		return Scope{}, false, err
+	}
+	sessionExternals, err := loadSessionExternalAssets(s.store.DB(), rec)
+	if err != nil {
+		return Scope{}, false, err
+	}
 	return Scope{
 		PermissionMode:   Mode(rec.PermissionMode),
 		CanvasID:         rec.CanvasID,
 		AssetIDs:         uniqueSorted(append(append([]string{}, rec.ReferencedAssetIDs...), rec.AssociatedAssetIDs...)),
 		CanvasIDs:        uniqueSorted(rec.ReferencedCanvasIDs),
+		ResourceIDs:      uniqueSorted(append(append([]string{}, rec.ReferencedResourceIDs...), sessionResources...)),
+		ExternalAssets:   NormalizeExternalAssetRefs(append(sessionExternals, rec.ExternalAssets...)),
 		TaskIDs:          uniqueSorted(taskIDs),
 		SkillPins:        SortedSkillPins(rec.SkillPins),
 		ActiveSkillPins:  activePins,
 		SessionSkillPins: sessionPins,
 	}, true, nil
+}
+
+// sessionResourceIDs returns file resource IDs attached in earlier rounds of the
+// same Durable conversation and owner so follow-up turns can paginate reading them.
+func (s *Service) sessionResourceIDs(rec Record) ([]string, error) {
+	if strings.TrimSpace(rec.DurableSessionID) == "" || s.store.DB() == nil {
+		return nil, nil
+	}
+	var rows []model.AssistantTurn
+	if err := s.store.DB().Select("turn_id", "referenced_resource_ids").
+		Where("user_id = ? AND durable_session_id = ? AND turn_id <> ? AND referenced_resource_ids <> ''", rec.UserID, rec.DurableSessionID, rec.TurnID).
+		Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	out := []string{}
+	for _, row := range rows {
+		ids, err := decodeStringList(row.ReferencedResourceIDs)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, ids...)
+	}
+	return uniqueSorted(out), nil
 }
 
 // sessionSkillPins returns the exact pins of other rounds bound to the same
@@ -358,6 +395,11 @@ func (s *Service) Finalize(turnID string) error {
 			rec.CanvasSnapshots = nil
 		}
 		if err := s.persist(tx, rec); err != nil {
+			return err
+		}
+		if err := tx.Model(&model.AgentOpRecord{}).
+			Where("user_id = ? AND op = ? AND turn_id = ? AND status = ?", rec.UserID, "assistant.tool.approval", rec.TurnID, "approval:pending").
+			Update("status", "approval:closed").Error; err != nil {
 			return err
 		}
 		return tx.Model(&model.AssistantContinuation{}).Where("turn_id = ? AND state IN ?", rec.TurnID, []string{"claimed", "running"}).Update("state", "done").Error
@@ -497,8 +539,12 @@ func (s *Service) VerifyOpenTurnInTx(tx *gorm.DB, userID, turnID, canvasID strin
 	if tx == nil {
 		return errors.New("助手回合校验必须在操作事务内执行")
 	}
-	if err := requireActor(userID, canvasID); err != nil {
-		return err
+	if strings.TrimSpace(canvasID) != "" {
+		if err := requireActor(userID, canvasID); err != nil {
+			return err
+		}
+	} else if strings.TrimSpace(userID) == "" {
+		return &Error{Reason: ReasonIdentity, Message: "缺少用户或画布身份"}
 	}
 	id := NormalizeTurnID(turnID)
 	if id == "" {
@@ -513,6 +559,9 @@ func (s *Service) VerifyOpenTurnInTx(tx *gorm.DB, userID, turnID, canvasID strin
 	}
 	if Mode(rec.PermissionMode) == PermissionReadOnly {
 		return &Error{Reason: "scope_denied", Message: "本轮助手只能读取"}
+	}
+	if strings.TrimSpace(canvasID) == "" {
+		return nil
 	}
 	if rec.CanvasSnapshots == nil {
 		rec.CanvasSnapshots = map[string]CanvasSnapshot{}

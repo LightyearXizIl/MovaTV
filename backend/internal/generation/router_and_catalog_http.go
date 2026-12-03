@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"infinite-canvas/backend/internal/beeftv"
+	"infinite-canvas/backend/internal/channelurl"
 	"infinite-canvas/backend/internal/kernel"
 	"infinite-canvas/backend/internal/model"
 	"infinite-canvas/backend/internal/modelcatalog"
@@ -381,144 +382,6 @@ func FinishTaskRouteAttempt(
 	modelcatalog.FinishRouteAttempt(store, attempt, task, taskErr, failureMessage, info, image, time.Now)
 }
 
-func TestAdminChannelModel(
-	ctx context.Context,
-	requireAdmin func(*model.User) error,
-	adminChannel func(string) (*model.ModelChannel, error),
-	normalize func(*model.ModelChannel, modelcatalog.ChannelModelRequest) (string, string, string, model.ChannelInterfaceType, error),
-	bindRuntime func(context.Context, CallMeta) context.Context,
-	registry *protocol.Registry,
-	actor *model.User,
-	channelID string,
-	req modelcatalog.ChannelModelRequest,
-) (*modelcatalog.AdminChannelModelTestResult, error) {
-	if err := requireAdmin(actor); err != nil {
-		return nil, err
-	}
-	channel, err := adminChannel(channelID)
-	if err != nil {
-		return nil, err
-	}
-	modelKey, providerModelKey, capability, proto, err := normalize(channel, req)
-	if err != nil {
-		return nil, err
-	}
-	if capability == "text" || capability == "image" || capability == "video" {
-		if _, err := modelcatalog.NormalizeModelCapabilityConfigForModel(capability, string(proto), providerModelKey, req.CapabilityConfig); err != nil {
-			return nil, err
-		}
-	}
-	if strings.TrimSpace(channel.BaseURL) == "" || strings.TrimSpace(channel.APIKey) == "" {
-		return nil, kernel.BadAuthRequest("请先在渠道中配置 Base URL 和 API Key")
-	}
-	if _, err := outbound.ValidateOutboundURL(channel.BaseURL); err != nil {
-		return nil, err
-	}
-	headers, err := outbound.ParseOutboundHeadersJSON(channel.HeadersJSON)
-	if err != nil {
-		return nil, err
-	}
-
-	prompt := map[string]string{
-		"text":  "Reply with OK.",
-		"image": "A simple gray circle on a white background.",
-		"video": "A static gray circle on a white background.",
-		"audio": "Model test.",
-	}[capability]
-	videoSeconds := "6"
-	videoSecondsValue := 6
-	if proto == model.ChannelInterfaceVolcengineJiMengVideo {
-		videoSeconds = "5"
-		videoSecondsValue = 5
-	}
-	imageSize, imageQuality := "", ""
-	var imageProfile *modelcatalog.ImageCapabilityConfig
-	videoRatio, videoResolution := modelcatalog.VideoTestDefaults(nil)
-	var videoProfile *modelcatalog.VideoCapabilityConfig
-	switch capability {
-	case "image":
-		profile, normalizeErr := modelcatalog.NormalizeModelCapabilityConfigForModel(capability, string(proto), providerModelKey, req.CapabilityConfig)
-		if normalizeErr != nil {
-			return nil, normalizeErr
-		}
-		imageProfile = profile.Image
-		imageSize, imageQuality = modelcatalog.ImageTestDefaults(imageProfile)
-	case "video":
-		profile, normalizeErr := modelcatalog.NormalizeModelCapabilityConfigForModel(capability, string(proto), providerModelKey, req.CapabilityConfig)
-		if normalizeErr != nil {
-			return nil, normalizeErr
-		}
-		videoProfile = profile.Video
-		videoRatio, videoResolution = modelcatalog.VideoTestDefaults(videoProfile)
-	}
-	input := Input{
-		Mode:   capability,
-		Prompt: prompt,
-		Config: Config{
-			ChannelID:          channel.ID,
-			APIFormat:          channel.APIFormat,
-			InterfaceType:      string(proto),
-			BaseURL:            channel.BaseURL,
-			APIKey:             channel.APIKey,
-			SecretKey:          channel.SecretKey,
-			Headers:            headers,
-			Model:              providerModelKey,
-			ChannelModelKey:    modelKey,
-			Size:               map[string]string{"image": imageSize, "video": videoRatio}[capability],
-			Quality:            imageQuality,
-			Count:              "1",
-			VideoSeconds:       videoSeconds,
-			VQuality:           videoResolution,
-			VideoGenerateAudio: "false",
-			VideoWatermark:     "false",
-			AudioVoice:         "alloy",
-			AudioFormat:        "mp3",
-			AudioSpeed:         "1",
-		},
-		Metadata: map[string]interface{}{},
-	}
-	if capability == "image" {
-		input.ImageCapability = imageProfile
-	}
-	if capability == "video" {
-		input.VideoCapability = videoProfile
-	}
-
-	testCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
-	defer cancel()
-	meta := CallMeta{
-		UserID: actor.ID, ChannelID: channel.ID, Capability: capability,
-		Operation: "admin_model_test", Model: modelKey, VideoSeconds: videoSecondsValue,
-	}
-	if bindRuntime != nil {
-		testCtx = bindRuntime(testCtx, meta)
-	}
-	testCtx = context.WithValue(testCtx, AnalyticsKey{}, AnalyticsContext{
-		UserID: actor.ID, ChannelID: channel.ID, Capability: capability,
-		Operation: "admin_model_test", Model: modelKey, VideoSeconds: videoSecondsValue,
-	})
-	testCtx = WithProtocolRegistry(testCtx, registry)
-	startedAt := time.Now()
-	switch capability {
-	case "text":
-		_, err = RunTextTask(testCtx, input)
-	case "image":
-		_, err = RunImageTask(testCtx, input)
-	case "video":
-		_, err = RunVideoTask(testCtx, input)
-	case "audio":
-		_, err = RunAudioTask(testCtx, input)
-	}
-	if err != nil {
-		status := http.StatusBadGateway
-		if errors.Is(err, context.DeadlineExceeded) {
-			status = http.StatusGatewayTimeout
-		}
-		return nil, kernel.WrapAppError(status, "模型测试失败："+PersistableTaskFailureMessage(err), err)
-	}
-	return &modelcatalog.AdminChannelModelTestResult{DurationMs: time.Since(startedAt).Milliseconds()}, nil
-}
-
 func FetchChannelModelCatalog(
 	ctx context.Context,
 	actor *model.User,
@@ -539,7 +402,7 @@ func FetchChannelModelCatalog(
 	if id := strings.TrimSpace(input.Protocol); id != "" && resolveProtocol != nil {
 		if adapter, ok := resolveProtocol(id); ok {
 			if provider, ok := adapter.(protocol.ModuleProvider); ok {
-				return ListModuleProviderModels(ctx, provider, strings.TrimSpace(input.BaseURL), strings.TrimSpace(input.APIKey))
+				return ListModuleProviderModels(ctx, provider, channelurl.CleanBase(input.BaseURL), strings.TrimSpace(input.APIKey))
 			}
 		}
 	}
@@ -571,6 +434,8 @@ func FetchChannelModelCatalogBytes(ctx context.Context, baseURL, apiFormat, apiK
 		request.Header.Set("Authorization", "Bearer "+apiKey)
 	}
 	outbound.ApplyOutboundHeaders(request, headers)
+	// Never forward channel credentials (Authorization, x-goog-api-key, custom headers) across redirects.
+	request = request.WithContext(context.WithValue(request.Context(), binaryNoRedirectContext{}, true))
 	data, _, err := DoBinary(request)
 	if err != nil {
 		var httpErr HTTPError
@@ -638,6 +503,7 @@ func ValidateTaskCapability(
 	input map[string]any,
 	resolveVideoCapability func(context.Context, *Input) error,
 	lookup modelcatalog.ChannelModelLookup,
+	resolveImageCapability ...func(*Input) error,
 ) error {
 	encoded, err := json.Marshal(input)
 	if err != nil {
@@ -654,6 +520,18 @@ func ValidateTaskCapability(
 		if config, ok := input["config"].(map[string]any); ok {
 			config["mediaProtocolVersion"] = beeftv.MediaProtocolVersion
 		}
+		if taskInput.Mode == "video" && metadataString(taskInput.Metadata, "videoOperation") == "video_translation" {
+			return validateVideoTranslationAdmission(taskInput)
+		}
+	}
+	if taskInput.Mode == "image" && taskInput.Config.CredentialRef == beeftv.CredentialRef && len(resolveImageCapability) > 0 && resolveImageCapability[0] != nil {
+		if err := resolveImageCapability[0](&taskInput); err != nil {
+			return err
+		}
+		if config, ok := input["config"].(map[string]any); ok {
+			config["capabilityConfig"] = taskInput.Config.CapabilityConfig
+			config["imageCapabilitiesVersion"] = taskInput.Config.ImageCapabilitiesVersion
+		}
 	}
 	if taskInput.Mode == "video" && taskInput.Config.CredentialRef == beeftv.CredentialRef {
 		if resolveVideoCapability != nil {
@@ -666,9 +544,23 @@ func ValidateTaskCapability(
 			config["videoCapabilitiesVersion"] = taskInput.Config.VideoCapabilitiesVersion
 		}
 	}
-	validated, err := modelcatalog.ValidateConfiguredTask(TaskInputFromCanvas(taskInput), lookup)
+	taskShape := TaskInputFromCanvas(taskInput)
+	validated, err := modelcatalog.ValidateConfiguredTask(taskShape, lookup)
 	if err != nil {
 		return err
+	}
+	if taskInput.Mode == "image" && taskInput.Upscale == nil && strings.TrimSpace(taskInput.Prompt) == "" {
+		imageProfile := taskInput.ImageCapability
+		if taskInput.Config.CredentialRef != beeftv.CredentialRef {
+			resolvedProfile, resolveErr := modelcatalog.ResolveConfiguredImageCapability(taskShape, lookup)
+			if resolveErr != nil {
+				return resolveErr
+			}
+			imageProfile = resolvedProfile
+		}
+		if !modelcatalog.ImageTaskAllowsEmptyPrompt(imageProfile, taskShape) {
+			return kernel.BadAuthRequest("请填写提示词")
+		}
 	}
 	if config, ok := input["config"].(map[string]any); ok {
 		config["vquality"] = validated.Config.VQuality

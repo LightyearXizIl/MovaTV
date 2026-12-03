@@ -35,6 +35,10 @@ var (
 	ErrInvalidProviderIdentity        = errors.New("本地模型配置包含无效或重复的渠道 ID")
 	ErrMalformedProviderConfig        = errors.New("本地模型配置损坏")
 	ErrProviderConfigNotObject        = errors.New("本地模型配置必须是 JSON 对象")
+	ErrProviderConfigInvalidSize      = errors.New("本地模型配置大小无效")
+	ErrProviderConfigLocked           = errors.New("本地模型配置文件正被其他程序占用，请稍后重试")
+	ErrProviderConfigPermission       = errors.New("无法读写本地模型配置文件，请检查工作区目录权限")
+	ErrProviderConfigKeyUnavailable   = errors.New("本地工作区密钥缺失或无法解密模型配置，请检查工作区目录")
 )
 
 var providerConfigGuards sync.Map // canonical data dir -> *sync.Mutex
@@ -152,46 +156,6 @@ func (s *ProviderConfig) SaveLocalModelConfigRevision(body []byte, expectedRevis
 	return s.saveLocalModelConfig(body, existingDocument)
 }
 
-// SaveCatalogWithAssistantDefault records initialization with the config atomically.
-// Connection-state retries and frontend snapshots cannot reset a later user choice.
-// A fresh authorization only fills the gap when nothing was saved yet: reconnecting
-// or switching accounts never moves a user off the assistant model they picked, not
-// even when that model is missing from the new catalog (the app then asks them to
-// choose again instead of silently switching them to a different model).
-func (s *ProviderConfig) SaveCatalogWithAssistantDefault(body []byte, authorizationID, model string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	document, err := s.loadPrimaryDocument()
-	if err != nil {
-		return err
-	}
-	incoming, err := decodeIncomingConfig(body)
-	if err != nil {
-		return err
-	}
-	if authorizationID != "" && document.AssistantDefaultAuthorization != authorizationID {
-		if saved := savedAssistantSelection(document.Config); saved != "" {
-			incoming["assistantModel"] = saved
-		} else if model != "" {
-			incoming["assistantModel"] = model
-		}
-		document.AssistantDefaultAuthorization = authorizationID
-	} else if document.Config != nil {
-		// A catalog read may predate a concurrent explicit selection.
-		if selected, exists := document.Config["assistantModel"]; exists {
-			incoming["assistantModel"] = selected
-		} else {
-			delete(incoming, "assistantModel")
-		}
-	}
-	body, err = json.Marshal(incoming)
-	if err != nil {
-		return err
-	}
-	_, err = s.saveLocalModelConfig(body, document)
-	return err
-}
-
 func savedAssistantSelection(config map[string]any) string {
 	if config == nil {
 		return ""
@@ -202,7 +166,7 @@ func savedAssistantSelection(config map[string]any) string {
 
 func (s *ProviderConfig) saveLocalModelConfig(body []byte, existingDocument ProviderStateDocument) (int64, error) {
 	if len(body) == 0 || len(body) > 2<<20 {
-		return existingDocument.Revision, errors.New("本地模型配置大小无效")
+		return existingDocument.Revision, ErrProviderConfigInvalidSize
 	}
 	incoming, err := decodeIncomingConfig(body)
 	if err != nil {
@@ -227,58 +191,55 @@ func (s *ProviderConfig) saveLocalModelConfig(body []byte, existingDocument Prov
 	return revision, nil
 }
 
-// Caller holds s.mu; encryption-only migration preserves the CAS revision.
-func (s *ProviderConfig) writeDocument(document ProviderStateDocument) error {
-	canonical, err := s.encodeStoredDocument(document)
-	if err != nil {
-		return fmt.Errorf("编码本地模型配置失败: %w", err)
-	}
-	if err := os.MkdirAll(s.dataDir, 0o700); err != nil {
-		return fmt.Errorf("创建本地配置目录失败: %w", err)
-	}
-	if err := os.Chmod(s.dataDir, 0o700); err != nil {
-		return fmt.Errorf("设置本地配置目录权限失败: %w", err)
-	}
-	tmp, err := os.CreateTemp(s.dataDir, ".local-model-config-*")
-	if err != nil {
-		return fmt.Errorf("创建本地配置临时文件失败: %w", err)
-	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("设置本地配置权限失败: %w", err)
-	}
-	if _, err := tmp.Write(canonical); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("写入本地模型配置失败: %w", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("同步本地模型配置失败: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("关闭本地模型配置失败: %w", err)
-	}
-	if err := s.rotateBackup(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, s.path()); err != nil {
-		return fmt.Errorf("替换本地模型配置失败: %w", err)
-	}
-	if err := os.Chmod(s.path(), 0o600); err != nil {
-		return fmt.Errorf("设置本地配置权限失败: %w", err)
-	}
-	if directory, err := os.Open(s.dataDir); err == nil {
-		_ = directory.Sync()
-		_ = directory.Close()
-	}
-	return nil
-}
-
 func (s *ProviderConfig) path() string { return filepath.Join(s.dataDir, LocalProviderConfigFile) }
 
 func (s *ProviderConfig) backupPath() string { return s.path() + ".bak" }
+
+// UpdateCatalog loads the latest saved provider document under the workspace
+// lock, applies mutate to a fresh effective config snapshot, preserves user
+// assistant selection/authorization semantics, and saves atomically so
+// concurrent user PUTs to other settings or channels are never reverted.
+// A fresh authorization only fills the gap when nothing was saved yet.
+func (s *ProviderConfig) UpdateCatalog(authorizationID string, mutate func(config map[string]any) (string, error)) (int64, bool, error) {
+	if s == nil || s.mu == nil || strings.TrimSpace(s.dataDir) == "" {
+		return 0, false, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	document, err := s.loadPrimaryDocument()
+	if err != nil {
+		return 0, false, err
+	}
+	effective, err := effectiveProviderState(document)
+	if err != nil {
+		return document.Revision, false, fmt.Errorf("合并内置模型配置失败: %w", err)
+	}
+	config := effective.Config
+	defaultModel, err := mutate(config)
+	if err != nil {
+		return document.Revision, false, err
+	}
+	if authorizationID != "" && document.AssistantDefaultAuthorization != authorizationID {
+		if saved := savedAssistantSelection(document.Config); saved != "" {
+			config["assistantModel"] = saved
+		} else if defaultModel != "" {
+			config["assistantModel"] = defaultModel
+		}
+		document.AssistantDefaultAuthorization = authorizationID
+	} else if document.Config != nil {
+		if selected, exists := document.Config["assistantModel"]; exists {
+			config["assistantModel"] = selected
+		} else {
+			delete(config, "assistantModel")
+		}
+	}
+	body, err := json.Marshal(config)
+	if err != nil {
+		return document.Revision, false, err
+	}
+	rev, err := s.saveLocalModelConfig(body, document)
+	return rev, err == nil && rev > document.Revision, err
+}
 
 func (s *ProviderConfig) LoadEffectiveModelConfig() (EffectiveModelConfig, ConfigHealth, error) {
 	s.mu.Lock()
@@ -412,60 +373,71 @@ func countProtocolReference(counts map[string]int64, value any) {
 	counts[text]++
 }
 
-func (s *ProviderConfig) loadDocument() (ProviderStateDocument, ConfigHealth, error) {
+func (s *ProviderConfig) readDocumentWithBackup() (ProviderStateDocument, ConfigHealth, bool, error) {
 	body, err := os.ReadFile(s.path())
 	if errors.Is(err, os.ErrNotExist) {
 		backup, backupErr := os.ReadFile(s.backupPath())
 		if errors.Is(backupErr, os.ErrNotExist) {
-			return newProviderState(map[string]any{}, 0), ConfigHealthDefault, nil
+			return newProviderState(map[string]any{}, 0), ConfigHealthDefault, false, nil
 		}
 		if backupErr != nil {
-			return ProviderStateDocument{}, ConfigHealthReady, fmt.Errorf("读取模型配置备份失败: %w", backupErr)
+			return ProviderStateDocument{}, ConfigHealthReady, false, wrapConfigIOError("读取模型配置备份失败", backupErr)
 		}
 		document, _, decodeErr := s.decodeStoredDocument(backup)
 		if decodeErr != nil {
-			return ProviderStateDocument{}, ConfigHealthReady, fmt.Errorf("模型配置缺失且备份损坏: %w", decodeErr)
+			if isNonCorruptBackupDecodeError(decodeErr) {
+				return ProviderStateDocument{}, ConfigHealthReady, false, decodeErr
+			}
+			return ProviderStateDocument{}, ConfigHealthReady, false, wrapCorruptConfigError("模型配置缺失且备份损坏", decodeErr)
 		}
-		return document, ConfigHealthRecovered, nil
+		return document, ConfigHealthRecovered, false, nil
 	}
 	if err != nil {
-		return ProviderStateDocument{}, ConfigHealthReady, fmt.Errorf("读取本地模型配置失败: %w", err)
+		return ProviderStateDocument{}, ConfigHealthReady, false, wrapConfigIOError("读取本地模型配置失败", err)
 	}
 	document, migrated, decodeErr := s.decodeStoredDocument(body)
 	if decodeErr == nil {
-		if migrated {
-			if err := s.writeDocument(document); err != nil {
-				return ProviderStateDocument{}, ConfigHealthReady, fmt.Errorf("加密旧模型配置失败: %w", err)
-			}
-			return document, ConfigHealthMigrated, nil
-		}
-		return document, ConfigHealthReady, nil
+		return document, ConfigHealthReady, migrated, nil
 	}
+	if isNonCorruptPrimaryDecodeError(decodeErr) {
+		return ProviderStateDocument{}, ConfigHealthReady, false, decodeErr
+	}
+	// 主文件损坏但存在有效备份时，读写共用同一份备份基线：
+	// 读取降级为 recovered，写入基于备份继续校验 CAS 与脱敏密钥并在写盘前隔离损坏主文件。
 	backup, backupErr := os.ReadFile(s.backupPath())
 	if backupErr != nil {
-		return ProviderStateDocument{}, ConfigHealthReady, fmt.Errorf("本地模型配置损坏且无可用备份: %w", decodeErr)
+		if !errors.Is(backupErr, os.ErrNotExist) && (isConfigFileInUse(backupErr) || isConfigPermissionError(backupErr)) {
+			return ProviderStateDocument{}, ConfigHealthReady, false, wrapConfigIOError("读取模型配置备份失败", backupErr)
+		}
+		return ProviderStateDocument{}, ConfigHealthReady, false, wrapCorruptConfigError("本地模型配置损坏且无可用备份", decodeErr)
 	}
-	document, _, backupDecodeErr := s.decodeStoredDocument(backup)
+	recovered, _, backupDecodeErr := s.decodeStoredDocument(backup)
 	if backupDecodeErr != nil {
-		return ProviderStateDocument{}, ConfigHealthReady, fmt.Errorf("本地模型配置及备份均损坏: %w", decodeErr)
+		if isNonCorruptBackupDecodeError(backupDecodeErr) {
+			return ProviderStateDocument{}, ConfigHealthReady, false, backupDecodeErr
+		}
+		return ProviderStateDocument{}, ConfigHealthReady, false, wrapCorruptConfigError("本地模型配置及备份均损坏", decodeErr)
 	}
-	return document, ConfigHealthRecovered, nil
+	return recovered, ConfigHealthRecovered, false, nil
+}
+
+func (s *ProviderConfig) loadDocument() (ProviderStateDocument, ConfigHealth, error) {
+	document, health, migrated, err := s.readDocumentWithBackup()
+	if err != nil {
+		return ProviderStateDocument{}, ConfigHealthReady, err
+	}
+	if migrated {
+		if err := s.writeDocument(document); err != nil {
+			return ProviderStateDocument{}, ConfigHealthReady, fmt.Errorf("加密旧模型配置失败: %w", err)
+		}
+		return document, ConfigHealthMigrated, nil
+	}
+	return document, health, nil
 }
 
 func (s *ProviderConfig) loadPrimaryDocument() (ProviderStateDocument, error) {
-	body, err := os.ReadFile(s.path())
-	if errors.Is(err, os.ErrNotExist) {
-		document, _, recoverErr := s.loadDocument()
-		return document, recoverErr
-	}
-	if err != nil {
-		return ProviderStateDocument{}, fmt.Errorf("读取本地模型配置失败: %w", err)
-	}
-	document, _, decodeErr := s.decodeStoredDocument(body)
-	if decodeErr != nil {
-		return ProviderStateDocument{}, fmt.Errorf("本地模型配置损坏: %w", decodeErr)
-	}
-	return document, nil
+	document, _, _, err := s.readDocumentWithBackup()
+	return document, err
 }
 
 func decodeProviderDocument(body []byte) (ProviderStateDocument, bool, error) {
@@ -556,7 +528,7 @@ func (s *ProviderConfig) encodeStoredDocument(document ProviderStateDocument) ([
 	}
 	ciphertext, err := localcrypto.Encrypt(s.dataDir, string(body))
 	if err != nil {
-		return nil, err
+		return nil, wrapConfigKeyError("加密本地模型配置失败", err)
 	}
 	return json.Marshal(map[string]any{"schemaVersion": 2, "encryptedConfig": ciphertext})
 }
@@ -567,63 +539,23 @@ func (s *ProviderConfig) decodeStoredDocument(body []byte) (ProviderStateDocumen
 		EncryptedConfig string `json:"encryptedConfig"`
 	}
 	if err := json.Unmarshal(body, &envelope); err != nil {
-		return ProviderStateDocument{}, false, err
+		return ProviderStateDocument{}, false, fmt.Errorf("%w: %w", ErrMalformedProviderConfig, err)
 	}
 	if envelope.EncryptedConfig == "" {
 		if envelope.SchemaVersion == 2 {
-			return ProviderStateDocument{}, false, errors.New("本地模型配置密文缺失")
+			return ProviderStateDocument{}, false, fmt.Errorf("%w: 本地模型配置密文缺失", ErrMalformedProviderConfig)
 		}
 		document, _, err := decodeProviderDocument(body)
 		return document, true, err
 	}
 	plain, err := localcrypto.Decrypt(s.dataDir, envelope.EncryptedConfig)
 	if err != nil {
-		return ProviderStateDocument{}, false, err
+		if errors.Is(err, localcrypto.ErrInvalidCiphertextFormat) || errors.Is(err, localcrypto.ErrInvalidCiphertextLength) {
+			return ProviderStateDocument{}, false, fmt.Errorf("%w: %w", ErrMalformedProviderConfig, err)
+		}
+		return ProviderStateDocument{}, false, wrapConfigKeyError("解密本地模型配置失败", err)
 	}
 	return decodeProviderDocument([]byte(plain))
-}
-
-func (s *ProviderConfig) rotateBackup() error {
-	source, err := os.ReadFile(s.path())
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("读取旧模型配置失败: %w", err)
-	}
-	document, _, err := s.decodeStoredDocument(source)
-	if err != nil {
-		return nil
-	}
-	canonical, err := s.encodeStoredDocument(document)
-	if err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(s.dataDir, ".local-model-config-backup-*")
-	if err != nil {
-		return fmt.Errorf("创建模型配置备份失败: %w", err)
-	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(canonical); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("写入模型配置备份失败: %w", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, s.backupPath()); err != nil {
-		return fmt.Errorf("替换模型配置备份失败: %w", err)
-	}
-	return nil
 }
 
 func redactSecrets(value any) {

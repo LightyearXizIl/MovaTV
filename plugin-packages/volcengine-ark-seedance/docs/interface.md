@@ -99,7 +99,7 @@
   "id": "volcengine-ark-seedance",
   "name": "Volcengine Ark Seedance",
   "version": "2.0.1",
-  "author": "BeefTV Contributors",
+  "author": "影策 / Open AI Canvas contributors",
   "description": "Volcengine Ark Seedance 独立请求协议插件。",
   "documentation": "<当前插件的完整 documentation，由 README.md 与 docs/interface.md 拼接而成；为避免 JSON 递归，此处不重复展开正文。>",
   "permissions": [
@@ -380,6 +380,11 @@
             "camera_fixed": {
               "$omitEmpty": {
                 "$ref": "request.providerOptions.volcengine-ark-video.camera_fixed"
+              }
+            },
+            "tools": {
+              "$omitEmpty": {
+                "$ref": "request.extra.tools"
               }
             }
           }

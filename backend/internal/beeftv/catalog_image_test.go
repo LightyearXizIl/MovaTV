@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"testing"
 
+	"infinite-canvas/backend/internal/modelcatalog"
 	"infinite-canvas/backend/internal/workspace"
 )
 
@@ -115,8 +116,73 @@ func TestVerifiedConnectionRefreshesStaleImageLimitAndKeepsValidCatalogOnError(t
 }
 
 func TestCatalogContinuousDurationPreservesServerFacts(t *testing.T) {
-	duration, ok := normalizeCatalogDuration(map[string]any{"selection": "range", "min": float64(1), "max": float64(15), "step": float64(2), "default": float64(4), "continuous": true, "fractionalMin": 0.92})
+	duration, ok := modelcatalog.NormalizeCatalogDuration(map[string]any{"selection": "range", "min": float64(1), "max": float64(15), "step": float64(2), "default": float64(4), "continuous": true, "fractionalMin": 0.92})
 	if !ok || duration["continuous"] != true || duration["fractionalMin"] != 0.92 || duration["default"] != 4 {
 		t.Fatalf("server continuous duration lost: %#v %v", duration, ok)
+	}
+}
+
+func TestCatalogIsolatesMalformedModelAndPreservesUserModelPreferences(t *testing.T) {
+	validCap := func(maxImages int) map[string]any {
+		return map[string]any{
+			"references":            map[string]any{"promptMaxChars": 0, "maxImages": maxImages, "maxImageBytes": 0, "maskSupported": true},
+			"size":                  map[string]any{"parameter": "size", "values": []string{"1024x1024"}, "default": "1024x1024", "allowCustom": true},
+			"quality":               map[string]any{"supported": false, "values": []string{}, "default": "auto"},
+			"transparentBackground": map[string]any{"supported": false, "default": false},
+			"responseFormat":        map[string]any{"supported": false},
+			"outputFormat":          map[string]any{"supported": true, "values": []string{"png", "jpeg"}, "default": "png"},
+			"maxOutputs":            1,
+		}
+	}
+	fake := &fakeEnterprise{models: []map[string]any{
+		{"id": "good-image", "supported_endpoint_types": []string{"image-generation"}, "image_capabilities": validCap(2), "image_capabilities_version": "v1"},
+		{"id": "bad-image", "supported_endpoint_types": []string{"image-generation"}, "image_capabilities": validCap(3), "image_capabilities_version": "b1"},
+	}}
+	svc, store, _ := testService(t, fake)
+	if _, err := svc.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	waitState(t, svc, StateConnected)
+
+	// Persist userModelPreferences (pinned/hidden/defaultOptions) alongside config.
+	before, _, err := store.LoadEffectiveModelConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	before.Config["userModelPreferences"] = map[string]any{
+		"pinnedModels": []any{"beeftv::good-image"},
+		"hiddenModels": []any{"beeftv::bad-image"},
+	}
+	raw, _ := json.Marshal(before.Config)
+	if err := store.SaveLocalModelConfig(raw); err != nil {
+		t.Fatal(err)
+	}
+
+	// Corrupt bad-image while updating good-image to v2.
+	fake.mu.Lock()
+	fake.models = []map[string]any{
+		{"id": "good-image", "supported_endpoint_types": []string{"image-generation"}, "image_capabilities": validCap(8), "image_capabilities_version": "v2"},
+		{"id": "bad-image", "supported_endpoint_types": []string{"image-generation"}, "image_capabilities": map[string]any{"quality": "broken"}, "image_capabilities_version": "b2"},
+	}
+	fake.mu.Unlock()
+	if _, err := svc.RefreshCatalog(context.Background()); err != nil {
+		t.Fatalf("refresh aborted due to single malformed model: %v", err)
+	}
+	after, _, err := store.LoadEffectiveModelConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	channel := findChannel(after.Config["channels"].([]any), ChannelID)
+	goodProfile := refreshTestProfile(channel, "good-image")
+	badProfile := refreshTestProfile(channel, "bad-image")
+	if goodProfile["imageCapabilitiesVersion"] != "v2" {
+		t.Fatalf("good model did not update: %#v", goodProfile)
+	}
+	if badProfile["imageCapabilitiesVersion"] != "b1" {
+		t.Fatalf("bad model did not retain previous valid capability: %#v", badProfile)
+	}
+	prefs, _ := after.Config["userModelPreferences"].(map[string]any)
+	if prefs == nil || len(prefs["pinnedModels"].([]any)) != 1 || len(prefs["hiddenModels"].([]any)) != 1 {
+		t.Fatalf("userModelPreferences lost across refresh: %#v", prefs)
 	}
 }

@@ -4,33 +4,70 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
-	"infinite-canvas/backend/internal/modelcatalog"
 	"infinite-canvas/backend/internal/providerpreset"
 )
 
 // GenerationTarget freezes the paid inputs confirmed by the user. Delivered
 // resource IDs may change as dependencies finish; their source node IDs may not.
 type GenerationTarget struct {
-	NodeID           string            `json:"nodeId"`
-	Title            string            `json:"title"`
-	Kind             string            `json:"kind"`
-	ModelKey         string            `json:"modelKey"`
-	Prompt           string            `json:"prompt"`
-	Parameters       map[string]string `json:"parameters"`
-	Metadata         map[string]any    `json:"metadata,omitempty"`
-	ReferenceNodeIDs []string          `json:"referenceNodeIds"`
+	NodeID           string                   `json:"nodeId"`
+	Title            string                   `json:"title"`
+	Kind             string                   `json:"kind"`
+	ModelKey         string                   `json:"modelKey"`
+	Prompt           string                   `json:"prompt"`
+	Parameters       map[string]string        `json:"parameters"`
+	Metadata         map[string]any           `json:"metadata,omitempty"`
+	ReferenceNodeIDs []string                 `json:"referenceNodeIds"`
+	ExternalAssets   []ExternalAssetTargetRef `json:"externalAssets,omitempty"`
+}
+
+// NormalizeGenerationTarget canonicalizes nil vs empty collections so legacy
+// persisted plans (`"referenceNodeIds": null` / `"parameters": null`) compare
+// equal to freshly built targets.
+func NormalizeGenerationTarget(target GenerationTarget) GenerationTarget {
+	if target.Parameters == nil {
+		target.Parameters = map[string]string{}
+	}
+	if len(target.Metadata) == 0 {
+		target.Metadata = nil
+	}
+	if target.ReferenceNodeIDs == nil {
+		target.ReferenceNodeIDs = []string{}
+	}
+	target.ExternalAssets = NormalizeExternalAssetTargetRefs(target.ExternalAssets)
+	return target
+}
+
+func GenerationTargetEqual(left, right GenerationTarget) bool {
+	return reflect.DeepEqual(NormalizeGenerationTarget(left), NormalizeGenerationTarget(right))
+}
+
+func GenerationTargetsEqual(left, right []GenerationTarget) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for i := range left {
+		if !GenerationTargetEqual(left[i], right[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 type GenerationAuthorization struct {
 	SourceTurnID string             `json:"sourceTurnId"`
 	ProposalID   string             `json:"proposalId"`
 	Targets      []GenerationTarget `json:"targets"`
+	Regenerate   bool               `json:"regenerate,omitempty"`
+}
+
+func (a GenerationAuthorization) SamePlan(other GenerationAuthorization) bool {
+	return a.SourceTurnID == other.SourceTurnID && a.ProposalID == other.ProposalID && a.Regenerate == other.Regenerate && GenerationTargetsEqual(a.Targets, other.Targets)
 }
 
 type GenerationOrderStatus string
@@ -42,16 +79,17 @@ const (
 )
 
 type GenerationOrderTargetView struct {
-	NodeID           string            `json:"nodeId"`
-	Title            string            `json:"title"`
-	Kind             string            `json:"kind"`
-	Model            string            `json:"model"`
-	ModelKey         string            `json:"modelKey"`
-	Pricing          any               `json:"pricing"`
-	Prompt           string            `json:"prompt"`
-	Parameters       map[string]string `json:"parameters"`
-	Metadata         map[string]any    `json:"metadata,omitempty"`
-	ReferenceNodeIDs []string          `json:"referenceNodeIds"`
+	NodeID           string                   `json:"nodeId"`
+	Title            string                   `json:"title"`
+	Kind             string                   `json:"kind"`
+	Model            string                   `json:"model"`
+	ModelKey         string                   `json:"modelKey"`
+	Pricing          any                      `json:"pricing"`
+	Prompt           string                   `json:"prompt"`
+	Parameters       map[string]string        `json:"parameters"`
+	Metadata         map[string]any           `json:"metadata,omitempty"`
+	ReferenceNodeIDs []string                 `json:"referenceNodeIds"`
+	ExternalAssets   []ExternalAssetTargetRef `json:"externalAssets,omitempty"`
 }
 
 // GenerationOrder 是所有入口（内置助手、外部 MCP/CLI、确定性脚本）统一的生成单。
@@ -78,6 +116,8 @@ type GenerationOrder struct {
 	Targets             []GenerationTarget          `json:"targets"`
 	TargetViews         []GenerationOrderTargetView `json:"targetViews,omitempty"`
 	SourceTurnID        string                      `json:"sourceTurnId,omitempty"`
+	SessionID           string                      `json:"sessionId,omitempty"`
+	EstimatedCNY        *float64                    `json:"estimatedCny,omitempty"`
 	TaskIDs             []string                    `json:"taskIds,omitempty"`
 	Regenerate          bool                        `json:"regenerate,omitempty"`
 	ContinuationID      string                      `json:"continuationId,omitempty"`
@@ -85,12 +125,29 @@ type GenerationOrder struct {
 	UpdatedAt           string                      `json:"updatedAt"`
 }
 
+// IsOwnerConfirmed reports whether this order was confirmed by the workspace owner
+// (UI confirmation, owner-authenticated CLI, or server-enforced assistant auto-budget),
+// never by an external caller's auto mode.
+func (o GenerationOrder) IsOwnerConfirmed() bool {
+	if o.Status != GenerationOrderSubmitted {
+		return false
+	}
+	switch strings.TrimSpace(o.ApprovedBy) {
+	case "ui", "owner", "owner-cli":
+		return true
+	case ApprovedByAutoBudget:
+		return o.CallerKind == CallerAssistant
+	default:
+		return false
+	}
+}
+
 type AuthorizedGenerationAdmission interface {
 	SubmitAuthorizedGeneration(userID, turnID, canvasID string, targets []GenerationTarget) (any, error)
 }
 
-type ProposedGenerationRecorder interface {
-	RecordAssistantGenerationProposal(userID, turnID, canvasID string, proposal GenerationAuthorization) error
+type AuthorizedGenerationRegenerator interface {
+	RegenerateAuthorizedGeneration(userID, turnID, canvasID string, targets []GenerationTarget) (any, error)
 }
 
 // External clients own execution approval; they still use the same task admission.
@@ -156,12 +213,13 @@ func BuildGenerationOrderTargetViews(domain Domain, targets []GenerationTarget) 
 			Parameters:       params,
 			Metadata:         target.Metadata,
 			ReferenceNodeIDs: refs,
+			ExternalAssets:   NormalizeExternalAssetTargetRefs(target.ExternalAssets),
 		})
 	}
 	return views
 }
 
-const generationSubmitParams = `{"type":"object","properties":{"canvasId":{"type":"string"},"proposalId":{"type":"string"},"orderId":{"type":"string"},"nodeIds":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":8},"kind":{"type":"string","enum":["image","video","audio"]},"expectedRevision":{"type":"integer","minimum":1},"expectedModelConfigRevision":{"type":"integer","minimum":0}},"required":["canvasId","nodeIds"]}`
+const generationSubmitParams = `{"type":"object","properties":{"canvasId":{"type":"string"},"proposalId":{"type":"string"},"orderId":{"type":"string"},"nodeIds":{"type":"array","items":{"type":"string"},"minItems":1},"kind":{"type":"string","enum":["image","video","audio","mixed"]},"expectedRevision":{"type":"integer","minimum":1},"expectedModelConfigRevision":{"type":"integer","minimum":0}},"required":["canvasId","nodeIds"]}`
 
 // generationAdmissionMode 区分两种付费受理。参数、校验和审批流程相同，
 // 只有节点旧结果的释放规则不同（见 generation_resubmit.go）。
@@ -202,8 +260,8 @@ func admitGeneration(ctx *Context, raw json.RawMessage, mode generationAdmission
 	if !external && ctx.TurnID == "" {
 		return nil, PermissionDenied("production_authorization_required", "请先确认本次制作方案")
 	}
-	if strings.TrimSpace(args.CanvasID) == "" || len(args.NodeIDs) == 0 || len(args.NodeIDs) > 8 {
-		return nil, InvalidArg("invalid_batch", "canvasId 和 1 至 8 个 nodeIds 必填")
+	if strings.TrimSpace(args.CanvasID) == "" || len(args.NodeIDs) == 0 {
+		return nil, InvalidArg("invalid_batch", "canvasId 和至少 1 个 nodeIds 必填")
 	}
 	approvalMode := ctx.Caller.EffectiveApprovalMode()
 	orderRecorder, hasOrderRecorder := ctx.Domain.(GenerationOrderRecorder)
@@ -219,6 +277,9 @@ func admitGeneration(ctx *Context, raw json.RawMessage, mode generationAdmission
 			}
 			if order == nil || order.CanvasID != args.CanvasID {
 				return nil, NotFound("generation_order_not_found", "生成单不存在")
+			}
+			if order.CallerKind == CallerAssistant || strings.TrimSpace(order.SourceTurnID) != "" {
+				return nil, PermissionDenied("generation_approval_required", "内置助手的生成方案需由用户在界面确认或通过 beeftv approve 批准，外部客户端不能直接提交")
 			}
 			existingOrder = order
 		}
@@ -277,14 +338,19 @@ func admitGeneration(ctx *Context, raw json.RawMessage, mode generationAdmission
 	if external && args.ExpectedRevision != nil && currentRevision != *args.ExpectedRevision {
 		return nil, Conflict("revision_conflict", "画布已变化，请重新读取并确认生成内容", nil)
 	}
-	targets, err := GenerationTargets(ctx.Domain, doc, args.NodeIDs)
+	extResolver := externalAssetResolverFromContext(ctx)
+	targets, err := GenerationTargetsWithScope(ctx.Domain, doc, args.NodeIDs, extResolver)
 	if err != nil {
 		return nil, err
 	}
 	var modelConfigRevision int64
 	var firstChoice AssistantGenerationModel
+	filterKind := strings.ToLower(strings.TrimSpace(args.Kind))
+	if filterKind == "mixed" {
+		filterKind = ""
+	}
 	for i, target := range targets {
-		if args.Kind != "" && target.Kind != args.Kind {
+		if filterKind != "" && target.Kind != filterKind {
 			return nil, InvalidArg("generation_kind_mismatch", "请按素材类型分批生成")
 		}
 		if external {
@@ -309,7 +375,7 @@ func admitGeneration(ctx *Context, raw json.RawMessage, mode generationAdmission
 		n, _ := v.(map[string]any)
 		nodes[dependencyString(n, "id")] = n
 	}
-	if err = validateGenerationDependencies(doc, nodes, args.NodeIDs, args.Kind); err != nil {
+	if err = validateGenerationDependenciesWithScope(doc, nodes, args.NodeIDs, filterKind, extResolver); err != nil {
 		return nil, err
 	}
 	// 「每次问我」下 regenerate 不能自批：先在这张生成单上登记「原地重做」，
@@ -339,6 +405,14 @@ func admitGeneration(ctx *Context, raw json.RawMessage, mode generationAdmission
 		}, nil
 	}
 	if external {
+		var estimatedCNY *float64
+		if db := ctx.DB(); db != nil && !(approvalMode == ApprovalModeAsk && existingOrder != nil && existingOrder.IsOwnerConfirmed()) {
+			est, guardErr := CheckExternalGenerationGuardrail(db, ctx.Domain, ctx.UserID, nodes, targets, time.Now())
+			if guardErr != nil {
+				return nil, guardErr
+			}
+			estimatedCNY = est
+		}
 		port, ok := ctx.Domain.(ExternalGenerationAdmission)
 		if !ok {
 			return nil, Unsupported("generation_unavailable", "当前工作区不能提交生成")
@@ -347,9 +421,15 @@ func admitGeneration(ctx *Context, raw json.RawMessage, mode generationAdmission
 		if err != nil {
 			return nil, err
 		}
+		if outMap, ok := out.(map[string]any); ok && estimatedCNY != nil {
+			outMap["estimatedCny"] = *estimatedCNY
+		}
 		if hasOrderRecorder {
 			now := time.Now().UTC().Format(time.RFC3339)
 			order := buildSubmittedExternalOrder(ctx, args.CanvasID, proposalID, currentRevision, modelConfigRevision, firstChoice, targets, existingOrder, out, now, mode == generationRegenerate)
+			if estimatedCNY != nil {
+				order.EstimatedCNY = estimatedCNY
+			}
 			if err := orderRecorder.RecordGenerationOrder(ctx.UserID, order); err != nil {
 				return nil, AsError(err)
 			}
@@ -360,6 +440,16 @@ func admitGeneration(ctx *Context, raw json.RawMessage, mode generationAdmission
 			}
 		}
 		return out, nil
+	}
+	if out, handled, err := tryAdmitAssistantGenerationViaMandateInTx(ctx, args.CanvasID, proposalID, nodes, targets, mode == generationRegenerate); handled {
+		return out, err
+	}
+	if mode == generationRegenerate {
+		port, ok := ctx.Domain.(AuthorizedGenerationRegenerator)
+		if !ok {
+			return nil, Unsupported("generation_unavailable", "当前工作区不能自动原地重做")
+		}
+		return port.RegenerateAuthorizedGeneration(ctx.UserID, ctx.TurnID, args.CanvasID, targets)
 	}
 	port, ok := ctx.Domain.(AuthorizedGenerationAdmission)
 	if !ok {
@@ -378,7 +468,7 @@ func generationTargetsContainBatch(planned, batch []GenerationTarget) bool {
 	}
 	for _, item := range batch {
 		expected, ok := byID[item.NodeID]
-		if !ok || !reflect.DeepEqual(expected, item) {
+		if !ok || !GenerationTargetEqual(expected, item) {
 			return false
 		}
 	}
@@ -491,8 +581,16 @@ func extractSubmittedTaskIDs(submitResult any) []string {
 // GenerationTargets is shared by proposal, UI confirmation and submission so
 // the model cannot replace approved prompt/model/quantity between those steps.
 func GenerationTargets(domain Domain, doc map[string]any, ids []string) ([]GenerationTarget, error) {
-	if len(ids) == 0 || len(ids) > 24 {
-		return nil, InvalidArg("invalid_batch", "制作素材须为1至24项")
+	return GenerationTargetsWithScope(domain, doc, ids, nil)
+}
+
+// GenerationTargetsWithScope builds canonical generation targets while resolving
+// inline @[external:<id>] references from node metadata or the verified session
+// scope, and runs the single-source providerAsset preflight against the target
+// channel/model.
+func GenerationTargetsWithScope(domain Domain, doc map[string]any, ids []string, scope ExternalAssetResolver) ([]GenerationTarget, error) {
+	if len(ids) == 0 {
+		return nil, InvalidArg("invalid_batch", "制作素材至少需要 1 项")
 	}
 	nodes := map[string]map[string]any{}
 	graph := generationDependencyGraph{nodes: nodes, incoming: map[string][]string{}, config: map[string]string{}}
@@ -527,15 +625,12 @@ func GenerationTargets(domain Domain, doc map[string]any, ids []string) ([]Gener
 		if choice.ModelKey == "" || choice.KindMismatch {
 			return nil, PreconditionFailed("generation_model_unavailable", "素材模型暂不可用，请重新选择", nil)
 		}
-		prompt := dependencyString(meta, "composerContent")
+		prompt := effectiveGenerationPrompt(meta)
 		if prompt == "" {
-			prompt = dependencyString(meta, "prompt")
-		}
-		if strings.TrimSpace(prompt) == "" {
 			return nil, InvalidArg("missing_prompt", "制作素材缺少提示词或旁白文本")
 		}
 		parameters := map[string]string{}
-		for _, key := range []string{"size", "quality", "count", "transparentBackground", "seconds", "vquality", "generateAudio", "watermark", "audioVoice", "audioFormat", "audioSpeed", "audioPitch", "audioVolume", "audioInstructions", "videoStartFrameNodeId", "videoEndFrameNodeId", "videoMiddleFrameNodeId"} {
+		for _, key := range []string{"size", "quality", "count", "transparentBackground", "seconds", "vquality", "generateAudio", "watermark", "videoWebSearch", "audioVoice", "audioFormat", "audioSpeed", "audioPitch", "audioVolume", "audioInstructions", "videoStartFrameNodeId", "videoEndFrameNodeId", "videoMiddleFrameNodeId"} {
 			if v, ok := meta[key]; ok && v != nil {
 				parameters[key] = fmt.Sprint(v)
 			}
@@ -562,7 +657,7 @@ func GenerationTargets(domain Domain, doc map[string]any, ids []string) ([]Gener
 			}
 		}
 		var metadata map[string]any
-		for _, key := range []string{"videoEditOperation", "videoOperation", "videoMiddleFrameTime", "videoReferenceOrder", "videoH3Options", "providerOptions"} {
+		for _, key := range []string{"videoEditOperation", "videoOperation", "videoMiddleFrameTime", "videoReferenceOrder", "videoH3Options", "returnLastFrame", "providerOptions"} {
 			if value, ok := meta[key]; ok && value != nil {
 				if metadata == nil {
 					metadata = map[string]any{}
@@ -573,168 +668,40 @@ func GenerationTargets(domain Domain, doc map[string]any, ids []string) ([]Gener
 		if count := parameters["count"]; count != "" && count != "1" {
 			return nil, InvalidArg("production_image_count", "整片制作请为每张图片建立独立节点")
 		}
-		refs := graph.references(id, kind)
+		rawRefs := graph.references(id, kind)
+		orderedRefs := uniqueOrderedIDs(rawRefs)
+		refs := make([]string, len(orderedRefs))
+		copy(refs, orderedRefs)
 		sort.Strings(refs)
-		refs = uniqueTargetIDs(refs)
+		externalAssets, extErr := resolveNodeExternalAssets(n, scope)
+		if extErr != nil {
+			return nil, extErr
+		}
+		if err := validateTargetProviderAssets(domain, choice.ModelKey, orderedRefs, nodes, externalAssets); err != nil {
+			return nil, err
+		}
 		if kind == "video" {
 			var reconcileErr error
-			metadata, reconcileErr = reconcileCanvasVideoTarget(domain, choice.ModelKey, refs, graph, meta, parameters, metadata)
+			metadata, reconcileErr = reconcileCanvasVideoTarget(domain, choice.ModelKey, orderedRefs, externalAssets, graph, meta, parameters, metadata)
 			if reconcileErr != nil {
 				return nil, reconcileErr
 			}
 		}
-		targets = append(targets, GenerationTarget{NodeID: id, Title: dependencyString(n, "title"), Kind: kind, ModelKey: choice.ModelKey, Prompt: prompt, Parameters: parameters, Metadata: metadata, ReferenceNodeIDs: refs})
+		targets = append(targets, GenerationTarget{NodeID: id, Title: dependencyString(n, "title"), Kind: kind, ModelKey: choice.ModelKey, Prompt: prompt, Parameters: parameters, Metadata: metadata, ReferenceNodeIDs: refs, ExternalAssets: externalAssets})
 	}
 	return targets, nil
 }
 
-func resolveVideoMiddleFrameSupport(modelID string, videoProfile *modelcatalog.VideoCapabilityConfig, declared bool, managedBeefTV bool) string {
-	if videoProfile != nil && videoProfile.MiddleFrame != nil {
-		if *videoProfile.MiddleFrame {
-			return "supported"
-		}
-		return "unsupported"
-	}
-	if managedBeefTV {
-		if contract, ok := providerpreset.BeefTVVideoContract(modelID); ok && contract.MiddleFrame {
-			return "supported"
+func uniqueOrderedIDs(ids []string) []string {
+	out := make([]string, 0, len(ids))
+	seen := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if !seen[id] {
+			seen[id] = true
+			out = append(out, id)
 		}
 	}
-	if declared {
-		return "unsupported"
-	}
-	return "opaque"
-}
-
-func reconcileCanvasVideoTarget(domain Domain, modelKey string, refs []string, graph generationDependencyGraph, nodeMeta map[string]any, parameters map[string]string, metadata map[string]any) (map[string]any, error) {
-	if strings.TrimSpace(dependencyString(nodeMeta, "videoDraftTaskId")) != "" {
-		return metadata, nil
-	}
-	var rawVideoProfile, videoProfile *modelcatalog.VideoCapabilityConfig
-	declared := false
-	chID, modelID := modelcatalog.SplitModelKey(modelKey)
-	managedBeefTV := strings.EqualFold(strings.TrimSpace(chID), "beeftv")
-	if reader, ok := domain.(ModelCatalogReader); ok && reader != nil {
-		if catalog, err := reader.AgentModelCatalog(); err == nil && catalog != nil {
-			if foundChID, foundModel, found := findEstimateModel(catalog, modelKey); found {
-				if foundModel.ManagedBeefTV != nil {
-					managedBeefTV = *foundModel.ManagedBeefTV
-				} else {
-					managedBeefTV = strings.EqualFold(strings.TrimSpace(foundChID), "beeftv")
-				}
-				if capCfg := estimateCapability(foundModel.CapabilityConfig); capCfg != nil && capCfg.Video != nil {
-					rawVideoProfile = capCfg.Video
-					declared = foundModel.CapabilityDeclared == nil || *foundModel.CapabilityDeclared
-					if declared || slices.Contains(capCfg.Video.Operations, "reference_to_video") {
-						videoProfile = capCfg.Video
-					}
-				}
-			} else if len(catalog.Channels) > 0 {
-				managedBeefTV = false
-			}
-		}
-	}
-	var contract providerpreset.VideoContract
-	hasContract := false
-	if managedBeefTV {
-		contract, hasContract = providerpreset.BeefTVVideoContract(modelID)
-	}
-	middleFrameSupport := resolveVideoMiddleFrameSupport(modelID, rawVideoProfile, declared, managedBeefTV)
-	if middleFrameSupport == "unsupported" {
-		delete(parameters, "videoMiddleFrameNodeId")
-		delete(metadata, "videoMiddleFrameTime")
-	}
-	storedOp := strings.TrimSpace(dependencyString(nodeMeta, "videoEditOperation"))
-	if storedOp != "" && !slices.Contains([]string{"text_to_video", "image_to_video", "audio_to_video", "reference_to_video"}, storedOp) {
-		return metadata, nil
-	}
-	var imageCount, characterCount, videoCount, audioCount int
-	for _, refID := range refs {
-		refMeta := dependencyMetadata(graph.nodes[refID])
-		if dependencyString(refMeta, "workflowKind") == "character" {
-			characterCount++
-			continue
-		}
-		switch graph.label(refID) {
-		case "角色":
-			characterCount++
-		case "图片", "绘图":
-			imageCount++
-		case "视频":
-			videoCount++
-		case "音频":
-			audioCount++
-		}
-	}
-	visualCount := imageCount + characterCount
-	supportsRefVideo := videoProfile != nil && slices.Contains(videoProfile.Operations, "reference_to_video")
-	supportsImageVideo := videoProfile == nil || slices.Contains(videoProfile.Operations, "image_to_video")
-	frameMaxImages, frameMaxAudios := 2, 0
-	if videoProfile != nil && videoProfile.OperationReferences != nil {
-		frameRefs := modelcatalog.VideoReferencesForOperation(videoProfile, "image_to_video")
-		frameMaxImages = min(2, frameRefs.MaxImages)
-		frameMaxAudios = frameRefs.MaxAudios
-	} else {
-		hasContractFrameMaxImages := false
-		if hasContract {
-			if contractImg, ok := contract.OperationReferences["image_to_video"]["maxImages"]; ok {
-				frameMaxImages = min(2, contractImg)
-				hasContractFrameMaxImages = true
-			} else if !declared {
-				if maxImg, ok := contract.MaxReferences["image"]; ok {
-					frameMaxImages = min(2, maxImg)
-				}
-			}
-			if contractAud, ok := contract.OperationReferences["image_to_video"]["maxAudios"]; ok {
-				frameMaxAudios = contractAud
-			}
-		}
-		if videoProfile != nil {
-			if !hasContractFrameMaxImages {
-				frameMaxImages = min(2, videoProfile.References.MaxImages)
-			} else if declared && frameMaxImages > videoProfile.References.MaxImages {
-				frameMaxImages = min(2, videoProfile.References.MaxImages)
-			}
-			if !supportsRefVideo && declared {
-				frameMaxAudios = videoProfile.References.MaxAudios
-			} else if declared && frameMaxAudios > videoProfile.References.MaxAudios {
-				frameMaxAudios = videoProfile.References.MaxAudios
-			}
-		}
-	}
-	if declared && !supportsRefVideo && visualCount > 0 {
-		if !supportsImageVideo {
-			return nil, InvalidArg("video_reference_image_limit", "当前视频模型不支持参考图")
-		}
-		if visualCount > frameMaxImages {
-			return nil, InvalidArg("video_reference_image_limit", fmt.Sprintf("当前视频模型最多支持 %d 张首尾帧参考图", frameMaxImages))
-		}
-	}
-	if frameMaxImages < 2 && (declared || hasContract) {
-		delete(parameters, "videoEndFrameNodeId")
-	}
-	hasMiddleFrame := middleFrameSupport == "supported" && parameters["videoMiddleFrameNodeId"] != ""
-	nextOp := storedOp
-	if supportsRefVideo && (visualCount+videoCount+audioCount > 0) && (hasMiddleFrame || videoCount > 0 || characterCount > 0 || visualCount > frameMaxImages || (visualCount > 0 && audioCount > frameMaxAudios)) {
-		nextOp = "reference_to_video"
-	} else if storedOp == "reference_to_video" && declared && !supportsRefVideo && supportsImageVideo && videoCount == 0 && characterCount == 0 && imageCount > 0 && imageCount <= frameMaxImages && audioCount <= frameMaxAudios {
-		nextOp = "image_to_video"
-	} else if storedOp == "text_to_video" && supportsImageVideo && videoCount == 0 && characterCount == 0 && imageCount > 0 && imageCount <= frameMaxImages && audioCount <= frameMaxAudios {
-		nextOp = "image_to_video"
-	}
-	if nextOp != "" && nextOp != storedOp {
-		if metadata == nil {
-			metadata = map[string]any{}
-		}
-		metadata["videoEditOperation"] = nextOp
-	}
-	if nextOp == "reference_to_video" && (middleFrameSupport == "unsupported" || nextOp != storedOp) && middleFrameSupport != "supported" {
-		delete(parameters, "videoStartFrameNodeId")
-		delete(parameters, "videoEndFrameNodeId")
-		delete(parameters, "videoMiddleFrameNodeId")
-		delete(metadata, "videoMiddleFrameTime")
-	}
-	return metadata, nil
+	return out
 }
 
 func uniqueTargetIDs(ids []string) []string {

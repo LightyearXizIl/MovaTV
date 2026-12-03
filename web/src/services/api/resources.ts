@@ -1,4 +1,5 @@
 import { waitForRetryDelay } from "@/lib/retry-delay";
+import { isTrustedLocalOriginUrl } from "@/lib/desktop-shell";
 import { isLocalRuntimeMode } from "@/lib/runtime-mode";
 import { createClientId } from "@/lib/client-id";
 import { http, apiBaseURL, ApiError, type HttpRequestConfig } from "@/services/api/request";
@@ -32,6 +33,75 @@ export type AccountFileStorageUsage = {
     usedBytes: number;
     totalBytes: number;
 };
+
+export type ExtractedVideoFrameItem = {
+    timeMs: number;
+    resource: RemoteResource;
+};
+
+export type ExtractedVideoFrameFailure = {
+    timeMs: number;
+    reason: string;
+};
+
+export type ExtractResourceVideoFramesRequest = {
+    preset?: "first" | "last";
+    timesMs?: number[];
+};
+
+export type ExtractResourceVideoFramesResponse = {
+    frames: ExtractedVideoFrameItem[];
+    failures?: ExtractedVideoFrameFailure[];
+    durationMs?: number;
+};
+
+export type SeparateResourceVideoAudioResponse = {
+    audio: RemoteResource;
+    mutedVideo: RemoteResource;
+    durationMs?: number;
+};
+
+const VIDEO_DERIVE_REQUEST_TIMEOUT_MS = 120_000;
+
+export async function extractResourceVideoFrames(
+    id: string,
+    payload: ExtractResourceVideoFramesRequest,
+    options?: { idempotencyKey?: string; signal?: AbortSignal },
+) {
+    const base = uploadConfig(options?.idempotencyKey);
+    const data = await http.post<ExtractResourceVideoFramesResponse>(
+        `/resources/${encodeURIComponent(id)}/frames`,
+        payload,
+        {
+            ...base,
+            signal: options?.signal,
+            timeout: VIDEO_DERIVE_REQUEST_TIMEOUT_MS,
+        },
+    );
+    for (const item of data.frames || []) {
+        if (item?.resource?.id) rememberResource(item.resource);
+    }
+    return data;
+}
+
+export async function separateResourceVideoAudio(
+    id: string,
+    options?: { idempotencyKey?: string; signal?: AbortSignal },
+) {
+    const base = uploadConfig(options?.idempotencyKey);
+    const data = await http.post<SeparateResourceVideoAudioResponse>(
+        `/resources/${encodeURIComponent(id)}/separate-audio`,
+        {},
+        {
+            ...base,
+            signal: options?.signal,
+            timeout: VIDEO_DERIVE_REQUEST_TIMEOUT_MS,
+        },
+    );
+    if (data.audio?.id) rememberResource(data.audio);
+    if (data.mutedVideo?.id) rememberResource(data.mutedVideo);
+    return data;
+}
 
 export async function prepareResourcePlayback(id: string, config?: HttpRequestConfig) {
     const data = await http.post<{ resource: RemoteResource }>(`/resources/${encodeURIComponent(id)}/playback`, {}, config);
@@ -102,18 +172,6 @@ export function readLocalCanvasDocumentLimitMB(): number {
     return DEFAULT_CANVAS_DOCUMENT_LIMIT_MB;
 }
 
-export async function getAccountFileStorageUsage() {
-    const data = await http.get<{ usage: AccountFileStorageUsage; canvasDocumentMB?: number }>("/resources/storage-usage");
-    if (typeof data.canvasDocumentMB === "number" && Number.isInteger(data.canvasDocumentMB) && data.canvasDocumentMB >= 0) {
-        try {
-            localStorage.setItem(CANVAS_DOCUMENT_LIMIT_STORAGE_KEY, String(data.canvasDocumentMB));
-        } catch {
-            // Ignore storage write failures.
-        }
-    }
-    return data.usage;
-}
-
 export async function getCanvasDocumentLimitMB(): Promise<number> {
     try {
         const data = await http.get<{ usage?: AccountFileStorageUsage; canvasDocumentMB?: number }>("/resources/storage-usage");
@@ -171,6 +229,21 @@ export function ownedResourceIdFromMediaRef(storageKey?: string, url?: string) {
     return resourceIdFromTrustedLocalFileUrl(url);
 }
 
+export function ownedResourceStorageKey(storageKey?: string, url?: string) {
+    const explicit = storageKey?.trim() || "";
+    if (explicit) return explicit;
+    const fromUrl = ownedResourceIdFromMediaRef(undefined, url);
+    return fromUrl ? `resource:${fromUrl}` : "";
+}
+
+export function isProtectedResourceFileUrl(url?: string) {
+    return Boolean(url?.trim() && ownedResourceIdFromMediaRef(undefined, url));
+}
+
+export function renderableMediaUrl(url?: string) {
+    return url && !isProtectedResourceFileUrl(url) ? url : "";
+}
+
 function resourceIdFromResourceFilePath(path: string) {
     const match = path.match(RESOURCE_FILE_PATH);
     if (!match) return "";
@@ -182,14 +255,10 @@ function resourceIdFromResourceFilePath(path: string) {
 }
 
 function resourceIdFromTrustedLocalFileUrl(url: string) {
+    if (!isTrustedLocalOriginUrl(url)) return "";
     try {
         const parsed = new URL(url, "http://127.0.0.1");
-        if (parsed.protocol === "wails:") return resourceIdFromResourceFilePath(parsed.pathname);
-        if ((parsed.protocol === "http:" || parsed.protocol === "https:") && (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost")) {
-            return resourceIdFromResourceFilePath(parsed.pathname);
-        }
-        if (url.startsWith("/")) return resourceIdFromResourceFilePath(parsed.pathname);
-        return "";
+        return resourceIdFromResourceFilePath(parsed.pathname);
     } catch {
         return "";
     }
@@ -234,9 +303,13 @@ export async function uploadResourceFile(
         progress.done("文件已确认并保存");
         return data.resource;
     } catch (error) {
-        
-        progress.fail("文件保存未完成，请查看上传提示后重试");
-        throw normalizeUploadError(error);
+        if (error instanceof DOMException && error.name === "AbortError") {
+            progress.dismiss();
+            throw error;
+        }
+        const normalized = normalizeUploadError(error);
+        progress.fail(normalized.message || "文件保存未完成，请稍后重试");
+        throw normalized;
     }
 }
 
@@ -480,6 +553,7 @@ function extensionFromMime(mimeType: string, kind: string) {
     if (mimeType.includes("jpeg")) return "jpg";
     if (mimeType.includes("webp")) return "webp";
     if (mimeType.includes("gif")) return "gif";
+    if (mimeType.startsWith("audio/") && (mimeType.includes("mp4") || mimeType.includes("m4a"))) return "m4a";
     if (mimeType.includes("mp4")) return "mp4";
     if (mimeType.includes("webm")) return "webm";
     if (mimeType.includes("mpeg")) return "mp3";

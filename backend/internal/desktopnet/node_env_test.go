@@ -6,6 +6,7 @@ import (
 )
 
 func TestNodeProxyEnvironmentProjectsExistingDesktopSelection(t *testing.T) {
+	useSystemProxyMode(t)
 	windows := parseWindowsProxy("http=127.0.0.1:8080;https=127.0.0.1:7890", "*.internal;<local>")
 	mac := parseMacProxy("HTTPEnable : 1\nHTTPProxy : 127.0.0.1\nHTTPPort : 8080\nHTTPSEnable : 1\nHTTPSProxy : 127.0.0.1\nHTTPSPort : 7890\nExcludeSimpleHostnames : 1")
 	for _, system := range []systemProxySettings{windows, mac} {
@@ -43,6 +44,7 @@ func TestNodeProxyEnvironmentProjectsExistingDesktopSelection(t *testing.T) {
 }
 
 func TestNodeProxyEnvironmentPreservesExplicitSelectionAndWildcard(t *testing.T) {
+	useSystemProxyMode(t)
 	for _, bypass := range []string{"*", "other.invalid, *", "*.internal"} {
 		input := []string{"PATH=/fixture", "HTTP_PROXY=http://old:1", "HTTP_PROXY=http://upper:2", "http_proxy=http://lower:3", "HTTPS_PROXY=http://upper:4", "https_proxy=http://lower:5", "NO_PROXY=" + bypass, "no_proxy=wrong.invalid", "ALL_PROXY=http://wrong:6"}
 		out := nodeProxyEnvironment(input, "https://remote.invalid", func() systemProxySettings {
@@ -64,6 +66,10 @@ func TestNodeProxyEnvironmentPreservesExplicitSelectionAndWildcard(t *testing.T)
 	if strings.Contains(values["NO_PROXY"], "remote.invalid") || values["HTTPS_PROXY"] != "http://[broken" {
 		t.Fatal("invalid explicit proxy silently became direct")
 	}
+}
+
+func nodeProxyEnvironment(inherited []string, modelBaseURL string, systemReader func() systemProxySettings) []string {
+	return nodeProxyEnvironmentWithMode(inherited, modelBaseURL, CurrentMode(), systemReader)
 }
 
 func nodeEnvMap(t *testing.T, env []string) map[string]string {

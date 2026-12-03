@@ -108,3 +108,149 @@ func TestManagedImageOptionsFollowCatalogCapability(t *testing.T) {
 		t.Fatal("non-Seedream managed image options must not leak residual seedreamWatermark=true")
 	}
 }
+
+func TestManagedImageOptionsGenericDeclaredControlsAndOutputFormats(t *testing.T) {
+	gpt26 := mustNormalizeImageProfile(t, `{
+		"references":{"promptMaxChars":0,"maxImages":16,"maxImageBytes":0,"maskSupported":true},
+		"size":{"parameter":"size","values":["1024x1024","1536x864","2560x1440"],"default":"1024x1024","allowCustom":true},
+		"quality":{"supported":true,"values":["low","medium","high","xhigh","max"],"default":"medium"},
+		"transparentBackground":{"supported":true,"default":false},
+		"responseFormat":{"supported":false},
+		"outputFormat":{"supported":true,"values":["png","jpeg","gif","svg"],"default":"png"},
+		"controls":{
+			"complexity":{"type":"string","enum":["low","medium","high"],"default":"medium"},
+			"frame_count":{"type":"integer","min":2,"max":16,"step":1,"visible_when":{"output_format":"gif"}},
+			"frame_duration_ms":{"type":"integer","min":10,"max":10000,"step":10,"visible_when":{"output_format":"gif"}},
+			"svg.reasoning.effort":{"type":"string","enum":["low","medium","high"],"default":"medium","visible_when":{"output_format":"svg"}}
+		},
+		"maxOutputs":8
+	}`)
+
+	gifOpts := managedImageOptions(Input{
+		Config: Config{
+			Model:        "gpt-image-2.6",
+			Size:         "1536x864",
+			OutputFormat: "gif",
+			ImageControls: map[string]any{
+				"complexity":           "high",
+				"frame_count":          8,
+				"frame_duration_ms":    200,
+				"svg.reasoning.effort": "low",
+			},
+		},
+		ImageCapability: gpt26,
+	})
+	if gifOpts["output_format"] != "gif" || gifOpts["complexity"] != "high" || gifOpts["frame_count"] != int64(8) || gifOpts["frame_duration_ms"] != int64(200) {
+		t.Fatalf("unexpected gif options: %#v", gifOpts)
+	}
+	if _, leaked := gifOpts["svg"]; leaked {
+		t.Fatalf("svg control leaked when output_format=gif: %#v", gifOpts)
+	}
+
+	svgOpts := managedImageOptions(Input{
+		Config: Config{
+			Model:        "gpt-image-2.6",
+			OutputFormat: "svg",
+			ImageControls: map[string]any{
+				"frame_count":          8,
+				"svg.reasoning.effort": "high",
+			},
+		},
+		ImageCapability: gpt26,
+	})
+	if svgOpts["output_format"] != "svg" {
+		t.Fatalf("expected svg output_format, got %#v", svgOpts)
+	}
+	if _, leaked := svgOpts["frame_count"]; leaked {
+		t.Fatalf("gif control leaked when output_format=svg: %#v", svgOpts)
+	}
+	svgMap, _ := svgOpts["svg"].(map[string]any)
+	reasoning, _ := svgMap["reasoning"].(map[string]any)
+	if reasoning["effort"] != "high" {
+		t.Fatalf("expected nested svg.reasoning.effort=high, got %#v", svgOpts)
+	}
+
+	// Seedream 5.5 layer_decomposition_options gated on layer_decomposition=true
+	seedream55 := mustNormalizeImageProfile(t, `{
+		"references":{"promptMaxChars":0,"maxImages":10,"maxImageBytes":0,"maskSupported":false},
+		"size":{"parameter":"size","values":["1K","1.5K","2K"],"default":"2K","allowCustom":true},
+		"quality":{"supported":false,"values":[],"default":"standard"},
+		"transparentBackground":{"supported":true,"default":false},
+		"responseFormat":{"supported":false},
+		"outputFormat":{"supported":true,"values":["png","jpeg"],"default":"png"},
+		"controls":{
+			"layer_decomposition":{"type":"boolean","default":false},
+			"layer_decomposition_options.max_images":{"type":"integer","min":2,"max":100,"step":1,"visible_when":{"layer_decomposition":true}},
+			"layer_decomposition_options.text_recognition":{"type":"boolean","default":true,"visible_when":{"layer_decomposition":true}}
+		},
+		"maxOutputs":1
+	}`)
+	layerOpts := managedImageOptions(Input{
+		Config: Config{
+			Model:        "dola-seedream-5-5-261028",
+			SeedreamMode: "layers",
+			ImageControls: map[string]any{
+				"layer_decomposition_options.max_images":       24,
+				"layer_decomposition_options.text_recognition": false,
+			},
+		},
+		ImageCapability: seedream55,
+	})
+	layerMap, _ := layerOpts["layer_decomposition_options"].(map[string]any)
+	if layerMap["max_images"] != int64(24) || layerMap["text_recognition"] != false {
+		t.Fatalf("expected nested layer_decomposition_options, got %#v", layerOpts)
+	}
+
+	// Generalized NormalizePixelSize covers extended and custom ratios
+	for ratio, want := range map[string]string{"4:5": "1024x1280", "5:4": "1280x1024", "9:21": "1008x2352", "1:8": "384x3072", "8:1": "3072x384"} {
+		if got := NormalizePixelSize(ratio); got != want {
+			t.Fatalf("NormalizePixelSize(%q) = %q, want %q", ratio, got, want)
+		}
+	}
+	if got := NormalizePixelSize("7:5"); got == "" {
+		t.Fatal("NormalizePixelSize(7:5) returned empty")
+	}
+
+	// Midjourney legacy 3360x1440 must map to 2K 3376x1440 (never downgrade to 1K 1680x720),
+	// and bare ratios under alphabetically sorted multi-channel Values must stay 1K (default tier).
+	mjCatalog := mustNormalizeImageProfile(t, `{
+		"references":{"promptMaxChars":0,"maxImages":1,"maxImageBytes":0,"maskSupported":false},
+		"size":{
+			"parameter":"size",
+			"values":["1024x1024","1552x3104","1680x720","1792x2688","1856x2464","1:1","1:2","2:3","3:4","3376x1440","768x1536","896x1344","928x1232"],
+			"default":"1024x1024",
+			"allowCustom":false,
+			"presets":[
+				{"tier":"1k","ratio":"1:1","size":"1024x1024","width":1024,"height":1024},
+				{"tier":"1k","ratio":"3:4","size":"928x1232","width":928,"height":1232},
+				{"tier":"1k","ratio":"2:3","size":"896x1344","width":896,"height":1344},
+				{"tier":"1k","ratio":"21:9","size":"1680x720","width":1680,"height":720},
+				{"tier":"1k","ratio":"1:2","size":"768x1536","width":768,"height":1536},
+				{"tier":"2k","ratio":"3:4","size":"1856x2464","width":1856,"height":2464},
+				{"tier":"2k","ratio":"2:3","size":"1792x2688","width":1792,"height":2688},
+				{"tier":"2k","ratio":"21:9","size":"3376x1440","width":3376,"height":1440},
+				{"tier":"2k","ratio":"1:2","size":"1552x3104","width":1552,"height":3104}
+			]
+		},
+		"quality":{"supported":false,"values":[],"default":"auto"},
+		"transparentBackground":{"supported":false,"default":false},
+		"responseFormat":{"supported":false},
+		"outputFormat":{"supported":false},
+		"maxOutputs":4,
+		"fixedOutputs":4
+	}`)
+	for rawSize, wantSize := range map[string]string{
+		"3360x1440": "3376x1440",
+		"1:2":       "768x1536",
+		"2:3":       "896x1344",
+		"3:4":       "928x1232",
+	} {
+		opts := managedImageOptions(Input{
+			Config:          Config{Model: "midjourney-v8.2", Size: rawSize, Count: "4"},
+			ImageCapability: mjCatalog,
+		})
+		if got := opts["size"]; got != wantSize {
+			t.Fatalf("managedImageOptions(size=%q) = %v, want %q", rawSize, got, wantSize)
+		}
+	}
+}

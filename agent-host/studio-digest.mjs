@@ -1,7 +1,32 @@
 // 制作现场：把整张画布压成助手每轮都能一眼看懂的几百字，
 // 以及“上一次对话结束后别人（用户、生成任务）又改了什么”的差异说明。
 // 纯函数、无 IO、结果确定（同一画布状态永远得到同一段文字），便于提示词缓存与测试。
-import { getCurrentSystemMessage } from '@earendil-works/pi-ai/utils/transcript';
+// 通用单调媒体裁剪与系统头归一化原语位于 ./extensions/pi-creative-media/media-retention.mjs，
+// 本文件仅绑定 BeefTV 的 <beeftv_studio>/<beeftv_plan> 摘要、持久化文档 kind 与中文占位文案。
+import {
+  DEFAULT_MAX_REQUEST_BYTES,
+  formatDegradedMediaPlaceholder,
+} from './extensions/pi-creative-media/media-payload.mjs';
+import {
+  DEFAULT_MIN_PRUNE_IMAGE_CHARS,
+  applyMonotoneMediaCutoff as applyGenericMonotoneMediaCutoff,
+  createMediaRetentionDoc,
+  evaluateMonotoneMediaCutoff as evaluateGenericMonotoneMediaCutoff,
+  normalizeSystemHeaderMessages as normalizeGenericSystemHeaderMessages,
+  stripHistoricalToolImages as stripGenericHistoricalToolImages,
+  syncMonotoneMediaCutoff as syncGenericMonotoneMediaCutoff,
+  withStableSystemHeader as withGenericStableSystemHeader,
+} from './extensions/pi-creative-media/media-retention.mjs';
+import { MEDIA_PART_MARKER, MEDIA_REFERENCE_MARKER } from './media-content.mjs';
+
+export const MediaRetentionDoc = createMediaRetentionDoc('beeftv.media_retention');
+
+// 单调媒体裁剪总内联图字符阈值（默认 ~4MB base64 ≈ 3MB 原始图片字节）：
+// 仅在压缩或累计内联图体积超出阈值时单调推进 cutoff，正常相邻视觉轮次绝不改写历史前缀，保护 KV Prompt Cache。
+export const DEFAULT_MAX_INLINE_IMAGE_CHARS = (() => {
+  const raw = Number(process.env.BEEFTV_AGENT_MAX_INLINE_IMAGE_CHARS || 0);
+  return Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : 4 * 1024 * 1024;
+})();
 
 const TYPE_LABEL = {
   image: '图片', video: '视频', audio: '音频', text: '文本', markdown: '文档', script: '分镜板',
@@ -9,7 +34,7 @@ const TYPE_LABEL = {
 };
 const MEDIA = new Set(['image', 'video', 'audio']);
 
-const HEADER_SECTION_ORDER = ['instructions', 'beeftv_skill_catalog'];
+const HEADER_SECTION_ORDER = ['instructions', 'beeftv_skill_catalog', 'codemode'];
 
 function extractMessageText(message) {
   if (!message) return '';
@@ -23,10 +48,8 @@ function extractMessageText(message) {
 const SERIALIZED_STUDIO_TAIL_RE =
   /^(?:\[系统恢复：以下技能之前已加载，因对话被压缩，原文补回。[\s\S]*<\/skill>(?:\n\n|$))?(?:<beeftv_plan>\n[\s\S]*\n<\/beeftv_plan>(?:\n\n|$))?(?:<beeftv_studio>\n[\s\S]*\n<\/beeftv_studio>)?$/;
 
-export function isTransientStudioTailMessage(message) {
-  if (!message || message.role !== 'user') return false;
-  if (message.transientStudioTail === true) return true;
-  const text = extractMessageText(message).trim();
+export function isTransientStudioTailText(raw) {
+  const text = typeof raw === 'string' ? raw.trim() : '';
   if (!text) return false;
   return (
     (text.startsWith('<beeftv_studio>\n') ||
@@ -36,146 +59,90 @@ export function isTransientStudioTailMessage(message) {
   );
 }
 
-const HISTORICAL_TOOL_IMAGE_OMITTED_TEXT =
-  '[历史媒体预览图已省略，如需复查概览请调 media_overview，查看原图或局部细节请调 media_inspect]';
-// 仅裁剪 >=16KB base64 的真实媒体预览图；几百字节的小占位图/图标直接保留以维持前缀缓存字节一致。
-const DEFAULT_MIN_PRUNE_IMAGE_CHARS = 16 * 1024;
-
-function isToolResultMessage(message) {
-  return message?.role === 'toolResult' || message?.role === 'tool';
-}
-
-function isPrunableImagePart(part, minChars = DEFAULT_MIN_PRUNE_IMAGE_CHARS) {
-  return part?.type === 'image' && typeof part.data === 'string' && part.data.length >= minChars;
-}
-
-function hasPrunableImagePart(message, minChars = DEFAULT_MIN_PRUNE_IMAGE_CHARS) {
-  return Array.isArray(message?.content) && message.content.some((part) => isPrunableImagePart(part, minChars));
-}
-
-function isSupplementUserMessage(message) {
+export function isTransientStudioTailMessage(message) {
   if (!message || message.role !== 'user') return false;
-  return extractMessageText(message).includes('[BEEFTV_INPUT:');
+  if (message.transientStudioTail === true) return true;
+  return isTransientStudioTailText(extractMessageText(message));
 }
 
-function assistantToolNames(message) {
-  if (!message || message.role !== 'assistant') return [];
-  const names = [];
-  if (Array.isArray(message.content)) {
-    for (const part of message.content) {
-      if (part?.type === 'toolCall' && typeof part.name === 'string') {
-        names.push(part.name);
-      }
-    }
-  }
-  if (Array.isArray(message.tool_calls)) {
-    for (const call of message.tool_calls) {
-      const name = call?.function?.name || call?.name;
-      if (typeof name === 'string') names.push(name);
-    }
-  }
-  return names;
+const HISTORICAL_TOOL_IMAGE_OMITTED_TEXT =
+  '[此前已展示过的历史媒体预览图已在后续步骤折叠以节省上下文；如需复查概览请调 media_overview，查看原图或局部细节请调 media_inspect]';
+const HISTORICAL_FILE_IMAGE_OMITTED_TEXT =
+  '[此前已展示过的文档扫描页画面已在后续步骤折叠以节省上下文；你此前据此读取并记录的内容仍然有效，如需再次查看请重新调用 file_read]';
+
+function isFileReadToolResult(message) {
+  const name = typeof message?.toolName === 'string' ? message.toolName : typeof message?.name === 'string' ? message.name : '';
+  if (name === 'file_read' || name === 'file.read') return true;
+  if (!Array.isArray(message?.content)) return false;
+  const firstText = message.content.find((part) => part?.type === 'text' && typeof part.text === 'string')?.text || '';
+  return firstText.includes('"op":"file.read"') || firstText.includes('"format":"pdf-images"');
 }
 
-const NON_MUTATING_CONTINUATION_TOOLS = new Set([
-  'plan_update',
-  'plan.update',
-  'canvas_get',
-  'canvas.get',
-  'skill_load',
-  'skill.load',
-  'task_list',
-  'task.list',
-  'task_get',
-  'task.get',
-]);
-
-function isKeepImageContinuationTool(name) {
-  if (typeof name !== 'string') return false;
-  return name.startsWith('media_') || name.startsWith('media.') || NON_MUTATING_CONTINUATION_TOOLS.has(name);
+function formatBeefTVOmittedImageText(message) {
+  return isFileReadToolResult(message)
+    ? HISTORICAL_FILE_IMAGE_OMITTED_TEXT
+    : HISTORICAL_TOOL_IMAGE_OMITTED_TEXT;
 }
 
-// 仅在当轮模型尚未完成画面消费（或仍在连续 media_* 探查及 plan_update/canvas_get 只读核对链内）时保留
-// toolResult 中的内联大图；一旦进入下一轮用户消息，或模型已基于画面发起画布写入/生成提案或收到新一批图片，
-// 就将历史 toolResult 中的 base64 大图替换为简短说明（不改写 SQLite 持久记录），避免重复上传数 MB base64。
-export function pruneHistoricalToolImages(messages = [], { minImageChars = DEFAULT_MIN_PRUNE_IMAGE_CHARS } = {}) {
-  return messages.map((message, idx) => {
-    if (!isToolResultMessage(message) || !hasPrunableImagePart(message, minImageChars)) return message;
-    let firstAssistantAfter = -1;
-    let shouldPrune = false;
-    for (let j = idx + 1; j < messages.length; j++) {
-      const later = messages[j];
-      if (!later) continue;
-      if (later.role === 'user' && !isTransientStudioTailMessage(later) && !isSupplementUserMessage(later)) {
-        shouldPrune = true;
-        break;
-      }
-      if (later.role === 'assistant') {
-        firstAssistantAfter = j;
-        break;
-      }
-    }
-    if (!shouldPrune && firstAssistantAfter >= 0) {
-      for (let k = firstAssistantAfter; k < messages.length; k++) {
-        const later = messages[k];
-        if (!later) continue;
-        if (later.role === 'user' && !isTransientStudioTailMessage(later) && !isSupplementUserMessage(later)) {
-          shouldPrune = true;
-          break;
-        }
-        if (k > firstAssistantAfter && isToolResultMessage(later) && hasPrunableImagePart(later, minImageChars)) {
-          shouldPrune = true;
-          break;
-        }
-        if (later.role === 'assistant') {
-          const names = assistantToolNames(later);
-          if (names.length === 0 || names.some((name) => !isKeepImageContinuationTool(name))) {
-            shouldPrune = true;
-            break;
-          }
-        }
-      }
-    }
-    if (!shouldPrune) return message;
-    return {
-      ...message,
-      content: message.content.map((part) =>
-        isPrunableImagePart(part, minImageChars) ? { type: 'text', text: HISTORICAL_TOOL_IMAGE_OMITTED_TEXT } : part,
-      ),
-    };
+const BEEFTV_RETENTION_DEFAULTS = {
+  mediaPartMarker: MEDIA_PART_MARKER,
+  mediaReferenceMarker: MEDIA_REFERENCE_MARKER,
+  formatOmittedImageText: formatBeefTVOmittedImageText,
+  formatDegradedNativePlaceholder: (refOrPart) => formatDegradedMediaPlaceholder(refOrPart, 'budget_exceeded'),
+};
+
+export function evaluateMonotoneMediaCutoff(messages = [], options = {}) {
+  return evaluateGenericMonotoneMediaCutoff(messages, {
+    maxInlineImageChars: DEFAULT_MAX_INLINE_IMAGE_CHARS,
+    maxNativeMediaBytes: DEFAULT_MAX_REQUEST_BYTES,
+    minImageChars: DEFAULT_MIN_PRUNE_IMAGE_CHARS,
+    mediaPartMarker: MEDIA_PART_MARKER,
+    mediaReferenceMarker: MEDIA_REFERENCE_MARKER,
+    ...options,
   });
 }
 
-// Pin stable system sections from the initial system message in deterministic
-// key order (instructions first, beeftv_skill_catalog second), falling back to
-// getCurrentSystemMessage only if a section was absent on messages[0]. Even if
-// a session is reopened after a restart and a later turn emits a modified catalog
-// delta, pinning from messages[0] keeps the leading header byte-identical.
-export function normalizeSystemHeaderMessages(messages = []) {
-  const firstSystemIdx = messages.findIndex((m) => m && m.role === 'system');
-  if (firstSystemIdx < 0) return messages.slice();
-  const initialSections = messages[firstSystemIdx]?.sections || {};
-  const replayed = getCurrentSystemMessage(messages);
-  const rawSections = replayed?.sections || {};
-  const orderedSections = {};
-  for (const key of HEADER_SECTION_ORDER) {
-    const initialVal = initialSections[key];
-    const val = typeof initialVal === 'string' && initialVal.length > 0 ? initialVal : rawSections[key];
-    if (typeof val === 'string' && val.length > 0 && !(key in initialSections && initialVal === null)) {
-      orderedSections[key] = val;
-    }
-  }
-  return messages.flatMap((message, idx) => {
-    if (!message || message.role !== 'system') return [message];
-    if (idx === firstSystemIdx) {
-      return [{ ...message, content: '', sections: orderedSections }];
-    }
-    const hasToolsAdded = Array.isArray(message.toolsAdded) && message.toolsAdded.length > 0;
-    const hasToolsRemoved = Array.isArray(message.toolsRemoved) && message.toolsRemoved.length > 0;
-    if (!hasToolsAdded && !hasToolsRemoved) return [];
-    const nextMsg = { ...message, content: '' };
-    delete nextMsg.sections;
-    return [nextMsg];
+export function applyMonotoneMediaCutoff(messages = [], options = {}) {
+  return applyGenericMonotoneMediaCutoff(messages, {
+    minImageChars: DEFAULT_MIN_PRUNE_IMAGE_CHARS,
+    ...BEEFTV_RETENTION_DEFAULTS,
+    ...options,
+  });
+}
+
+export function stripHistoricalToolImages(messages = [], options = {}) {
+  return stripGenericHistoricalToolImages(messages, {
+    minImageChars: DEFAULT_MIN_PRUNE_IMAGE_CHARS,
+    ...BEEFTV_RETENTION_DEFAULTS,
+    ...options,
+  });
+}
+
+export async function syncMonotoneMediaCutoff(runtime, context, messages, messageEntryId, options = {}) {
+  return syncGenericMonotoneMediaCutoff(runtime, context, messages, messageEntryId, {
+    doc: MediaRetentionDoc,
+    maxInlineImageChars: DEFAULT_MAX_INLINE_IMAGE_CHARS,
+    maxNativeMediaBytes: DEFAULT_MAX_REQUEST_BYTES,
+    minImageChars: DEFAULT_MIN_PRUNE_IMAGE_CHARS,
+    mediaPartMarker: MEDIA_PART_MARKER,
+    mediaReferenceMarker: MEDIA_REFERENCE_MARKER,
+    ...options,
+  });
+}
+
+export function normalizeSystemHeaderMessages(messages = [], options = {}) {
+  return normalizeGenericSystemHeaderMessages(messages, {
+    headerSectionOrder: HEADER_SECTION_ORDER,
+    ...options,
+  });
+}
+
+export function withStableSystemHeader(messages = [], options = {}) {
+  return withGenericStableSystemHeader(messages, {
+    headerSectionOrder: HEADER_SECTION_ORDER,
+    minImageChars: DEFAULT_MIN_PRUNE_IMAGE_CHARS,
+    ...BEEFTV_RETENTION_DEFAULTS,
+    ...options,
   });
 }
 
@@ -187,12 +154,11 @@ export function withCurrentStudio(messages, digest, options = {}) {
     includeStudio = true,
     planText = '',
     restoredSkillsText = '',
+    mediaCutoffEntryId = 0,
+    mediaCutoffMessageIndex = 0,
+    messageEntryId = null,
+    minImageChars = DEFAULT_MIN_PRUNE_IMAGE_CHARS,
   } = options || {};
-  const normalized = pruneHistoricalToolImages(
-    normalizeSystemHeaderMessages(messages).filter(
-      (message, idx, arr) => !(idx === arr.length - 1 && message?.transientStudioTail === true),
-    ),
-  );
   const tailBlocks = [];
   if (typeof restoredSkillsText === 'string' && restoredSkillsText.trim()) {
     tailBlocks.push(restoredSkillsText.trim());
@@ -211,18 +177,15 @@ export function withCurrentStudio(messages, digest, options = {}) {
       '当前画布无法读取，现场状态未知。不要使用历史快照推断当前内容；本次相关写入已暂停，请说明读取失败后再继续。';
     tailBlocks.push(`<beeftv_studio>\n${studioText}\n</beeftv_studio>`);
   }
-  if (tailBlocks.length === 0) {
-    return normalized;
-  }
-  return [
-    ...normalized,
-    {
-      role: 'user',
-      transientStudioTail: true,
-      content: [{ type: 'text', text: tailBlocks.join('\n\n') }],
-      timestamp: Date.now(),
-    },
-  ];
+  return withStableSystemHeader(messages, {
+    isTransientTailMessage: (message) => message?.transientStudioTail === true,
+    transientTailProperties: { transientStudioTail: true },
+    tailBlocks,
+    mediaCutoffEntryId,
+    mediaCutoffMessageIndex,
+    messageEntryId,
+    minImageChars,
+  });
 }
 
 const clip = (value, limit) => {
@@ -235,7 +198,7 @@ export function nodeState(node) {
   const meta = node?.metadata || {};
   if (meta.status === 'loading' || meta.taskStatus === 'queued' || meta.taskStatus === 'running') return 'running';
   if (meta.status === 'error' || meta.taskStatus === 'failed') return 'failed';
-  if (meta.status === 'success' || meta.assetId || meta.storageKey) return 'done';
+  if (meta.status === 'success' || meta.assetId || meta.storageKey || meta.providerAsset?.uri) return 'done';
   return 'empty';
 }
 const STATE_LABEL = { done: '完成', running: '生成中', failed: '失败', empty: '空' };
@@ -261,7 +224,8 @@ function fnv(text) {
 function contentFingerprint(node) {
   const meta = node?.metadata || {};
   return fnv(JSON.stringify([node?.title, meta.content, meta.composerContent, meta.prompt, meta.model, meta.seconds, meta.size, meta.quality,
-    meta.count, meta.assetId, meta.storyboard?.rows]));
+    meta.vquality, meta.generateAudio, meta.videoH3Options, meta.videoMiddleFrameTime, meta.seedreamOptimize,
+    meta.count, meta.assetId, meta.providerAsset?.uri, meta.externalAssetReferences, meta.storyboard?.rows]));
 }
 
 function storyboardRows(node) {
@@ -291,8 +255,11 @@ export function buildStudioDigest(canvas, { maxBytes = 3600, selectedNodeIds = [
   lines.push(nodes.length ? `概况：${summary.join('｜')}｜连线 ${connections.length}` : '概况：画布是空的。');
   const documents = nodes.filter(node => !MEDIA.has(node.type) && node.type !== 'script');
   if (documents.length) {
-    lines.push(`内容节点（正文仅为预览，原文用 canvas_get 按当前版本读取）：${documents.slice(0, 8).map(node =>
-      `${node.id}「${clip(node.title, 24)}」${TYPE_LABEL[node.type] || node.type} ${clip(node.metadata?.content || node.metadata?.composerContent, 100)}`).join('；')}${documents.length > 8 ? `…共 ${documents.length} 个` : ''}`);
+    lines.push(`内容节点（正文仅为预览，长原文用 canvas_get 配合 readView 按当前版本分段读取）：${documents.slice(0, 8).map((node) => {
+      const raw = String(node.metadata?.content || node.metadata?.composerContent || '');
+      const lenTag = raw.length > 100 ? `(${raw.length}字)` : '';
+      return `${node.id}「${clip(node.title, 24)}」${TYPE_LABEL[node.type] || node.type}${lenTag} ${clip(raw, 100)}`;
+    }).join('；')}${documents.length > 8 ? `…共 ${documents.length} 个` : ''}`);
   }
 
   const rowBound = new Set();
@@ -321,16 +288,47 @@ export function buildStudioDigest(canvas, { maxBytes = 3600, selectedNodeIds = [
   }
   const selected = selectedNodeIds.map((id) => byId.get(id)).filter(Boolean);
   if (selected.length) lines.push(`用户选中：${selected.slice(0, 8).map((node) => `${node.id}「${clip(node.title, 14)}」`).join('、')}`);
+  const bibleDigest = typeof canvas?.creativeBibleDigest === 'string' ? canvas.creativeBibleDigest.trim() : '';
+  const mandateDigest = typeof canvas?.activeMandateDigest === 'string' ? canvas.activeMandateDigest.trim() : '';
+
+  const clipUtf8 = (str, byteLimit) => {
+    if (Buffer.byteLength(str, 'utf8') <= byteLimit) return str;
+    let out = '';
+    for (const ch of str) {
+      if (Buffer.byteLength(out + ch + '…', 'utf8') > byteLimit) break;
+      out += ch;
+    }
+    return `${out}…`;
+  };
+
+  let boundedBible = '';
+  let boundedMandate = '';
+  let bodyBudget = maxBytes;
+  if (mandateDigest) {
+    boundedMandate = clipUtf8(mandateDigest, 420);
+    bodyBudget = Math.max(800, bodyBudget - Buffer.byteLength(boundedMandate, 'utf8') - 1);
+  }
+  if (bibleDigest) {
+    const bibleBudget = Math.max(400, Math.floor(maxBytes * 0.45));
+    boundedBible = clipUtf8(bibleDigest, bibleBudget);
+    bodyBudget = Math.max(800, bodyBudget - Buffer.byteLength(boundedBible, 'utf8') - 1);
+  }
 
   let text = lines.join('\n');
-  // 超预算时从分镜明细开始收缩，保证概况、进行中、失败这些关键信息留下。
-  while (Buffer.byteLength(text, 'utf8') > maxBytes) {
+  // 超预算时从分镜明细开始收缩，保证概况、进行中、失败、预算包状态与创作设定集留下。
+  while (Buffer.byteLength(text, 'utf8') > bodyBudget) {
     const index = lines.findLastIndex((line) => line.startsWith('  镜'));
-    if (index < 0) { text = clip(text, Math.floor(maxBytes / 3)); break; }
+    if (index < 0) { text = clipUtf8(text, bodyBudget); break; }
     lines.splice(index, 1);
     const hidden = lines.filter((line) => line.startsWith('…')).length;
     if (!hidden) lines.push('…分镜明细已收缩，需要时用 canvas_get 读取分镜板');
     text = lines.join('\n');
+  }
+  if (boundedBible) {
+    text = `${text}\n${boundedBible}`;
+  }
+  if (boundedMandate) {
+    text = `${text}\n${boundedMandate}`;
   }
   return { text, snapshot: snapshotOf(nodes), stats: { revision: canvas?.revision ?? null, nodes: nodes.length, connections: connections.length } };
 }
@@ -369,4 +367,45 @@ export function describeChangesSince(previous, current, { limit = 420 } = {}) {
   if (failed.length) parts.push(`${list(failed)}生成失败`);
   if (!parts.length) return '';
   return clip(`自上次对话结束后：${parts.join('；')}。以此为准，不要覆盖这些变化。`, limit);
+}
+
+// 检查本轮新建的媒体节点是否已回写分镜行且视频节点已连线首帧图；未补齐时返回单行提醒。
+export function buildUnboundMediaReminder(canvas, createdNodeIds) {
+  if (!canvas || !Array.isArray(createdNodeIds) || createdNodeIds.length === 0) return '';
+  const nodes = Array.isArray(canvas.nodes) ? canvas.nodes : [];
+  const connections = Array.isArray(canvas.connections) ? canvas.connections : [];
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  const scriptNodes = nodes.filter((n) => n.type === 'script' && (n.metadata?.storyboard?.rows?.length || 0) > 0);
+  if (scriptNodes.length === 0) return '';
+  const boundIds = new Set();
+  for (const s of scriptNodes) {
+    for (const r of s.metadata?.storyboard?.rows || []) {
+      if (r.imageNodeId) boundIds.add(r.imageNodeId);
+      if (r.videoNodeId) boundIds.add(r.videoNodeId);
+    }
+  }
+  const createdSet = new Set(createdNodeIds);
+  const unboundMedia = nodes.filter(
+    (n) => createdSet.has(n.id) && (n.type === 'image' || n.type === 'video') && !boundIds.has(n.id),
+  );
+  const createdImages = nodes.filter((n) => createdSet.has(n.id) && n.type === 'image');
+  const unlinkedVideos = createdImages.length > 0
+    ? nodes.filter(
+        (n) =>
+          createdSet.has(n.id) &&
+          n.type === 'video' &&
+          !connections.some((e) => e.toNodeId === n.id && byId.get(e.fromNodeId)?.type === 'image'),
+      )
+    : [];
+  if (unboundMedia.length === 0 && unlinkedVideos.length === 0) return '';
+  const hints = [];
+  if (unboundMedia.length > 0) {
+    const list = unboundMedia.map((n) => `${n.id}「${n.title || n.type}」`).join('、');
+    hints.push(`本轮新建的媒体节点（${list}）尚未通过 canvas_script_row_update 的 imageNodeId/videoNodeId 写回对应分镜行`);
+  }
+  if (unlinkedVideos.length > 0) {
+    const vList = unlinkedVideos.map((n) => `${n.id}「${n.title || n.type}」`).join('、');
+    hints.push(`本轮新建的视频节点（${vList}）尚未通过 canvas_edge_create 连接对应的首帧图节点`);
+  }
+  return `[制作现场检查] ${hints.join('；')}（当前画布 expectedRevision=${canvas.revision}）。请先补齐上述绑定/连线后再回复用户。`;
 }

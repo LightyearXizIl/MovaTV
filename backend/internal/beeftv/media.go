@@ -18,6 +18,7 @@ import (
 
 const MediaProtocolHeader = "X-BeefAPI-Media-Protocol"
 const MediaProtocolVersion = "managed-media-v1"
+const UploadPurposeMediaTool = "media_tool"
 
 type MediaDiscovery struct {
 	Version              string                          `json:"version"`
@@ -29,9 +30,16 @@ type MediaDiscovery struct {
 }
 
 type MediaTaskControl struct {
-	Type     string `json:"type,omitempty"`
-	Required bool   `json:"required,omitempty"`
-	MaxChars int    `json:"max_chars,omitempty"`
+	Type        string            `json:"type,omitempty"`
+	Enum        []any             `json:"enum,omitempty"`
+	Labels      map[string]string `json:"labels,omitempty"`
+	Min         *float64          `json:"min,omitempty"`
+	Max         *float64          `json:"max,omitempty"`
+	Step        *float64          `json:"step,omitempty"`
+	Required    bool              `json:"required,omitempty"`
+	MaxChars    int               `json:"max_chars,omitempty"`
+	Default     any               `json:"default,omitempty"`
+	VisibleWhen map[string]any    `json:"visible_when,omitempty"`
 }
 
 type MediaCapability struct {
@@ -40,6 +48,7 @@ type MediaCapability struct {
 	ReferenceKinds []string                    `json:"reference_kinds"`
 	MaxOutputs     int                         `json:"max_outputs"`
 	PromptMaxChars int                         `json:"prompt_max_chars,omitempty"`
+	OutputFormats  []string                    `json:"output_formats,omitempty"`
 	Controls       map[string]MediaTaskControl `json:"controls,omitempty"`
 }
 
@@ -57,6 +66,7 @@ type LocalMediaReference struct {
 	StorageKey string
 	DataURL    string
 	MIME       string
+	Purpose    string
 	Bytes      int64
 	MaxBytes   int64
 }
@@ -74,6 +84,7 @@ type MediaRequest struct {
 type MediaOutput struct {
 	Kind     string         `json:"kind"`
 	URL      string         `json:"url"`
+	Mime     string         `json:"mime,omitempty"`
 	Metadata map[string]any `json:"metadata,omitempty"`
 }
 type MediaReceipt struct {
@@ -191,6 +202,7 @@ type MediaClient struct {
 	Poll               func(context.Context) error
 	Project            func(context.Context, MediaTask)
 	ExpectedOutputKind string
+	LastTaskID         string
 	discovery          *MediaDiscovery
 }
 
@@ -219,9 +231,6 @@ func (c *MediaClient) httpClient() *http.Client {
 		return c.Client
 	}
 	return outbound.OutboundHTTPClient(5 * time.Minute)
-}
-func (c *MediaClient) validURL(raw string) error {
-	return c.validURLContext(context.Background(), raw)
 }
 func (c *MediaClient) validURLContext(ctx context.Context, raw string) error {
 	if !c.AllowHTTPTest {
@@ -423,7 +432,7 @@ func (c *MediaClient) Execute(ctx context.Context, request MediaRequest, refs []
 	if request.MediaType == "audio" || request.MediaType == "upscale" {
 		model := d.Models[request.Model]
 		capability, ok := model.Capabilities[request.MediaType]
-		if !ok || model.Version == "" || capability.MaxOutputs != 1 || !mediaStringMember(capability.Operations, request.Operation) {
+		if !ok || model.Version == "" || capability.MaxOutputs < 1 || !mediaStringMember(capability.Operations, request.Operation) {
 			return nil, errors.New("当前模型尚未声明所选媒体操作，本次尚未提交")
 		}
 		for key := range request.Options {
@@ -565,19 +574,51 @@ func (c *MediaClient) Collect(ctx context.Context, ref, kind string, legacy bool
 	return c.wait(ctx, ref, kind, legacy, true)
 }
 
+var (
+	mediaPollInterval          = 2500 * time.Millisecond
+	mediaWaitMaxBackoff        = 30 * time.Second
+	mediaWaitMaxNotFoundMisses = 6
+)
+
+func mediaWaitDelay(consecutiveMissing, consecutiveErrors int) time.Duration {
+	base := mediaPollInterval
+	if base <= 0 {
+		base = 2500 * time.Millisecond
+	}
+	misses := max(consecutiveMissing, consecutiveErrors)
+	if misses <= 1 {
+		return base
+	}
+	delay := base * time.Duration(1<<min(misses-1, 4))
+	if mediaWaitMaxBackoff > 0 && delay > mediaWaitMaxBackoff {
+		return mediaWaitMaxBackoff
+	}
+	return delay
+}
+
 func (c *MediaClient) wait(ctx context.Context, ref, kind string, legacy, stopWhenMissing bool) (map[string]any, error) {
+	consecutiveMissing := 0
+	consecutiveErrors := 0
 	for {
 		task, err := c.Query(ctx, ref, kind)
-		if stopWhenMissing && IsMediaTaskNotFound(err) {
-			return nil, err
-		}
 		if err == nil {
+			consecutiveMissing = 0
+			consecutiveErrors = 0
 			switch task.Status {
 			case "completed":
 				return c.Result(ctx, task, legacy)
 			case "failed":
 				return nil, task.failure()
 			}
+		} else if IsMediaTaskNotFound(err) {
+			consecutiveMissing++
+			consecutiveErrors = 0
+			if stopWhenMissing || (mediaWaitMaxNotFoundMisses > 0 && consecutiveMissing >= mediaWaitMaxNotFoundMisses) {
+				return nil, err
+			}
+		} else {
+			consecutiveErrors++
+			consecutiveMissing = 0
 		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -587,7 +628,7 @@ func (c *MediaClient) wait(ctx context.Context, ref, kind string, legacy, stopWh
 				return nil, err
 			}
 		} else {
-			timer := time.NewTimer(2500 * time.Millisecond)
+			timer := time.NewTimer(mediaWaitDelay(consecutiveMissing, consecutiveErrors))
 			select {
 			case <-ctx.Done():
 				timer.Stop()

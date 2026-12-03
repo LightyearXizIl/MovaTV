@@ -1,0 +1,475 @@
+/* BeefTV 创作台（双主题语义 token，纯净片场背景 + 一体化输入台 + 单行克制工作流胶囊，零 !important） */
+.canvas-assistant-page-shell {
+    height: 100%;
+    min-height: 0;
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    background: var(--user-page-bg, var(--background));
+    color: var(--foreground);
+}
+
+.canvas-assistant-panel[data-layout="page"] {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    width: 100%;
+    background: var(--user-page-bg, var(--background));
+}
+
+/* 纯净片场背景：双主题统一无缝底面，避免 8-bit 径向渐变断层与噪点 */
+.canvas-assistant-panel[data-layout="page"][data-launchpad="true"] {
+    background: var(--user-page-bg, var(--background));
+}
+
+/* 对话态克制顶栏（空白启动台完全不渲染顶栏） */
+.canvas-assistant-panel[data-layout="page"] .canvas-assistant-header {
+    min-height: 52px;
+    padding: 10px 24px;
+    gap: 8px;
+    background: var(--user-page-bg, var(--background));
+    border-bottom: 1px solid var(--border);
+}
+
+.canvas-assistant-page-actions {
+    gap: 6px;
+}
+
+.canvas-assistant-page-primary-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    height: 30px;
+    padding: 0 13px;
+    border: 1px solid transparent;
+    border-radius: 9px;
+    background: var(--primary);
+    color: var(--primary-foreground);
+    font-size: 12.5px;
+    font-weight: 500;
+    line-height: 18px;
+    text-decoration: none;
+    white-space: nowrap;
+    transition: opacity 140ms ease;
+}
+
+.canvas-assistant-page-primary-btn:hover {
+    opacity: 0.9;
+    color: var(--primary-foreground);
+}
+
+.canvas-assistant-page-primary-btn:focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+}
+
+/* 光学居中启动台 */
+.canvas-assistant-page-launchpad {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    display: flex;
+    flex-direction: column;
+}
+
+.canvas-assistant-page-launchpad-inner {
+    width: 100%;
+    max-width: 720px;
+    margin: auto;
+    padding: clamp(28px, 6vh, 64px) 24px clamp(64px, 14vh, 132px);
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+}
+
+.canvas-assistant-page-hero {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 12px;
+    padding-bottom: 4px;
+}
+
+.canvas-assistant-page-eyebrow {
+    display: inline-flex;
+    align-items: center;
+}
+
+.studio-live-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    height: 28px;
+    padding: 0 12px;
+    border: 1px solid color-mix(in srgb, var(--border) 88%, transparent);
+    border-radius: 999px;
+    background: var(--user-surface, var(--card));
+    color: var(--user-ink-muted, var(--muted-foreground));
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 18px;
+    font-variant-numeric: tabular-nums;
+    cursor: pointer;
+    transition: border-color 140ms ease, color 140ms ease, background-color 140ms ease;
+}
+
+.studio-live-pill:hover {
+    border-color: var(--workspace-border-strong, var(--border));
+    color: var(--foreground);
+}
+
+.canvas-assistant-page-hero-title {
+    margin: 0;
+    font-size: clamp(28px, 3vw, 34px);
+    font-weight: 560;
+    line-height: 1.2;
+    letter-spacing: -0.032em;
+    color: var(--foreground);
+    text-wrap: balance;
+}
+
+.canvas-assistant-page-hero-sub {
+    margin: 0;
+    max-width: 480px;
+    font-size: 14px;
+    line-height: 1.55;
+    color: var(--user-ink-muted, var(--muted-foreground));
+    text-wrap: balance;
+}
+
+/* 一体化雕塑感输入台：输入区、工具、模型、模式、发送与缺模型提示统一收纳于单一材质壳内 */
+.canvas-assistant-page-composer-stage {
+    width: 100%;
+}
+
+.canvas-assistant-panel[data-layout="page"] .canvas-assistant-composer-wrap[data-variant="studio"] {
+    padding: 0;
+    gap: 0;
+}
+
+.canvas-assistant-panel[data-layout="page"] .canvas-assistant-composer[data-variant="studio"] {
+    padding: 18px 18px 12px;
+    gap: 10px;
+    border-radius: 22px;
+    border: 1px solid var(--workspace-border, var(--border));
+    background: var(--user-surface, var(--surface));
+    box-shadow: var(--elevation-card);
+    transition: border-color 160ms ease, box-shadow 180ms ease;
+}
+
+.dark .canvas-assistant-panel[data-layout="page"] .canvas-assistant-composer[data-variant="studio"] {
+    border-color: var(--workspace-border-strong, var(--border));
+    background: color-mix(in srgb, var(--card) 92%, var(--foreground) 4%);
+    box-shadow: var(--elevation-card);
+}
+
+.canvas-assistant-panel[data-layout="page"] .canvas-assistant-composer[data-variant="studio"]:focus-within {
+    border-color: var(--control-focus-ring, var(--ring));
+    box-shadow: var(--focus-ring-soft), var(--elevation-card);
+}
+
+.dark .canvas-assistant-panel[data-layout="page"] .canvas-assistant-composer[data-variant="studio"]:focus-within {
+    border-color: var(--control-focus-ring, var(--ring));
+    box-shadow: var(--focus-ring-soft), var(--elevation-card);
+}
+
+.canvas-assistant-page-composer-stage .canvas-assistant-input {
+    min-height: 82px;
+    font-size: 15px;
+    line-height: 1.65;
+}
+
+.canvas-assistant-panel[data-layout="page"] .canvas-assistant-composer[data-variant="studio"] .canvas-assistant-composer-bar {
+    gap: 8px;
+    padding-top: 4px;
+    flex-wrap: nowrap;
+}
+
+.canvas-assistant-panel[data-layout="page"] .canvas-assistant-composer[data-variant="studio"] .canvas-assistant-icon-btn {
+    width: 30px;
+    height: 30px;
+    border-radius: 9px;
+}
+
+.canvas-assistant-panel[data-layout="page"] .canvas-assistant-composer[data-variant="studio"] .canvas-assistant-composer-actions {
+    gap: 8px;
+    min-width: 0;
+}
+
+.canvas-assistant-studio-controls {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+}
+
+.canvas-assistant-studio-controls .canvas-assistant-model {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 210px;
+}
+
+.canvas-assistant-panel[data-layout="page"] .canvas-assistant-composer[data-variant="studio"] .canvas-assistant-autoconfirm-btn {
+    height: 28px;
+    padding: 0 9px;
+    border-radius: 8px;
+}
+
+.canvas-assistant-panel[data-layout="page"] .canvas-assistant-composer[data-variant="studio"] .canvas-assistant-settings-btn {
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+}
+
+.canvas-assistant-panel[data-layout="page"] .canvas-assistant-composer[data-variant="studio"] .canvas-assistant-send.ant-btn {
+    width: 32px;
+    height: 32px;
+    min-width: 32px;
+}
+
+/* 融合在输入台底缘的轻提示条（替代堆叠双盒） */
+.canvas-assistant-composer-notice-lip {
+    margin: 4px -18px -12px;
+    padding: 10px 18px;
+    border-top: 1px solid color-mix(in srgb, var(--border) 78%, transparent);
+    border-radius: 0 0 21px 21px;
+    background: color-mix(in srgb, var(--foreground) 2.6%, transparent);
+}
+
+.dark .canvas-assistant-composer-notice-lip {
+    border-top-color: rgba(255, 255, 255, 0.07);
+    background: rgba(255, 255, 255, 0.025);
+}
+
+.studio-composer-notice {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    font-size: 12.5px;
+    line-height: 18px;
+}
+
+.studio-composer-notice-copy {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    color: var(--user-ink-muted, var(--muted-foreground));
+}
+
+.studio-composer-notice-dot {
+    width: 6px;
+    height: 6px;
+    flex-shrink: 0;
+    border-radius: 999px;
+    background: var(--product-accent-orange, #a46524);
+}
+
+.studio-composer-notice-action {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+    padding: 2px 6px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--foreground);
+    font-size: 12.5px;
+    font-weight: 520;
+    line-height: 18px;
+    cursor: pointer;
+    transition: background-color 140ms ease, opacity 140ms ease;
+}
+
+.studio-composer-notice-action:hover:not(:disabled) {
+    background: var(--surface-hover);
+}
+
+.studio-composer-notice-action:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
+/* 单行单色工作流胶囊 + 导演风格菜单：轻盈克制，把视觉重心让给输入台 */
+.canvas-assistant-page-starters {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+}
+
+.canvas-assistant-page-starter-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+}
+
+.canvas-assistant-page-starter-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 34px;
+    padding: 0 14px;
+    border: 1px solid color-mix(in srgb, var(--border) 86%, transparent);
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--user-surface, var(--card)) 78%, transparent);
+    color: var(--user-ink-muted, var(--muted-foreground));
+    font-size: 13px;
+    font-weight: 460;
+    line-height: 18px;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease, transform 140ms ease;
+}
+
+.dark .canvas-assistant-page-starter-pill {
+    border-color: rgba(255, 255, 255, 0.09);
+    background: rgba(255, 255, 255, 0.03);
+}
+
+.canvas-assistant-page-starter-pill:hover:not(:disabled) {
+    border-color: var(--workspace-border-strong, var(--border));
+    background: var(--user-surface, var(--card));
+    color: var(--foreground);
+    transform: translateY(-0.5px);
+}
+
+.dark .canvas-assistant-page-starter-pill:hover:not(:disabled) {
+    border-color: rgba(255, 255, 255, 0.18);
+    background: rgba(255, 255, 255, 0.06);
+}
+
+.canvas-assistant-page-starter-pill[aria-pressed="true"] {
+    border-color: var(--foreground);
+    background: var(--surface-hover);
+    color: var(--foreground);
+    font-weight: 520;
+}
+
+.canvas-assistant-page-starter-pill:disabled {
+    opacity: 0.48;
+    cursor: not-allowed;
+}
+
+.studio-starter-chevron {
+    opacity: 0.65;
+    margin-left: -1px;
+}
+
+.canvas-assistant-page-starter-hint {
+    margin: 0;
+    font-size: 12.5px;
+    line-height: 18px;
+    color: var(--user-ink-muted, var(--muted-foreground));
+    text-align: center;
+}
+
+/* 导演风格弹层菜单 */
+.studio-style-popover {
+    width: 248px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.studio-style-popover-item {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+    width: 100%;
+    padding: 8px 10px;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--foreground);
+    text-align: left;
+    cursor: pointer;
+    transition: background-color 130ms ease;
+}
+
+.studio-style-popover-item:hover:not(:disabled) {
+    background: var(--surface-hover);
+}
+
+.studio-style-popover-title {
+    font-size: 13px;
+    font-weight: 520;
+    line-height: 18px;
+    color: var(--foreground);
+}
+
+.studio-style-popover-hint {
+    font-size: 12px;
+    line-height: 17px;
+    color: var(--user-ink-muted, var(--muted-foreground));
+}
+
+/* 活跃对话态（居中内容列 + 底部一体输入停靠区） */
+.canvas-assistant-panel[data-layout="page"] .canvas-assistant-log {
+    padding: 24px 24px 20px;
+}
+
+.canvas-assistant-page-thread {
+    width: 100%;
+    max-width: 740px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+}
+
+.canvas-assistant-page-composer-dock {
+    flex-shrink: 0;
+    width: 100%;
+    max-width: 740px;
+    margin: 0 auto;
+    padding: 6px 24px 20px;
+}
+
+@media (max-width: 760px) {
+    .canvas-assistant-page-launchpad-inner {
+        padding: 24px 16px 48px;
+    }
+
+    .canvas-assistant-panel[data-layout="page"] .canvas-assistant-composer[data-variant="studio"] {
+        padding: 14px 14px 10px;
+        border-radius: 18px;
+    }
+
+    .canvas-assistant-composer-notice-lip {
+        margin: 4px -14px -10px;
+        padding: 9px 14px;
+        border-radius: 0 0 17px 17px;
+    }
+
+    .canvas-assistant-panel[data-layout="page"] .canvas-assistant-composer[data-variant="studio"] .canvas-assistant-composer-bar {
+        flex-wrap: wrap;
+    }
+
+    .canvas-assistant-panel[data-layout="page"] .canvas-assistant-log {
+        padding: 18px 16px 16px;
+    }
+
+    .canvas-assistant-page-composer-dock {
+        padding: 6px 16px 16px;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .canvas-assistant-page-starter-pill,
+    .canvas-assistant-page-primary-btn,
+    .studio-live-pill,
+    .studio-composer-notice-action {
+        transition: none;
+        transform: none;
+    }
+}

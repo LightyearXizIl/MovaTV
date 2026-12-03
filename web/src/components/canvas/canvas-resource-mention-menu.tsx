@@ -1,21 +1,30 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, MouseEvent, PointerEvent } from "react";
 import { createPortal } from "react-dom";
-import { ArrowLeft, ChevronRight, FileText, Folder, Image as ImageIcon, Music2, Pencil, Search, UserRound, Video, Workflow } from "lucide-react";
+import { ArrowLeft, ChevronRight, FileText, Folder, Image as ImageIcon, LoaderCircle, Music2, Pencil, Puzzle, Search, UserRound, Video, Workflow } from "lucide-react";
 
 import { canvasPopoverLayer } from "@/lib/canvas/canvas-popover-layer";
 import { canvasResourceDisplayName, type CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
-import type { AssetCategory } from "@/stores/use-asset-store";
+import { isProtectedResourceFileUrl } from "@/services/api/resources";
 import { CanvasNodeType } from "@/types/canvas";
 import { mentionMenuPosition, referencePreviewUrl } from "./canvas-mention-editable-dom";
 import { useResolvedCanvasResourceReferences } from "./use-resolved-canvas-resource-references";
 
-export function MentionMenu({ anchor, connectedReferences, assetReferences, filteredReferences, query, cursorOffset, activeReferenceId, preferredWidth, onQueryChange, onClose, onSelect, onNavigate, nodeSectionLabel, replacing }: {
+export type MentionExternalSourceGroup = {
+    id: string;
+    name: string;
+    loading?: boolean;
+    error?: string;
+    references: CanvasResourceReference[];
+};
+
+export function MentionMenu({ anchor, connectedReferences, assetReferences, externalSources = [], filteredReferences, query, cursorOffset, activeReferenceId, preferredWidth, onQueryChange, onClose, onSelect, onNavigate, nodeSectionLabel, replacing }: {
     replacing?: boolean;
     nodeSectionLabel: string;
     anchor: HTMLElement;
     connectedReferences: CanvasResourceReference[];
     assetReferences: CanvasResourceReference[];
+    externalSources?: MentionExternalSourceGroup[];
     filteredReferences: CanvasResourceReference[];
     query: string;
     cursorOffset: number;
@@ -28,7 +37,7 @@ export function MentionMenu({ anchor, connectedReferences, assetReferences, filt
 }) {
     const menuRef = useRef<HTMLDivElement | null>(null);
     const selectedRef = useRef(false);
-    const [category, setCategory] = useState<AssetCategory | null>(null);
+    const [activeSection, setActiveSection] = useState<string | null>(null);
     const [position, setPosition] = useState(() => mentionMenuPosition(anchor, cursorOffset, preferredWidth));
     const popoverLayer = canvasPopoverLayer(anchor);
 
@@ -65,11 +74,16 @@ export function MentionMenu({ anchor, connectedReferences, assetReferences, filt
     };
     const connectedNodes = connectedReferences.filter((item) => item.kind !== "skill");
     const skillReferences = connectedReferences.filter((item) => item.kind === "skill");
+    const activeExternalSource = activeSection?.startsWith("external:")
+        ? externalSources.find((source) => `external:${source.id}` === activeSection)
+        : undefined;
     const visibleReferences = query
         ? filteredReferences
-        : category
+        : activeSection === "personal"
           ? assetReferences
-          : [];
+          : activeExternalSource
+            ? activeExternalSource.references
+            : [];
 
     useLayoutEffect(() => {
         const closeOnOutsidePointer = (event: globalThis.PointerEvent) => {
@@ -145,7 +159,7 @@ export function MentionMenu({ anchor, connectedReferences, assetReferences, filt
             <div className="canvas-resource-mention-scroll thin-scrollbar">
                 {query ? (
                     <MentionReferenceList references={visibleReferences} activeReferenceId={activeReferenceId} onSelect={selectReference} />
-                ) : category ? (
+                ) : activeSection ? (
                     <>
                         <button
                             type="button"
@@ -157,14 +171,23 @@ export function MentionMenu({ anchor, connectedReferences, assetReferences, filt
                             onClick={(event) => {
                                 event.preventDefault();
                                 event.stopPropagation();
-                                setCategory(null);
+                                setActiveSection(null);
                             }}
                         >
                             <ArrowLeft aria-hidden />
-                            <span>个人资产库</span>
+                            <span>{activeExternalSource ? activeExternalSource.name : "个人资产库"}</span>
                             <small>{visibleReferences.length}</small>
                         </button>
-                        <MentionReferenceList references={visibleReferences} activeReferenceId={activeReferenceId} onSelect={selectReference} />
+                        {activeExternalSource?.loading && !visibleReferences.length ? (
+                            <div className="canvas-resource-mention-empty flex items-center justify-center gap-1.5">
+                                <LoaderCircle className="size-3.5 animate-spin" aria-hidden />
+                                <span>正在读取素材…</span>
+                            </div>
+                        ) : activeExternalSource?.error ? (
+                            <div className="canvas-resource-mention-empty">{activeExternalSource.error}</div>
+                        ) : (
+                            <MentionReferenceList references={visibleReferences} activeReferenceId={activeReferenceId} onSelect={selectReference} />
+                        )}
                     </>
                 ) : (
                     <>
@@ -192,7 +215,7 @@ export function MentionMenu({ anchor, connectedReferences, assetReferences, filt
                                         onClick={(event) => {
                                             event.preventDefault();
                                             event.stopPropagation();
-                                            setCategory("other");
+                                            setActiveSection("personal");
                                         }}
                                     >
                                         <Folder aria-hidden />
@@ -202,6 +225,28 @@ export function MentionMenu({ anchor, connectedReferences, assetReferences, filt
                                     </button>
                             </section>
                         ) : null}
+                        {externalSources.map((source) => (
+                            <section key={source.id} className="canvas-resource-mention-section">
+                                <button
+                                    type="button"
+                                    className="canvas-resource-mention-folder"
+                                    onPointerDown={(event) => {
+                                        event.preventDefault();
+                                        event.stopPropagation();
+                                    }}
+                                    onClick={(event) => {
+                                        event.preventDefault();
+                                        event.stopPropagation();
+                                        setActiveSection(`external:${source.id}`);
+                                    }}
+                                >
+                                    <Puzzle aria-hidden />
+                                    <span>{source.name}</span>
+                                    <small>{source.loading && !source.references.length ? "…" : source.references.length}</small>
+                                    <ChevronRight aria-hidden />
+                                </button>
+                            </section>
+                        ))}
                     </>
                 )}
             </div>
@@ -255,9 +300,11 @@ function ReferencePreview({ reference }: { reference: CanvasResourceReference })
 }
 
 function ResolvedReferencePreview({ reference }: { reference: CanvasResourceReference }) {
-    if (reference.kind === "image" && reference.previewUrl) return <img src={reference.previewUrl} alt="" className="canvas-resource-mention-preview is-image" />;
-    if (reference.kind === "video" && reference.previewUrl) return <img src={reference.previewUrl} alt="" className="canvas-resource-mention-preview is-video" loading="lazy" decoding="async" />;
-    if (reference.kind === "character" && reference.previewUrl) return <img src={reference.previewUrl} alt="" className="canvas-resource-mention-preview is-character" />;
+    const [failedUrl, setFailedUrl] = useState<string | null>(null);
+    const canRenderPreview = Boolean(reference.previewUrl && !isProtectedResourceFileUrl(reference.previewUrl) && reference.previewUrl !== failedUrl);
+    if (reference.kind === "image" && reference.previewUrl && canRenderPreview) return <img src={reference.previewUrl} alt="" className="canvas-resource-mention-preview is-image" onError={() => setFailedUrl(reference.previewUrl ?? null)} />;
+    if (reference.kind === "video" && reference.previewUrl && canRenderPreview) return <img src={reference.previewUrl} alt="" className="canvas-resource-mention-preview is-video" loading="lazy" decoding="async" onError={() => setFailedUrl(reference.previewUrl ?? null)} />;
+    if (reference.kind === "character" && reference.previewUrl && canRenderPreview) return <img src={reference.previewUrl} alt="" className="canvas-resource-mention-preview is-character" onError={() => setFailedUrl(reference.previewUrl ?? null)} />;
     if (reference.kind === "skill") {
         return (
             <span className="canvas-resource-mention-preview is-skill">

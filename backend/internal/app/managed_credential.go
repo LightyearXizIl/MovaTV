@@ -20,6 +20,10 @@ func (s *Service) BeefTV() *beeftv.Service {
 	return s.beefTV
 }
 
+func (s *Service) DiagnosticStatus() beeftv.DiagnosticSummary {
+	return s.BeefTV().DiagnosticStatus()
+}
+
 func (s *Service) resolveManagedBeefTVSecrets(input map[string]any) (map[string]any, error) {
 	return generation.ResolveManagedBeefTVSecrets(input, s.beefTV, s.ReadLocalModelConfig)
 }
@@ -34,14 +38,4 @@ func (s *Service) resolveChannelModelsRequest(input *ChannelModelsRequest) error
 
 func (s *Service) ResolveCustomRelayAPIKey(targetURL, incoming string) (string, error) {
 	return generation.ResolveCustomRelayKey(targetURL, incoming, s.beefTV, s.ReadLocalModelConfig)
-}
-
-func (s *Service) resolveCustomRelayKey(targetURL, incoming string) (string, error) {
-	return generation.ResolveCustomRelayKey(targetURL, incoming, s.beefTV, s.ReadLocalModelConfig)
-}
-
-func (s *Service) noteBeefTVProviderError(message string) {
-	if s != nil {
-		generation.NoteBeefTVProviderError(s.beefTV, message)
-	}
 }

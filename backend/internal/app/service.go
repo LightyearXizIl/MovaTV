@@ -51,11 +51,10 @@ type Service struct {
 	coordinator              *platform.Coordinator
 	platform                 *platform.Service
 	platformOnce             sync.Once
-	taskTerminalCoordinator  *taskTerminalCoordinator
-	taskRouteExecutor        *taskRouteExecutor
-	taskWorkerCoordinator    *taskWorkerCoordinator
-	taskLifecycleCoordinator *taskLifecycleCoordinator
-	runtimeErr               error
+	taskTerminalCoordinator *taskTerminalCoordinator
+	taskRouteExecutor       *taskRouteExecutor
+	taskWorkerCoordinator   *taskWorkerCoordinator
+	runtimeErr              error
 	localResourceStorage     bool
 	pluginRuntime            *pluginRuntime
 	pluginRuntimeErr         error
@@ -90,10 +89,11 @@ type Service struct {
 	playbackOnce             sync.Once
 	depthCapture             *depthcapture.Service
 	depthCaptureOnce         sync.Once
-	beefTV                  *beeftv.Service
+	beefTV                   *beeftv.Service
 	generationDeliveryMedia  taskdelivery.Media
 	generationDelivery       *taskdelivery.Deliverer
 	deliveryMu               sync.Mutex
+	deliveryWakeup           taskdelivery.RecoveryWakeup
 	deliveryProgress         *deliveryProgressRegistry
 	deliveryProgressOnce     sync.Once
 	referenceProgress        sync.Map
@@ -177,7 +177,6 @@ func newService(repo *repository.Repository, dataDir string, options serviceOpti
 	service.taskTerminalCoordinator = newTaskTerminalCoordinator(service)
 	service.taskRouteExecutor = newTaskRouteExecutor(service)
 	service.taskWorkerCoordinator = newTaskWorkerCoordinator(service)
-	service.taskLifecycleCoordinator = newTaskLifecycleCoordinator(service)
 	service.skills = skills.New(service.repo, service.dataDir, service.runWorkerLoop)
 	service.prompts = prompts.New(service.repo)
 	service.projects = localproject.New(repo, localproject.Dependencies{})
@@ -324,7 +323,7 @@ func (s *Service) RetryTask(userID string, id string) (*model.Task, error) {
 
 func (s *Service) CancelTask(ctx context.Context, userID string, id string) (*model.Task, error) {
 	if task, err := s.repo.TaskForUser(userID, id); err == nil && task.Status == model.TaskStatusSucceeded {
-		return s.pauseGenerationDownload(*task, "delivery_paused")
+		return s.pauseGenerationDownload(*task, model.TaskStageDeliveryPaused)
 	}
 	return s.taskDomain().Cancel(ctx, userID, id)
 }
@@ -343,24 +342,6 @@ func shotIDs(prefix string, count int) []string {
 		ids = append(ids, fmt.Sprintf("%s-shot-%d", prefix, index+1))
 	}
 	return ids
-}
-
-func stringSlice(value any) []string {
-	items, ok := value.([]interface{})
-	if !ok {
-		text := stringValue(value)
-		if text == "" {
-			return nil
-		}
-		return []string{text}
-	}
-	result := make([]string, 0, len(items))
-	for _, item := range items {
-		if text := strings.TrimSpace(fmt.Sprint(item)); text != "" {
-			result = append(result, text)
-		}
-	}
-	return result
 }
 
 func stringValue(value any) string {
@@ -423,40 +404,6 @@ func (s *Service) cancelActiveTask(id string) {
 		}
 	}
 	s.deliveryControlMu.Unlock()
-}
-
-func nodeOp(id string, nodeType string, title string, x int, y int, workflowKind string, content string) map[string]any {
-	return nodeOpWithMetadata(id, nodeType, title, x, y, map[string]any{"content": content, "workflowKind": workflowKind, "status": "idle"})
-}
-
-func nodeOpWithMetadata(id string, nodeType string, title string, x int, y int, metadata map[string]any) map[string]any {
-	return map[string]any{
-		"type":     "add_node",
-		"id":       id,
-		"nodeType": nodeType,
-		"title":    title,
-		"position": map[string]int{"x": x, "y": y},
-		"metadata": metadata,
-	}
-}
-
-func connectOp(from string, to string) map[string]any {
-	return map[string]any{"type": "connect_nodes", "fromNodeId": from, "toNodeId": to}
-}
-
-func ptr[T any](value T) *T {
-	return kernel.Ptr(value)
-}
-
-func shortTitle(value string, max int) string {
-	title := strings.TrimSpace(value)
-	if title == "" {
-		title = "影视分镜"
-	}
-	if len([]rune(title)) > max {
-		return string([]rune(title)[:max]) + "..."
-	}
-	return title
 }
 
 func defaultString(value string, fallback string) string {

@@ -293,8 +293,8 @@ func TestBuiltinSeedSkillsIncludeLuckyPlusOnePackagesAndAuxiliaryFiles(t *testin
 	if err != nil {
 		t.Fatalf("AddedSkills: %v", err)
 	}
-	if len(addedByDefault) != 3 {
-		t.Fatalf("AddedSkills count = %d, want 3 default-added lucky加一 skills", len(addedByDefault))
+	if len(addedByDefault) != 16 {
+		t.Fatalf("AddedSkills count = %d, want 16 default-added skills (3 lucky加一 + 13 official BeefTV)", len(addedByDefault))
 	}
 
 	expected := []struct {
@@ -370,13 +370,37 @@ func TestBuiltinSeedSkillsIncludeLuckyPlusOnePackagesAndAuxiliaryFiles(t *testin
 		if !strings.Contains(resource.Instruction, "{ expectedRevision, nodes: [") || !strings.Contains(resource.Instruction, "{ nodeId, expectedRevision, patch: { title:") {
 			t.Fatalf("%s instruction missing expectedRevision / patch schema guidance", tc.skillID)
 		}
+		if tc.skillID == "seedance-clip-writer" && !strings.Contains(resource.Instruction, "按节点类型分流") {
+			t.Fatalf("%s instruction missing node-type conditional prompt/table split", tc.skillID)
+		}
 		fileContents := map[string]string{"SKILL.md": resource.Instruction}
 		for _, item := range resource.Files {
 			file, err := svc.AgentFile("tester", pin, item.Path)
 			if err != nil || strings.TrimSpace(file.Content) == "" {
 				t.Fatalf("AgentFile(%s, %s) failed: err=%v", tc.skillID, item.Path, err)
 			}
-			fileContents[item.Path] = file.Content
+			body := file.Content
+			if file.Pagination != nil && file.Pagination.Truncated {
+				pages := []string{file.Content}
+				cur := file
+				for cur.Pagination != nil && cur.Pagination.Truncated {
+					next, err := svc.AgentFile("tester", pin, item.Path, SkillReadOptions{Offset: cur.Pagination.EndLine + 1})
+					if err != nil {
+						t.Fatalf("AgentFile(%s, %s, offset=%d) failed: %v", tc.skillID, item.Path, cur.Pagination.EndLine+1, err)
+					}
+					pages = append(pages, next.Content)
+					cur = next
+				}
+				full, err := svc.AgentFile("tester", pin, item.Path, SkillReadOptions{Unpaged: true})
+				if err != nil {
+					t.Fatalf("AgentFile full(%s, %s) failed: %v", tc.skillID, item.Path, err)
+				}
+				if strings.Join(pages, "\n") != strings.TrimSuffix(full.Content, "\n") {
+					t.Fatalf("paged reassembly mismatch for %s/%s", tc.skillID, item.Path)
+				}
+				body = full.Content
+			}
+			fileContents[item.Path] = body
 		}
 		for _, auxPath := range tc.auxPaths {
 			if _, ok := fileContents[auxPath]; !ok {
@@ -568,5 +592,215 @@ func TestSyncAndRemovePluginSkillsLifecycle(t *testing.T) {
 	}
 	if len(afterRemove) != 0 {
 		t.Fatalf("expected 0 skills after RemovePluginSkills, got %#v", afterRemove)
+	}
+}
+
+func TestEnsureBuiltinSkillsRetiresRemovedSeedSkillsWithoutTouchingUserSkills(t *testing.T) {
+	svc, db := agentSkillFixture(t)
+	if err := db.AutoMigrate(&model.Workspace{}); err != nil {
+		t.Fatal(err)
+	}
+	legacySeed := model.Skill{
+		ID:          "14811816982028",
+		OwnerID:     "legacy-owner",
+		AuthorName:  "旧来源",
+		Name:        "已移除历史种子技能",
+		Description: "旧版遗留种子技能",
+		Instruction: "# 旧版遗留\n正文",
+		Status:      skillStatusEnabled,
+		Source:      3,
+		SourceType:  "builtin",
+		Tag:         "creative",
+	}
+	legacyEmptyTypeSeed := model.Skill{
+		ID:          "14811816982029",
+		OwnerID:     "legacy-owner",
+		AuthorName:  "旧来源",
+		Name:        "空来源类型遗留种子技能",
+		Description: "未填 source_type 的历史内置种子",
+		Instruction: "# 旧版遗留\n正文",
+		Status:      skillStatusEnabled,
+		Source:      3,
+		SourceType:  "",
+		Tag:         "creative",
+	}
+	if err := db.Create(&legacySeed).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&legacyEmptyTypeSeed).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&model.UserSkillState{ID: "legacy-state-1", UserID: "owner", SkillID: legacySeed.ID, Added: true, AutoUpdate: true}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&model.UserSkillState{ID: "legacy-state-2", UserID: "owner", SkillID: legacyEmptyTypeSeed.ID, Added: true, AutoUpdate: true}).Error; err != nil {
+		t.Fatal(err)
+	}
+	userPin := installAgentSkill(t, svc, map[string]string{"SKILL.md": "---\nname: user-kept\ndescription: User skill\n---\nBody"})
+	if err := db.Create(&model.Workspace{ID: "owner", Name: "Owner"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	pluginSkillsRoot := filepath.Join(t.TempDir(), "plugin-skills")
+	pluginSkillDir := filepath.Join(pluginSkillsRoot, "keep-plugin-skill")
+	if err := os.MkdirAll(pluginSkillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pluginSkillDir, "SKILL.md"), []byte("---\nname: 插件保留技能\ndescription: 插件贡献技能不应被种子退役逻辑误伤\n---\n# 插件保留技能\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.SyncPluginSkills("keep-plugin", "测试插件", "1.0.0", []string{pluginSkillsRoot}); err != nil {
+		t.Fatalf("SyncPluginSkills before EnsureBuiltinSkills: %v", err)
+	}
+
+	if err := svc.EnsureBuiltinSkills(); err != nil {
+		t.Fatalf("EnsureBuiltinSkills: %v", err)
+	}
+	for _, retiredID := range []string{legacySeed.ID, legacyEmptyTypeSeed.ID} {
+		if _, err := svc.SkillDetail("owner", retiredID); err == nil {
+			t.Fatalf("retired legacy seed skill %s remained accessible", retiredID)
+		}
+	}
+	added, err := svc.AddedSkills("owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundPluginSkill := false
+	for _, item := range added {
+		if item.SkillID == legacySeed.ID || item.SkillID == legacyEmptyTypeSeed.ID {
+			t.Fatalf("retired legacy seed skill remained added: %#v", item)
+		}
+		if item.SourceType == "plugin" && item.SkillName == "插件保留技能" {
+			foundPluginSkill = true
+		}
+	}
+	if !foundPluginSkill {
+		t.Fatalf("plugin skill (source=3, source_type=plugin) was unexpectedly retired: %#v", added)
+	}
+	if err := svc.SyncPluginSkills("keep-plugin", "测试插件", "1.0.1", []string{pluginSkillsRoot}); err != nil {
+		t.Fatalf("SyncPluginSkills after EnsureBuiltinSkills: %v", err)
+	}
+	if err := svc.EnsureBuiltinSkills(); err != nil {
+		t.Fatalf("second EnsureBuiltinSkills after SyncPluginSkills: %v", err)
+	}
+	addedAfterSecondEnsure, err := svc.AddedSkills("owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundPluginSkillAfterSecond := false
+	for _, item := range addedAfterSecondEnsure {
+		if item.SourceType == "plugin" && item.SkillName == "插件保留技能" {
+			foundPluginSkillAfterSecond = true
+		}
+	}
+	if !foundPluginSkillAfterSecond {
+		t.Fatalf("plugin skill retired on second EnsureBuiltinSkills: %#v", addedAfterSecondEnsure)
+	}
+	if _, err := svc.SkillDetail("owner", userPin.SkillID); err != nil {
+		t.Fatalf("user-installed skill was unexpectedly affected: %v", err)
+	}
+}
+
+func TestBuiltinSeedCommercialH3SkillsLoadAndValidateCleanly(t *testing.T) {
+	svc, db := agentSkillFixture(t)
+	if err := db.AutoMigrate(&model.Workspace{}); err != nil {
+		t.Fatalf("AutoMigrate Workspace: %v", err)
+	}
+	if err := db.Create(&model.Workspace{ID: "creator", Name: "创作工作区"}).Error; err != nil {
+		t.Fatalf("Create Workspace: %v", err)
+	}
+	if err := svc.EnsureBuiltinSkills(); err != nil {
+		t.Fatalf("EnsureBuiltinSkills: %v", err)
+	}
+	if err := svc.EnsureSkillPackages(); err != nil {
+		t.Fatalf("EnsureSkillPackages: %v", err)
+	}
+
+	cases := []struct {
+		id           string
+		name         string
+		tag          string
+		defaultAdded bool
+		contains     []string
+	}{
+		{
+			id:           "viral-video-clone",
+			name:         "爆款视频复刻",
+			tag:          "social",
+			defaultAdded: true,
+			contains:     []string{"detectScenes", "sceneCutsMs", "media.transcribe", "media.review", "canvas.video.extract_frames", "480p", "768p"},
+		},
+		{
+			id:           "product-multilingual-ugc",
+			name:         "产品图多语种 UGC 带货",
+			tag:          "ecommerce",
+			defaultAdded: true,
+			contains:     []string{"media.overview", "media.inspect", "generateAudio", "reference_to_video", "480p", "768p", "burnSubtitles"},
+		},
+		{
+			id:           "talking-head-auto-edit",
+			name:         "口播视频自动精剪包装",
+			tag:          "social",
+			defaultAdded: true,
+			contains:     []string{"silenceNoiseDb", "silenceMinMs", "wordTimestamps", "canvas.video.separate_audio", "canvas.timeline.update", "file.export"},
+		},
+		{
+			id:           "beeftv-drama-precheck",
+			name:         "微短剧过审与精品预检",
+			tag:          "drama",
+			defaultAdded: true,
+			contains:     []string{"media.overview", "media.check", "media.transcribe", "media.inspect", "canvas.video.add_label", "canvas.video.smart_erase", "file.export", "必改红线"},
+		},
+		{
+			id:           "beeftv-feishu-review",
+			name:         "飞书审片意见联动改稿",
+			tag:          "workflow",
+			defaultAdded: true,
+			contains:     []string{"mcp__feishu", "canvas.video.add_label", "480p", "确认卡"},
+		},
+		{
+			id:           "beeftv-dcc-handoff",
+			name:         "Blender 与达芬奇后期交接",
+			tag:          "workflow",
+			defaultAdded: false,
+			contains:     []string{"Blender", "DaVinci Resolve", "media.overview", "确认卡"},
+		},
+		{
+			id:           "beeftv-computer-use",
+			name:         "电脑软件后台协同",
+			tag:          "workflow",
+			defaultAdded: false,
+			contains:     []string{"mcp__cua_driver", "get_window_state", "run_steps", "background", "确认卡"},
+		},
+	}
+
+	for _, tc := range cases {
+		detail, err := svc.SkillDetail("creator", tc.id)
+		if err != nil {
+			t.Fatalf("SkillDetail(%s): %v", tc.id, err)
+		}
+		if detail.SkillName != tc.name || detail.Tag != tc.tag {
+			t.Fatalf("%s metadata = (name=%q, tag=%q), want (%q, %q)", tc.id, detail.SkillName, detail.Tag, tc.name, tc.tag)
+		}
+		if detail.IsAdded != tc.defaultAdded || detail.IsPrivate || detail.OwnerUID != "beeftv-official" || detail.VersionID == "" || detail.ContentHash == "" {
+			t.Fatalf("%s unexpected state: %+v (want IsAdded=%v)", tc.id, detail, tc.defaultAdded)
+		}
+		if !detail.IsAdded {
+			if _, err := svc.SetSkillAdded("creator", tc.id, true); err != nil {
+				t.Fatalf("SetSkillAdded(%s): %v", tc.id, err)
+			}
+		}
+		resource, err := svc.AgentVersion("creator", Pin{
+			SkillID:     detail.SkillID,
+			VersionID:   detail.VersionID,
+			ContentHash: detail.ContentHash,
+		})
+		if err != nil {
+			t.Fatalf("AgentVersion(%s): %v", tc.id, err)
+		}
+		for _, token := range tc.contains {
+			if !strings.Contains(resource.Instruction, token) {
+				t.Fatalf("%s instruction missing %q", tc.id, token)
+			}
+		}
 	}
 }

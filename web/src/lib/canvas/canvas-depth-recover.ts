@@ -1,5 +1,7 @@
 import { depthCaptureTaskMetadata, depthCaptureWaitFailureMetadata, isDepthCaptureResultNode } from "@/lib/canvas/canvas-depth-capture";
-import { assertLocalExecutorSession, beginLocalExecutorSession, isLocalExecutorSessionStop, observeLocalExecutorTask, type LocalExecutorSession } from "@/lib/plugins/builtin/editor/local-executor-session";
+import { canCanvasNodeAcceptGenerationTask } from "@/lib/canvas/canvas-generation-task-identity";
+import { equalSerializedValue } from "@/lib/canvas/canvas-node-metadata-contract";
+import { assertLocalExecutorSession, beginLocalExecutorSession, isLocalExecutorSessionStop, observeLocalExecutorTask, type LocalExecutorSession } from "@/services/local-executor-session";
 import type { GenerationTask } from "@/services/api/task-center";
 import { bindBackendCanvasGenerationResult } from "@/services/canvas-generation-consumer";
 import type { CanvasNodeData } from "@/types/canvas";
@@ -12,13 +14,51 @@ type DepthTarget = {
 };
 
 function ownsTask(input: DepthTarget, node: CanvasNodeData) {
-    return node.id === input.node.id && node.metadata?.taskId === input.node.metadata?.taskId;
+    const taskId = input.node.metadata?.taskId?.trim() || "";
+    return (
+        node.id === input.node.id
+        && Boolean(taskId)
+        && node.metadata?.taskId === taskId
+        && canCanvasNodeAcceptGenerationTask(node, { id: taskId })
+    );
+}
+
+function sameDepthNodeState(left: CanvasNodeData, right: CanvasNodeData): boolean {
+    if (left === right) return true;
+    return (
+        left.id === right.id &&
+        left.type === right.type &&
+        left.title === right.title &&
+        left.width === right.width &&
+        left.height === right.height &&
+        left.parentId === right.parentId &&
+        equalSerializedValue(left.position, right.position) &&
+        equalSerializedValue(left.metadata, right.metadata)
+    );
+}
+
+function applyDepthTargetUpdate(
+    nodes: CanvasNodeData[],
+    input: DepthTarget,
+    update: (node: CanvasNodeData) => CanvasNodeData,
+): CanvasNodeData[] {
+    let changed = false;
+    const mapped = nodes.map((node) => {
+        if (!ownsTask(input, node)) return node;
+        const nextNode = update(node);
+        if (sameDepthNodeState(node, nextNode)) return node;
+        changed = true;
+        return nextNode;
+    });
+    return changed ? mapped : nodes;
 }
 
 function updateDepthTarget(input: DepthTarget, update: (node: CanvasNodeData) => CanvasNodeData) {
     assertLocalExecutorSession(input.session);
-    input.nodesRef.current = input.nodesRef.current.map(node => ownsTask(input, node) ? update(node) : node);
-    input.setNodes(current => current.map(node => ownsTask(input, node) ? update(node) : node));
+    const prevRefNodes = input.nodesRef.current;
+    const nextRefNodes = applyDepthTargetUpdate(prevRefNodes, input, update);
+    input.nodesRef.current = nextRefNodes;
+    input.setNodes((current) => (current === prevRefNodes ? nextRefNodes : applyDepthTargetUpdate(current, input, update)));
 }
 
 // First completion, retry and reopen share the backend binding receipt. The
@@ -37,10 +77,15 @@ export async function attachOwnedDepthCaptureResult(input: DepthTarget & { task:
             assertLocalExecutorSession(input.session);
             return input.nodesRef.current.some(node => ownsTask(input, node));
         },
+        isNodeOwned: () => input.nodesRef.current.some(node => ownsTask(input, node)),
     });
 }
 
-export async function recoverOwnedDepthCaptureNode(input: DepthTarget, bind = bindBackendCanvasGenerationResult): Promise<void> {
+export async function recoverOwnedDepthCaptureNode(
+    input: DepthTarget,
+    bind = bindBackendCanvasGenerationResult,
+    observeTask = observeLocalExecutorTask,
+): Promise<void> {
     const taskId = input.node.metadata?.taskId;
     if (!taskId) {
         updateDepthTarget(input, node => ({ ...node, metadata: { ...node.metadata, status: "error", errorDetails: "深度任务未成功提交，请重新生成" } }));
@@ -48,7 +93,7 @@ export async function recoverOwnedDepthCaptureNode(input: DepthTarget, bind = bi
     }
     let latestTask: GenerationTask | undefined;
     try {
-        const task = await observeLocalExecutorTask(taskId, input.session, {
+        const task = await observeTask(taskId, input.session, {
             intervalMs: 1000,
             onTaskUpdate: task => {
                 latestTask = task;
@@ -73,6 +118,7 @@ export function recoverOwnedDepthCaptureNodes(input: {
     projectId: string;
     getLiveProjectId: () => string;
     observers: Set<AbortController>;
+    registerNodeObserver?: (nodeId: string, controller: AbortController) => () => void;
     setNodes: DepthTarget["setNodes"];
 }): void {
     if (input.signal.aborted) return;
@@ -81,6 +127,7 @@ export function recoverOwnedDepthCaptureNodes(input: {
         if (!isDepthCaptureResultNode(node) || (node.metadata?.status !== "loading" && !(node.metadata?.status === "error" && node.metadata.taskId))) continue;
         const observer = new AbortController();
         input.observers.add(observer);
+        const unregisterNodeObserver = input.registerNodeObserver?.(node.id, observer);
         const onAbort = () => observer.abort();
         if (input.signal.aborted) onAbort();
         else input.signal.addEventListener("abort", onAbort, { once: true });
@@ -88,6 +135,7 @@ export function recoverOwnedDepthCaptureNodes(input: {
         void recoverOwnedDepthCaptureNode({ node, session, nodesRef: input.nodesRef, setNodes: input.setNodes }).finally(() => {
             input.signal.removeEventListener("abort", onAbort);
             input.observers.delete(observer);
+            unregisterNodeObserver?.();
         });
     }
 }

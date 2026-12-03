@@ -3,7 +3,6 @@ import { generationTaskMetadata, runCanvasGenerationTaskToConsumer } from "@/lib
 import { removeCanvasNodes } from "@/lib/canvas/canvas-project-domain";
 import { cancelIncompleteImageBatch } from "@/lib/canvas/canvas-image-batch-retry";
 import { isolateCopiedNodeMetadata } from "@/lib/canvas/canvas-node-copy";
-import { prepareInPlaceMediaVersion } from "@/lib/canvas/canvas-media-versions";
 import { assistantProposalProgress } from "@/pages/canvas/canvas-assistant-copy";
 import { canvasGenerationFailureMetadata, canvasGenerationTaskNodes, canvasTaskFailureMetadata } from "@/pages/canvas/canvas-generation-failure";
 import { canReloadCanvasNodeResource, isNodeRegenerateBlocked } from "@/lib/task-outcome";
@@ -14,6 +13,7 @@ import { CanvasBackendSubmitPausedError } from "@/services/canvas-revision-confl
 import type { GenerationTask } from "@/services/api/task-center";
 import { useCanvasStore, type CanvasProject } from "@/stores/canvas/use-canvas-store";
 import { createCanvasPageUiStore } from "@/stores/canvas/use-canvas-page-ui-store";
+import { readGenerationTaskTelemetry, resetGenerationTaskTelemetryStore } from "@/stores/use-generation-task-telemetry";
 import { CanvasNodeType, type CanvasNodeData } from "@/types/canvas";
 import { executeImageGeneration } from "@/pages/canvas/canvas-image-generation-executor";
 import { executeAudioGeneration, executeVideoGeneration } from "@/pages/canvas/canvas-media-generation-executors";
@@ -131,9 +131,9 @@ test("image submission waits for the target node save and shares one submission 
 });
 
 for (const [error, guidance] of [
-    [new ApiError("保存冲突", { status: 409, reason: "conflict" }), "请点击画布顶部的保存状态"],
-    [new ApiError("版本过期", { status: 409, reason: "stale_revision" }), "请点击画布顶部的保存状态"],
-    [new CanvasBackendSubmitPausedError(), "请点击画布顶部的保存状态"],
+    [new ApiError("保存冲突", { status: 409, reason: "conflict" }), "并发更新"],
+    [new ApiError("版本过期", { status: 409, reason: "stale_revision" }), "并发更新"],
+    [new CanvasBackendSubmitPausedError(), "画布正在删除"],
     [new Error("disk failure"), "画布尚未保存"],
 ] as const) {
     test(`a rejected target save creates no paid task: ${error.name}`, async () => {
@@ -158,8 +158,6 @@ test("a target deleted while saving stops before submission and is not recreated
 test("abort and a canvas owner change during save cannot proceed to a paid task", async () => {
     const controller = new AbortController();
     await expect(persistCanvasGenerationTarget({ ...input, signal: controller.signal }, async () => { controller.abort(); })).rejects.toMatchObject({ name: "AbortError" });
-    const refNode = { id: "ref-image", type: CanvasNodeType.Image, title: "参考图", position: { x: 0, y: 0 }, width: 320, height: 320, metadata: { status: "success" as const, storageKey: "resource:res-ref", content: "/api/resources/res-ref/file" } };
-    useCanvasStore.setState({ projects: [{ ...structuredClone(project), nodes: [...project.nodes, refNode] }] });
     let current = true;
     let persistAttempts = 0;
     await expect(
@@ -167,19 +165,14 @@ test("abort and a canvas owner change during save cannot proceed to a paid task"
             {
                 ...input,
                 isCurrent: () => current,
-                ensureNodeAsset: async () => {
-                    current = false;
-                    return { assetId: "asset-ref", created: false, linkedToProject: false, confirmed: true };
-                },
             },
             async () => {
                 persistAttempts += 1;
-                throw new ApiError("画布媒体尚未进入素材库，请等待同步完成后重试", { status: 400 });
+                current = false;
             },
         ),
     ).rejects.toMatchObject({ name: "AbortError" });
     expect(persistAttempts).toBe(1);
-    expect(useCanvasStore.getState().projects[0]?.nodes.find((item) => item.id === "ref-image")?.metadata?.assetId).toBeUndefined();
 
     let hookCurrent = true;
     let hookPersistAttempts = 0;
@@ -189,17 +182,13 @@ test("abort and a canvas owner change during save cannot proceed to a paid task"
             {
                 ...input,
                 clientOperationId: "test-image-save-owner-change",
-                ensureNodeAsset: async () => {
-                    hookCurrent = false;
-                    return { assetId: "asset-ref", created: false, linkedToProject: false, confirmed: true };
-                },
             } as Parameters<typeof runCanvasGenerationTaskToConsumer>[0],
             {
                 isCurrent: () => hookCurrent,
                 prepareTarget: (options) =>
                     persistCanvasGenerationTarget(options, async () => {
                         hookPersistAttempts += 1;
-                        throw new ApiError("画布媒体尚未进入素材库，请等待同步完成后重试", { status: 400 });
+                        hookCurrent = false;
                     }),
                 bindTask: () => undefined,
                 consumeTask: async () => undefined,
@@ -311,8 +300,6 @@ test("executor retains original batch outputs after layout deletion, cancellatio
     const finished = receipts.map(node => outputs.includes(node.id) ? { ...node, metadata: { ...node.metadata, taskStatus: "succeeded", status: "success" as const, content: "resource:ready" } } : node);
     expect(assistantProposalProgress(proposal, finished).ready).toBe(true);
     expect(isolateCopiedNodeMetadata(root, new Map()).generationOutputNodeIds).toBeUndefined();
-    const snapshot = prepareInPlaceMediaVersion([{ ...root, metadata: { ...root.metadata, content: "resource:ready" } }], root.id).find(node => node.id !== root.id)!;
-    expect(snapshot.metadata?.generationOutputNodeIds).toBeUndefined();
     const regenerated = await createTargets(root, finished, "2");
     expect(regenerated.find(node => node.id === root.id)?.metadata?.generationOutputNodeIds?.some(id => outputs.includes(id))).toBe(false);
     const single = await createTargets(root, finished, "1");
@@ -348,4 +335,71 @@ test("a succeeded image with a bind failure keeps its original task and HTTP evi
     expect(metadata.errorDetails).toContain("生成历史");
     expect(isNodeRegenerateBlocked(metadata)).toBe(true);
     expect(submissions).toBe(1);
+});
+
+test("in-flight task polling marks submission accepted only once and skips store writes on unchanged poll ticks", async () => {
+    const submissionStates: Array<string | undefined> = [];
+    let liveNodes: CanvasNodeData[] = structuredClone(project.nodes);
+    let storeWrites = 0;
+    const unsubscribe = useCanvasStore.subscribe((state, prevState) => {
+        if (state.projects !== prevState.projects) storeWrites++;
+    });
+    const baseRunningTask: GenerationTask = {
+        id: "task-video-poll",
+        type: "canvas_video",
+        status: "running",
+        stage: "正在查询视频生成结果",
+        progress: 35,
+        prompt: "镜头推近",
+        attempts: 1,
+        createdAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:00:02.000Z",
+    };
+    resetGenerationTaskTelemetryStore();
+    let writesAfterFirstAccept = 0;
+    let writesAfterUnchangedPolls = 0;
+    let writesAfterProgressPoll = 0;
+    let liveProgressDuringPoll: number | undefined;
+    let consumedTask: GenerationTask | undefined;
+    try {
+        await runCanvasGenerationTaskToConsumer({ ...input, mode: "video" }, {
+            prepareTarget: async () => undefined,
+            onSubmission: (meta) => {
+                submissionStates.push(meta.generationSubmissionState);
+                liveNodes = liveNodes.map((item) => item.id === input.nodeId ? { ...item, metadata: { ...item.metadata, ...meta } } : item);
+            },
+            bindTask: (currentTask) => {
+                const next = canvasGenerationTaskNodes(liveNodes, input.nodeId, currentTask);
+                if (next === liveNodes) return;
+                liveNodes = next;
+                useCanvasStore.getState().updateProject(project.id, { nodes: next });
+            },
+            consumeTask: async (finalTask) => {
+                consumedTask = finalTask;
+            },
+            runTask: async (options) => {
+                options.onTaskCreated?.(baseRunningTask);
+                writesAfterFirstAccept = storeWrites;
+                options.onTaskCreated?.({ ...baseRunningTask, updatedAt: "2026-01-01T00:00:04.000Z", durationMs: 4000 });
+                options.onTaskCreated?.({ ...baseRunningTask, updatedAt: "2026-01-01T00:00:06.000Z", durationMs: 6000 });
+                writesAfterUnchangedPolls = storeWrites;
+                options.onTaskCreated?.({ ...baseRunningTask, progress: 70, updatedAt: "2026-01-01T00:00:08.000Z", durationMs: 8000 });
+                writesAfterProgressPoll = storeWrites;
+                liveProgressDuringPoll = readGenerationTaskTelemetry(baseRunningTask.id)?.progress;
+                options.onTaskCreated?.({ ...baseRunningTask, status: "succeeded", progress: 100, updatedAt: "2026-01-01T00:00:10.000Z" });
+                return { videos: [] };
+            },
+        });
+    } finally {
+        unsubscribe();
+        resetGenerationTaskTelemetryStore();
+    }
+    expect(submissionStates).toEqual(["submitting", "accepted"]);
+    expect(writesAfterUnchangedPolls).toBe(writesAfterFirstAccept);
+    expect(writesAfterProgressPoll).toBe(writesAfterFirstAccept);
+    expect(liveProgressDuringPoll).toBe(70);
+    expect(readGenerationTaskTelemetry(baseRunningTask.id)).toBeUndefined();
+    expect(storeWrites).toBe(writesAfterFirstAccept + 1);
+    expect(consumedTask?.clientOperationId).toBeTruthy();
+    expect(consumedTask?.clientOperationId).toBe(liveNodes.find((item) => item.id === input.nodeId)?.metadata?.taskClientOperationId);
 });

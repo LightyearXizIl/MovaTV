@@ -8,18 +8,20 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
-	"infinite-canvas/backend/internal/assets"
 	"infinite-canvas/backend/internal/editing"
 	"infinite-canvas/backend/internal/mediatools"
+	"infinite-canvas/backend/internal/timelinesources"
 )
 
 // MediaSourceOpener is optional: domain implementations must open only owned,
@@ -56,6 +58,8 @@ type MediaResult struct {
 	BlackIntervals   []MediaInterval        `json:"blackIntervals,omitempty"`
 	SilenceIntervals []MediaInterval        `json:"silenceIntervals,omitempty"`
 	SilenceDetection *MediaSilenceDetection `json:"silenceDetection,omitempty"`
+	SceneCutsMs      []int64                `json:"sceneCutsMs,omitempty"`
+	SceneDetection   *MediaSceneDetection   `json:"sceneDetection,omitempty"`
 	MeanDB           *float64               `json:"meanDb,omitempty"`
 	PeakDB           *float64               `json:"peakDb,omitempty"`
 	Note             string                 `json:"note,omitempty"`
@@ -67,6 +71,11 @@ type MediaSilenceDetection struct {
 	NoiseDB           float64 `json:"noiseDb"`
 	MinimumDurationMs int64   `json:"minimumDurationMs"`
 	TimestampKind     string  `json:"timestampKind"`
+}
+
+type MediaSceneDetection struct {
+	Threshold     float64 `json:"threshold"`
+	TimestampKind string  `json:"timestampKind"`
 }
 
 type MediaInterval struct {
@@ -85,6 +94,70 @@ type mediaArgs struct {
 	Mode            string                `json:"mode"`
 	Evidence        *mediaEvidenceRequest `json:"evidence,omitempty"`
 	ImageCrop       *MediaImageCrop       `json:"imageCrop,omitempty"`
+	DetectScenes    bool                  `json:"detectScenes,omitempty"`
+	SceneThreshold  *float64              `json:"sceneThreshold,omitempty"`
+	SilenceNoiseDB  *float64              `json:"silenceNoiseDb,omitempty"`
+	SilenceMinMs    *int                  `json:"silenceMinMs,omitempty"`
+}
+
+const (
+	defaultMediaSceneThreshold = 0.35
+	minMediaSceneThreshold     = 0.1
+	maxMediaSceneThreshold     = 0.9
+	maxMediaSceneCuts          = 200
+
+	defaultMediaSilenceNoiseDB = -35.0
+	minMediaSilenceNoiseDB     = -60.0
+	maxMediaSilenceNoiseDB     = -10.0
+
+	defaultMediaSilenceMinMs = 120
+	minMediaSilenceMinMs     = 100
+	maxMediaSilenceMinMs     = 5000
+)
+
+type mediaCheckOptions struct {
+	detectScenes   bool
+	sceneThreshold float64
+	silenceNoiseDB float64
+	silenceMinMs   int
+}
+
+func resolveMediaCheckOptions(operation string, args mediaArgs) (mediaCheckOptions, error) {
+	hasCheckOption := args.DetectScenes || args.SceneThreshold != nil || args.SilenceNoiseDB != nil || args.SilenceMinMs != nil
+	if operation != "media.check" {
+		if hasCheckOption {
+			return mediaCheckOptions{}, InvalidArg("invalid_media_check", "detectScenes、sceneThreshold、silenceNoiseDb 和 silenceMinMs 仅适用于 media.check")
+		}
+		return mediaCheckOptions{}, nil
+	}
+	opts := mediaCheckOptions{
+		detectScenes:   args.DetectScenes,
+		sceneThreshold: defaultMediaSceneThreshold,
+		silenceNoiseDB: defaultMediaSilenceNoiseDB,
+		silenceMinMs:   defaultMediaSilenceMinMs,
+	}
+	if args.SceneThreshold != nil {
+		v := *args.SceneThreshold
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < minMediaSceneThreshold || v > maxMediaSceneThreshold {
+			return mediaCheckOptions{}, InvalidArg("invalid_media_check", "sceneThreshold 必须在 0.1 到 0.9 之间")
+		}
+		opts.sceneThreshold = v
+	}
+	if args.SilenceNoiseDB != nil {
+		v := *args.SilenceNoiseDB
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < minMediaSilenceNoiseDB || v > maxMediaSilenceNoiseDB {
+			return mediaCheckOptions{}, InvalidArg("invalid_media_check", "silenceNoiseDb 必须在 -60 到 -10 dB 之间")
+		}
+		opts.silenceNoiseDB = v
+	}
+	if args.SilenceMinMs != nil {
+		v := *args.SilenceMinMs
+		if v < minMediaSilenceMinMs || v > maxMediaSilenceMinMs {
+			return mediaCheckOptions{}, InvalidArg("invalid_media_check", "silenceMinMs 必须在 100 到 5000 毫秒之间")
+		}
+		opts.silenceMinMs = v
+	}
+	return opts, nil
 }
 
 type mediaEvidenceRequest struct {
@@ -95,6 +168,7 @@ type mediaEvidenceRequest struct {
 }
 
 const mediaEvidenceSchema = `{"type":"object","description":"一次读取15秒内区间的证据","properties":{"startMs":{"type":"integer"},"endMs":{"type":"integer"},"modes":{"type":"array","items":{"type":"string","enum":["frames","video","audio"]}},"checks":{"type":"boolean"}},"required":["startMs","endMs","modes"]}`
+const mediaCheckOptionsSchema = `,"detectScenes":{"type":"boolean","description":"是否运行画面切点检测（默认 false，零额外开销）"},"sceneThreshold":{"type":"number","minimum":0.1,"maximum":0.9,"description":"切点检测敏感度阈值（0.1–0.9，默认 0.35）"},"silenceNoiseDb":{"type":"number","minimum":-60,"maximum":-10,"description":"静音检测噪声阈值（-60 到 -10 dB，默认 -35）"},"silenceMinMs":{"type":"integer","minimum":100,"maximum":5000,"description":"静音最短持续毫秒数（100–5000，默认 120）"}`
 
 // ValidateMediaReference shares the owned-node/asset linkage checks with chat
 // admission. Client-supplied resource IDs never grant access on their own.
@@ -114,25 +188,30 @@ func ValidateMediaReference(domain Domain, userID, canvasID, nodeID, assetID, re
 
 func registerMediaOps(r *Registry) {
 	registerMediaReview(r)
+	registerMediaTranscribe(r)
 	summaries := map[string]string{
 		"media.overview": "获取媒体版本、时长与概览（可选15秒内 evidence）；概览不能替代连续影音审查",
 		"media.inspect":  "读取媒体片段（每次最多 15 秒；图片可用 imageCrop 分区查看）",
-		"media.check":    "客观测量黑屏、音量与静音停顿；不能判断声音内容，不能替代实际听看",
+		"media.check":    "客观测量黑屏、音量、静音停顿与可选切点（detectScenes）；不能判断声音内容，不能替代实际听看",
 	}
 	for _, id := range []string{"media.overview", "media.inspect", "media.check"} {
 		operation := id
 		required := `["canvasId"]`
+		versionProp := ""
 		if operation != "media.overview" {
 			required = `["canvasId","expectedVersion"]`
+			versionProp = `,"expectedVersion":{"type":"string","minLength":1}`
 		}
 		properties := ""
 		if operation == "media.overview" {
 			properties = `,"evidence":` + mediaEvidenceSchema
 		} else if operation == "media.inspect" {
 			properties = `,"imageCrop":` + mediaImageCropSchema
+		} else if operation == "media.check" {
+			properties = mediaCheckOptionsSchema
 		}
 		r.Register(Op{AssistantCanvas: true, ID: operation, Summary: summaries[operation], ReadOnly: true, Scope: ScopeCanvas,
-			Params:  json.RawMessage(fmt.Sprintf(`{"type":"object","properties":{"canvasId":{"type":"string"},"nodeId":{"type":"string"},"assetId":{"type":"string"},"resourceId":{"type":"string"},"expectedVersion":{"type":"string","minLength":1},"startMs":{"type":"integer"},"endMs":{"type":"integer"},"mode":{"type":"string","description":"frames静态截图（不能判断连续运动或声音）；video连续；audio声音","enum":["frames","video","audio"]}%s},"required":%s}`, properties, required)),
+			Params:  json.RawMessage(fmt.Sprintf(`{"type":"object","properties":{"canvasId":{"type":"string"},"nodeId":{"type":"string"},"assetId":{"type":"string"},"resourceId":{"type":"string"}%s,"startMs":{"type":"integer"},"endMs":{"type":"integer"},"mode":{"type":"string","description":"frames静态截图（不能判断连续运动或声音）；video连续；audio声音","enum":["frames","video","audio"]}%s},"required":%s}`, versionProp, properties, required)),
 			Handler: func(ctx *Context, raw json.RawMessage) (any, error) { return runMedia(ctx, operation, raw) }})
 	}
 }
@@ -192,28 +271,7 @@ func resolveMediaResource(ctx *Context, args mediaArgs) (string, error) {
 }
 
 func collectMediaResourceIDs(value any, ids map[string]bool) {
-	switch v := value.(type) {
-	case map[string]any:
-		for key, item := range v {
-			if key == "resourceId" {
-				if id, ok := item.(string); ok && strings.TrimSpace(id) != "" {
-					ids[id] = true
-				}
-			}
-			if key == "storageKey" || key == "content" {
-				if value, ok := item.(string); ok {
-					if id := assets.ResourceID(value); id != "" {
-						ids[id] = true
-					}
-				}
-			}
-			collectMediaResourceIDs(item, ids)
-		}
-	case []any:
-		for _, item := range v {
-			collectMediaResourceIDs(item, ids)
-		}
-	}
+	timelinesources.CollectMediaResourceIDs(value, ids)
 }
 
 // ReferencedMediaResourceIDs extracts canonical references from an already owned
@@ -255,6 +313,9 @@ func runMedia(opCtx *Context, operation string, raw json.RawMessage) (any, error
 	}
 	if args.ImageCrop != nil && (operation != "media.inspect" || (args.Mode != "" && args.Mode != "frames") || args.StartMs != 0 || args.EndMs != 0 || !args.ImageCrop.valid()) {
 		return nil, InvalidArg("invalid_image_crop", "图片局部范围必须位于原图内，且只能用于图片的零区间 frames 检查")
+	}
+	if _, err := resolveMediaCheckOptions(operation, args); err != nil {
+		return nil, err
 	}
 	if args.Evidence != nil {
 		if operation != "media.overview" || args.Evidence.StartMs == nil || args.Evidence.EndMs == nil || len(args.Evidence.Modes) == 0 || len(args.Evidence.Modes) > 3 {
@@ -346,7 +407,7 @@ func runMedia(opCtx *Context, operation string, raw json.RawMessage) (any, error
 	if operation != "media.overview" && args.ExpectedVersion == "" {
 		return nil, InvalidArg("media_version_required", "先读取 overview，再提供 expectedVersion")
 	}
-	if args.ExpectedVersion != "" && args.ExpectedVersion != version {
+	if operation != "media.overview" && args.ExpectedVersion != "" && args.ExpectedVersion != version {
 		return nil, Conflict("stale_media_version", "素材内容已变化，请重新读取 overview", map[string]any{"currentVersion": version})
 	}
 	facts, err := probeMediaFacts(ctx, input, isImage)
@@ -442,23 +503,45 @@ func (p preparedMedia) read(ctx context.Context, operation string, args mediaArg
 		return MediaResult{}, PreconditionFailed("media_ffmpeg_unavailable", "媒体检查需要 ffmpeg", nil)
 	}
 	if operation == "media.check" {
+		opts, err := resolveMediaCheckOptions(operation, args)
+		if err != nil {
+			return MediaResult{}, err
+		}
 		command := []string{"-nostdin", "-hide_banner", "-ss", mediaSeconds(args.StartMs), "-i", input, "-t", mediaSeconds(args.EndMs - args.StartMs)}
 		if facts.HasVideo {
-			command = append(command, "-vf", "blackdetect=d=0.15:pix_th=0.1")
+			vf := "blackdetect=d=0.15:pix_th=0.1"
+			if opts.detectScenes {
+				vf = fmt.Sprintf("trim=duration=%s,%s,select='gt(scene,%s)*lt(selected_n,%d)',showinfo",
+					mediaSeconds(args.EndMs-args.StartMs),
+					vf,
+					strconv.FormatFloat(opts.sceneThreshold, 'f', -1, 64),
+					maxMediaSceneCuts,
+				)
+			}
+			command = append(command, "-vf", vf)
 		}
 		if facts.HasAudio {
-			command = append(command, "-af", "volumedetect,silencedetect=noise=-35dB:d=0.12")
+			af := fmt.Sprintf("volumedetect,silencedetect=noise=%sdB:d=%s",
+				strconv.FormatFloat(opts.silenceNoiseDB, 'f', -1, 64),
+				mediaSeconds(int64(opts.silenceMinMs)),
+			)
+			command = append(command, "-af", af)
 		}
 		output, err := mediaCommand(ctx, bin, append(command, "-f", "null", "-")...)
 		if err != nil {
 			return MediaResult{}, err
 		}
-		result.BlackIntervals, result.MeanDB, result.PeakDB = parseMediaChecks(string(output), args.StartMs)
-		if facts.HasAudio {
-			result.SilenceIntervals = parseMediaSilence(string(output), args.StartMs, args.EndMs)
-			result.SilenceDetection = &MediaSilenceDetection{NoiseDB: -35, MinimumDurationMs: 120, TimestampKind: "source_time"}
+		logText := string(output)
+		result.BlackIntervals, result.MeanDB, result.PeakDB = parseMediaChecks(logText, args.StartMs)
+		if facts.HasVideo && opts.detectScenes {
+			result.SceneCutsMs = parseMediaSceneCuts(logText, args.StartMs, args.EndMs, maxMediaSceneCuts)
+			result.SceneDetection = &MediaSceneDetection{Threshold: opts.sceneThreshold, TimestampKind: "source_time"}
 		}
-		result.Note = "客观测量：黑屏可能是有意设计；存在音轨不代表有声音；音量不能判断声音内容。静音区间限定在本次请求内，以原素材时间表示，仅供寻找候选停顿，不是词时间戳；裁剪后用 media.inspect audio 实际听取再确认切点。"
+		if facts.HasAudio {
+			result.SilenceIntervals = parseMediaSilence(logText, args.StartMs, args.EndMs)
+			result.SilenceDetection = &MediaSilenceDetection{NoiseDB: opts.silenceNoiseDB, MinimumDurationMs: int64(opts.silenceMinMs), TimestampKind: "source_time"}
+		}
+		result.Note = "客观测量：黑屏可能是有意设计；存在音轨不代表有声音；音量不能判断声音内容。静音区间与切点均限定在本次请求内，以原素材时间表示，仅供寻找候选停顿与镜头切点，不是词时间戳；裁剪后用 media.inspect audio 实际听取再确认切点。"
 		return result, nil
 	}
 	mode := args.Mode
@@ -469,41 +552,7 @@ func (p preparedMedia) read(ctx context.Context, operation string, args mediaArg
 		return result, nil
 	}
 	if mode == "frames" {
-		if !facts.HasVideo {
-			return MediaResult{}, InvalidArg("media_no_video", "这个素材没有画面")
-		}
-		count := 4
-		if operation == "media.overview" {
-			count = 3
-		}
-		for i := 0; i < count; i++ {
-			at := args.StartMs + (args.EndMs-args.StartMs)*int64(2*i+1)/int64(2*count)
-			output := filepath.Join(dir, fmt.Sprintf("frame-%d.jpg", i))
-			command := []string{"-nostdin", "-v", "error", "-i", input}
-			if !image {
-				command = append(command, "-ss", mediaSeconds(at))
-			}
-			command = append(command, "-frames:v", "1", "-vf", "scale=640:640:force_original_aspect_ratio=decrease", "-y", output)
-			if _, err := mediaCommand(ctx, bin, command...); err != nil {
-				return MediaResult{}, err
-			}
-			part, err := mediaFilePart(output, "image", "image/jpeg", result.Source)
-			if err != nil {
-				return MediaResult{}, err
-			}
-			part.Source.StartMs = at
-			part.Source.EndMs = at
-			part.Source.TimestampKind = "requested_seek"
-			result.Content = append(result.Content, part)
-			var total int
-			for _, item := range result.Content {
-				total += base64.StdEncoding.DecodedLen(len(item.Data))
-			}
-			if int64(total) > maxMediaPartBytes {
-				return MediaResult{}, PreconditionFailed("media_part_too_large", "媒体预览过大，请缩小检查区间", nil)
-			}
-		}
-		return result, nil
+		return p.extractVideoFrames(ctx, bin, operation, args, result, maxMediaPartBytes)
 	}
 	if mode != "video" && mode != "audio" {
 		return MediaResult{}, InvalidArg("invalid_media_mode", "mode 必须是 frames、video 或 audio")
@@ -520,7 +569,12 @@ func (p preparedMedia) read(ctx context.Context, operation string, args mediaArg
 		mime, output = "audio/wav", filepath.Join(dir, "clip.wav")
 		command = append(command, "-vn", "-ac", "1", "-ar", "24000", "-c:a", "pcm_s16le")
 	} else {
-		command = append(command, "-vf", "scale=640:-2", "-c:v", "libx264", "-preset", "fast", "-crf", "27", "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart")
+		if !mediatools.SupportsH264Encode(bin) {
+			return MediaResult{}, PreconditionFailed("media_tool_unavailable", "本机媒体编码器缺少 H.264 视频编码支持", nil)
+		}
+		command = append(command, "-vf", "scale=640:-2")
+		command = append(command, mediatools.PreferredH264VideoArgs(bin, "fast", "27", "1500k", "2500k")...)
+		command = append(command, "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart")
 	}
 	if _, err := mediaCommand(ctx, bin, append(command, "-fs", strconv.FormatInt(maxMediaPartBytes+1, 10), "-y", output)...); err != nil {
 		return MediaResult{}, err
@@ -547,7 +601,14 @@ func (b *limitedMediaLog) Write(p []byte) (int, error) {
 }
 
 func mediaCommand(ctx context.Context, bin string, args ...string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, bin, args...)
+	safeArgs := make([]string, 0, len(args)+4)
+	for i := 0; i < len(args); i++ {
+		if args[i] == "-i" && (i < 2 || args[i-2] != "-protocol_whitelist") {
+			safeArgs = append(safeArgs, "-protocol_whitelist", "file,pipe")
+		}
+		safeArgs = append(safeArgs, args[i])
+	}
+	cmd := exec.CommandContext(ctx, bin, safeArgs...)
 	mediatools.HideConsole(cmd)
 	var log limitedMediaLog
 	cmd.Stdout = &log
@@ -594,6 +655,34 @@ func selfContainedMedia(path string) bool {
 var mediaBlackPattern = regexp.MustCompile(`black_start:([\d.]+) black_end:([\d.]+) black_duration:([\d.]+)`)
 var mediaVolumePattern = regexp.MustCompile(`(mean|max)_volume: ([-\d.]+) dB`)
 var mediaSilencePattern = regexp.MustCompile(`silence_(start|end):\s*([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?)`)
+var mediaSceneCutPattern = regexp.MustCompile(`\[(?:Parsed_)?showinfo[^\]]*\][^\r\n]*\bpts_time:\s*([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?)`)
+
+func parseMediaSceneCuts(log string, startMs, endMs int64, maxCuts int) []int64 {
+	if maxCuts <= 0 {
+		return nil
+	}
+	cuts := make([]int64, 0, 16)
+	for _, match := range mediaSceneCutPattern.FindAllStringSubmatch(log, -1) {
+		seconds, err := strconv.ParseFloat(match[1], 64)
+		if err != nil || math.IsNaN(seconds) || math.IsInf(seconds, 0) || seconds < 0 {
+			continue
+		}
+		at := startMs + int64(math.Round(seconds*1000))
+		if at < startMs || at > endMs {
+			continue
+		}
+		cuts = append(cuts, at)
+	}
+	if len(cuts) == 0 {
+		return nil
+	}
+	slices.Sort(cuts)
+	cuts = slices.Compact(cuts)
+	if len(cuts) > maxCuts {
+		cuts = cuts[:maxCuts]
+	}
+	return cuts
+}
 
 func parseMediaSilence(log string, startMs, endMs int64) []MediaInterval {
 	intervals := []MediaInterval{}

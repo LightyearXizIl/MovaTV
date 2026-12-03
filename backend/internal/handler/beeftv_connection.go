@@ -7,6 +7,7 @@ import (
 
 	"infinite-canvas/backend/internal/beeftv"
 	"infinite-canvas/backend/internal/kernel"
+	"infinite-canvas/backend/internal/transcription"
 
 	"github.com/gin-gonic/gin"
 )
@@ -37,7 +38,25 @@ func RegisterBeefTVConnectionRoutes(r *gin.RouterGroup, connections beefTVConnec
 			failService(c, kernel.BadAuthRequest(err.Error()))
 			return
 		}
-		ok(c, gin.H{"models": models})
+		ok(c, gin.H{"models": models, "localWhisperConfigured": transcription.LocalWhisperConfigured()})
+	})
+	r.POST("/beeftv/connection/sync", func(c *gin.Context) {
+		if _, err := workspaceForLocalRequest(c, connections); err != nil {
+			fail(c, http.StatusUnauthorized, err)
+			return
+		}
+		if !enforceRateLimit(c, "beeftv-sync", 60, time.Minute) {
+			return
+		}
+		connection, err := requestBeefTV(c, connections)
+		if err != nil {
+			failService(c, err)
+			return
+		}
+		summary, _ := connection.SyncCatalogIfNeeded(c.Request.Context(), beeftv.CatalogSyncOptions{
+			Cooldown: beeftv.DefaultFocusSyncCooldown,
+		})
+		ok(c, summary)
 	})
 	r.GET("/beeftv/connection", func(c *gin.Context) {
 		if _, err := workspaceForLocalRequest(c, connections); err != nil {

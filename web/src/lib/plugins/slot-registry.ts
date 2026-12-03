@@ -9,20 +9,43 @@ import {
 import {
     registerAddNodeMenuCommands,
     registerToolbarTools,
+    type ToolContext,
     type ToolbarId,
 } from "@/lib/canvas/tool-registry";
-import { registerEditorSlot, unregisterPluginSlots } from "@/lib/plugins/editor-slot-registry";
 import { disposePluginEvents } from "@/lib/plugins/plugin-events";
 import { getRegisteredPlugin } from "@/lib/plugins/plugin-registry";
 import { usePluginStore } from "@/stores/use-plugin-store";
 import type {
-    EditorSlotKind,
     GenerationSubmitContext,
     GenerationSubmitPatch,
     PluginCanvasNodeSlotContribution,
     PluginSlotMap,
     PluginSlotName,
 } from "@/lib/plugins/plugin-types";
+
+export const RUNTIME_SLOT_NAMES: readonly PluginSlotName[] = Object.freeze([
+    "canvas.node",
+    "canvas.addNodeMenu",
+    "canvas.toolbar.main",
+    "canvas.toolbar.selection",
+    "canvas.toolbar.nodeHover",
+    "canvas.contextMenu",
+    "canvas.nodePanel",
+    "canvas.sidePanel",
+    "canvas.promptActions",
+    "generation.beforeSubmit",
+    "assistant.toolCard",
+    "assets.source",
+    "assets.itemActions",
+    "app.page",
+    "app.sidebar",
+    "app.command",
+    "app.settings",
+    "project.view",
+    "pluginCenter.section",
+    "timeline.toolbar",
+    "timeline.export",
+]);
 
 export type SlotContributionEntry<K extends PluginSlotName = PluginSlotName> = {
     entryId: string;
@@ -45,43 +68,6 @@ const canvasNodeRenderersByType = new Map<
 const canvasNodeOwnerByType = new Map<string, string>();
 const listeners = new Set<() => void>();
 let nextEntrySeq = 1;
-
-const EDITOR_SLOT_MAP: Record<
-    | "editor.leftSidebar.panels"
-    | "editor.rightInspector.sections"
-    | "editor.bottomDock.tabs"
-    | "editor.previewOverlay"
-    | "editor.timeline.trackHeaders"
-    | "editor.timeline.clipOverlays"
-    | "editor.toolbar.actions"
-    | "editor.contextMenu.items"
-    | "editor.timeline-panel"
-    | "editor.preview-renderer"
-    | "editor.inspector"
-    | "editor.asset-ingest"
-    | "editor.subtitle-tool"
-    | "editor.transcription-provider"
-    | "editor.export-renderer"
-    | "editor.ai-assistant",
-    EditorSlotKind
-> = {
-    "editor.leftSidebar.panels": "asset-ingest",
-    "editor.rightInspector.sections": "inspector",
-    "editor.bottomDock.tabs": "timeline-panel",
-    "editor.previewOverlay": "preview-renderer",
-    "editor.timeline.trackHeaders": "subtitle-tool",
-    "editor.timeline.clipOverlays": "transcription-provider",
-    "editor.toolbar.actions": "export-renderer",
-    "editor.contextMenu.items": "ai-assistant",
-    "editor.timeline-panel": "timeline-panel",
-    "editor.preview-renderer": "preview-renderer",
-    "editor.inspector": "inspector",
-    "editor.asset-ingest": "asset-ingest",
-    "editor.subtitle-tool": "subtitle-tool",
-    "editor.transcription-provider": "transcription-provider",
-    "editor.export-renderer": "export-renderer",
-    "editor.ai-assistant": "ai-assistant",
-};
 
 function notifyListeners(): void {
     for (const listener of listeners) {
@@ -110,12 +96,13 @@ function updateSlotSnapshot(slot: PluginSlotName): void {
 
 function toCanvasNodeDefinition(pluginId: string, contribution: PluginCanvasNodeSlotContribution): CanvasNodeDefinition {
     const defaultSize = contribution.defaultSize ?? { width: 320, height: 220 };
+    const nodeType = contribution.type || contribution.id || "";
     return {
-        type: contribution.type,
+        type: nodeType,
         label: contribution.label,
         defaultTitle: contribution.defaultTitle || contribution.label,
         defaultSize,
-        minSize: {
+        minSize: contribution.minSize ?? {
             width: Math.min(240, defaultSize.width),
             height: Math.min(180, defaultSize.height),
         },
@@ -123,6 +110,8 @@ function toCanvasNodeDefinition(pluginId: string, contribution: PluginCanvasNode
         showInCreateMenu: contribution.allowCreateFromMenu ?? true,
         acceptsInputKind: contribution.acceptsInputKind,
         maxInputCount: contribution.maxInputCount,
+        inputKind: contribution.inputKind,
+        resourceKind: contribution.resourceKind,
         showOutputConnection: contribution.showOutputConnection ?? true,
         plugin: {
             pluginId,
@@ -180,6 +169,14 @@ export function contributeSlot<K extends PluginSlotName>(
     if (!normalized.onSelect && typeof (normalized.handler ?? normalized.run ?? normalized.onClick) === "function") {
         normalized.onSelect = normalized.handler ?? normalized.run ?? normalized.onClick;
     }
+    if (
+        slot === "canvas.node" &&
+        (typeof normalized.type !== "string" || !normalized.type.trim()) &&
+        typeof normalized.id === "string" &&
+        normalized.id.trim()
+    ) {
+        normalized.type = normalized.id.trim();
+    }
     const payload = normalized as PluginSlotMap[K];
     const entry: SlotContributionEntry<K> = {
         entryId,
@@ -201,20 +198,23 @@ export function contributeSlot<K extends PluginSlotName>(
 
     if (slot === "canvas.node") {
         const nodePayload = payload as PluginSlotMap["canvas.node"];
-        canvasNodeOwnerByType.set(nodePayload.type, pluginId);
-        canvasNodeRenderersByType.set(nodePayload.type, {
-            entryId,
-            pluginId,
-            contribution: nodePayload,
-        });
-        syncPluginCanvasNodeDefinitions(pluginId);
-        bridgeDisposers.push(() => {
-            const current = canvasNodeRenderersByType.get(nodePayload.type);
-            if (current?.entryId === entryId) {
-                canvasNodeRenderersByType.delete(nodePayload.type);
-            }
+        const nodeType = nodePayload.type || nodePayload.id || "";
+        if (nodeType) {
+            canvasNodeOwnerByType.set(nodeType, pluginId);
+            canvasNodeRenderersByType.set(nodeType, {
+                entryId,
+                pluginId,
+                contribution: nodePayload,
+            });
             syncPluginCanvasNodeDefinitions(pluginId);
-        });
+            bridgeDisposers.push(() => {
+                const current = canvasNodeRenderersByType.get(nodeType);
+                if (current?.entryId === entryId) {
+                    canvasNodeRenderersByType.delete(nodeType);
+                }
+                syncPluginCanvasNodeDefinitions(pluginId);
+            });
+        }
     } else if (slot === "canvas.addNodeMenu") {
         const menuPayload = payload as PluginSlotMap["canvas.addNodeMenu"] & { nodeType?: string };
         registerAddNodeMenuCommands([
@@ -228,14 +228,18 @@ export function contributeSlot<K extends PluginSlotName>(
                 applicable: (ctx) =>
                     activeEntryIds.has(entryId) && (!ctx.enabledPluginIds || ctx.enabledPluginIds.has(pluginId)),
                 run: (ctx) => {
-                    void menuPayload.onSelect({
-                        ...ctx,
-                        position: { x: 0, y: 0 },
-                        createNode: (input) => {
-                            ctx.handlers.onAddExtensionNode(input.type);
-                            return null;
-                        },
-                    } as Parameters<typeof menuPayload.onSelect>[0]);
+                    if (typeof menuPayload.onSelect === "function") {
+                        void menuPayload.onSelect({
+                            ...ctx,
+                            position: { x: 0, y: 0 },
+                            createNode: (input) => {
+                                ctx.handlers.onAddExtensionNode(input.type);
+                                return null;
+                            },
+                        } as Parameters<typeof menuPayload.onSelect>[0]);
+                    } else if (typeof menuPayload.nodeType === "string" && menuPayload.nodeType) {
+                        ctx.handlers.onAddExtensionNode(menuPayload.nodeType);
+                    }
                 },
             },
         ]);
@@ -251,6 +255,15 @@ export function contributeSlot<K extends PluginSlotName>(
                 : slot === "canvas.toolbar.selection"
                   ? "selection"
                   : "node-hover";
+        const toPluginToolContext = (ctx: ToolContext) => {
+            const selectedNodes = ctx.selectedNodes ?? (ctx.node ? [ctx.node] : []);
+            const selectedNodeIds = ctx.selectedNodeIds ?? selectedNodes.map((n) => n.id);
+            return {
+                selectedNodeIds,
+                selectedNodes,
+                hoveredNode: ctx.node ?? null,
+            };
+        };
         registerToolbarTools([
             {
                 id: `plugin:${pluginId}:${toolbarId}:${toolPayload.id}`,
@@ -258,36 +271,28 @@ export function contributeSlot<K extends PluginSlotName>(
                 category: "create",
                 label: toolPayload.label,
                 icon: toolPayload.icon ?? createElement(Blocks, { className: "h-4 w-4", "aria-hidden": true }),
-                defaultVisible: true,
-                defaultOrder: toolPayload.order ?? 950,
+                defaultVisible: toolPayload.defaultVisible ?? true,
+                defaultOrder: toolPayload.order ?? toolPayload.defaultOrder ?? 950,
+                disabled:
+                    typeof toolPayload.disabled === "function"
+                        ? (ctx) => Boolean(toolPayload.disabled?.(toPluginToolContext(ctx)))
+                        : undefined,
+                active:
+                    typeof toolPayload.active === "function"
+                        ? (ctx) => Boolean(toolPayload.active?.(toPluginToolContext(ctx)))
+                        : undefined,
                 applicable: (ctx) => {
                     if (!activeEntryIds.has(entryId)) return false;
-                    if (!toolPayload.when) return true;
-                    return toolPayload.when({
-                        selectedNodeIds: ctx.node ? [ctx.node.id] : [],
-                        selectedNodes: ctx.node ? [ctx.node] : [],
-                        hoveredNode: ctx.node ?? null,
-                    });
+                    const predicate = toolPayload.applicable ?? toolPayload.when;
+                    if (!predicate) return true;
+                    return predicate(toPluginToolContext(ctx));
                 },
                 run: (ctx) => {
-                    void toolPayload.onClick?.({
-                        selectedNodeIds: ctx.node ? [ctx.node.id] : [],
-                        selectedNodes: ctx.node ? [ctx.node] : [],
-                        hoveredNode: ctx.node ?? null,
-                    });
+                    const handler = toolPayload.onClick ?? toolPayload.run;
+                    void handler?.(toPluginToolContext(ctx));
                 },
             },
         ]);
-    } else if (slot in EDITOR_SLOT_MAP) {
-        const editorPayload = payload as PluginSlotMap["editor.leftSidebar.panels"];
-        const mappedKind = EDITOR_SLOT_MAP[slot as keyof typeof EDITOR_SLOT_MAP];
-        const disposeEditor = registerEditorSlot({
-            pluginId,
-            slot: mappedKind,
-            priority: -(editorPayload.order ?? 0),
-            render: () => editorPayload.render({ projectId: "", currentTimeMs: 0 }),
-        });
-        bridgeDisposers.push(disposeEditor);
     }
 
     const cleanup = () => {
@@ -336,7 +341,6 @@ export function disposePluginContributions(pluginId: string): void {
         fn();
     }
     syncPluginCanvasNodeDefinitions(pluginId);
-    unregisterPluginSlots(pluginId);
     disposePluginEvents(pluginId);
 }
 
@@ -350,6 +354,7 @@ export function clearAllPluginContributions(): void {
     activeEntryIds.clear();
     cleanupByEntryId.clear();
     canvasNodeRenderersByType.clear();
+    canvasNodeOwnerByType.clear();
     notifyListeners();
 }
 
@@ -387,8 +392,24 @@ export function getPluginCanvasNodeRenderer(
     };
 }
 
+const KNOWN_EXTERNAL_CANVAS_NODE_PLUGINS: Readonly<Record<string, { pluginId: string; pluginName: string }>> = Object.freeze({
+    "media-conversion": { pluginId: "beeftv-plugin-media-conversion", pluginName: "媒体转换节点" },
+    "ai-art-critique": { pluginId: "beeftv-plugin-ai-art-critique", pluginName: "AI 审美批改" },
+    "character-replacement": { pluginId: "beeftv-plugin-character-replacement", pluginName: "AI 角色替换工作室" },
+});
+
+export function getKnownExternalCanvasNodePlugin(
+    nodeType: string,
+): { pluginId: string; pluginName: string } | undefined {
+    return KNOWN_EXTERNAL_CANVAS_NODE_PLUGINS[nodeType];
+}
+
 export function getPluginCanvasNodeOwner(nodeType: string): string | undefined {
-    return canvasNodeRenderersByType.get(nodeType)?.pluginId ?? canvasNodeOwnerByType.get(nodeType);
+    return (
+        canvasNodeRenderersByType.get(nodeType)?.pluginId ??
+        canvasNodeOwnerByType.get(nodeType) ??
+        KNOWN_EXTERNAL_CANVAS_NODE_PLUGINS[nodeType]?.pluginId
+    );
 }
 
 export async function runGenerationBeforeSubmitHooks(

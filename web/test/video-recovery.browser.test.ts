@@ -26,14 +26,9 @@ beforeAll(async () => {
     const build = await Bun.build({ entrypoints: [import.meta.dir + "/fixtures/video-recovery-harness.tsx"], plugins, target: "browser", define: { "import.meta.env": "{}", "process.env.NODE_ENV": '"production"' } });
     if (!build.success) throw new Error(build.logs.join("\n"));
     const script = await build.outputs[0].text();
-    const historyBuild = await Bun.build({ entrypoints: [import.meta.dir + "/fixtures/task-history-recovery-harness.tsx"], plugins, target: "browser", define: { "import.meta.env": "{}", "process.env.NODE_ENV": '\"production\"' } });
-    if (!historyBuild.success) throw new Error(historyBuild.logs.join("\n"));
-    const historyScript = await historyBuild.outputs[0].text();
     server = Bun.serve({ port: 0, async fetch(request) {
         const path = new URL(request.url).pathname;
         if (path === "/harness.js") return new Response(script, { headers: { "Content-Type": "text/javascript" } });
-        if (path === "/history.js") return new Response(historyScript, { headers: { "Content-Type": "text/javascript" } });
-        if (path === "/history") return new Response('<div id="root"></div><script type="module" src="/history.js"></script>', { headers: { "Content-Type": "text/html" } });
         if (path.startsWith("/api/")) {
             requests.push(`${request.method} ${path}`);
             if (path === "/api/assets/asset-original-video") return Response.json({ code: 0, data: { asset: recoveredAsset } });
@@ -64,11 +59,6 @@ beforeAll(async () => {
                 } } });
             }
             if (path === "/api/tasks/original") return Response.json({ code: 0, data: { id: "original", type: "canvas_video", status: "failed", providerRequestId: "upstream-original", prompt: "test", attempts: 1, createdAt: "2026-10-01", updatedAt: "2026-10-01" } });
-            if (/^\/api\/tasks\/[ab](\/logs)?$/.test(path)) {
-                const id = path.split("/")[3];
-                if (id === "a") await Bun.sleep(700);
-                return Response.json({ code: 0, data: path.endsWith("/logs") ? [] : { id, type: "canvas_video", status: "failed", providerRequestId: `provider-${id}`, prompt: `detail ${id}`, attempts: 1, createdAt: "2026-10-01", updatedAt: "2026-10-01" } });
-            }
             if (path.endsWith("/recover")) {
                 await Bun.sleep(300);
                 if (fail) return Response.json({ code: 1, msg: "连接中断，请稍后取回" }, { status: 503 });
@@ -95,7 +85,7 @@ test("canvas recovery explains query-only behavior and prevents duplicate reques
     expect(await page.getByText("查询原任务并取回生成结果，不会重新生成。").count()).toBe(1);
     expect(await page.getByText("视频下载中断，请取回结果").count()).toBe(1);
     await page.getByRole("button", { name: "double retrieve" }).evaluate((button: HTMLButtonElement) => button.click());
-    await page.getByText("原任务仍在处理中，请稍后再取回结果").waitFor();
+    await page.getByText("原任务仍未取回，请查看任务状态").waitFor();
     expect(requests.filter((request) => request.startsWith("POST"))).toEqual(["POST /api/tasks/original/recover"]);
 });
 
@@ -105,7 +95,7 @@ test("a failed retrieval remains retryable without creating a generation", async
     await page.getByText("连接中断，请稍后取回").waitFor();
     fail = false;
     await page.getByRole("button", { name: "取回结果", exact: true }).click();
-    await page.getByText("原任务仍在处理中，请稍后再取回结果").waitFor();
+    await page.getByText("原任务仍未取回，请查看任务状态").waitFor();
     expect(requests.filter((request) => request.startsWith("POST"))).toEqual(Array(2).fill("POST /api/tasks/original/recover"));
 });
 
@@ -113,24 +103,10 @@ test("missing provider receipt hides retrieval and switching canvas suppresses s
     await page.getByRole("button", { name: "取回结果", exact: true }).click();
     await page.getByRole("button", { name: "switch project" }).evaluate((button: HTMLButtonElement) => button.click());
     await page.waitForTimeout(700);
-    expect(await page.getByText("原任务仍在处理中，请稍后再取回结果").count()).toBe(0);
+    expect(await page.getByText("原任务仍未取回，请查看任务状态").count()).toBe(0);
     await page.reload();
     await page.getByRole("button", { name: "missing receipt" }).evaluate((button: HTMLButtonElement) => button.click());
     expect(await page.getByRole("button", { name: "取回结果", exact: true }).count()).toBe(0);
-});
-
-test("desktop history late detail never reopens a closed drawer or replaces another task", async () => {
-    await page.goto(new URL("/history", server.url).toString());
-    await page.getByRole("button", { name: "task a", exact: true }).click();
-    await page.getByRole("button", { name: "Close", exact: true }).click();
-    await page.waitForTimeout(900);
-    expect(await page.getByRole("dialog").count()).toBe(0);
-    await page.getByRole("button", { name: "task a", exact: true }).click();
-    await page.getByRole("button", { name: "task b", exact: true }).evaluate((button: HTMLButtonElement) => button.click());
-    await page.getByRole("dialog").getByText("detail b", { exact: true }).waitFor();
-    await page.waitForTimeout(900);
-    expect(await page.getByRole("dialog").getByText("detail a", { exact: true }).count()).toBe(0);
-    expect(await page.getByRole("button", { name: "取回结果", exact: true }).count()).toBe(1);
 });
 
 test("retrieved original result is applied and persisted onto the canvas", async () => {

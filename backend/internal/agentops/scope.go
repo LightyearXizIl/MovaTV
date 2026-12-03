@@ -19,6 +19,8 @@ type AssistantScope struct {
 	CanvasID       string
 	AssetIDs       map[string]bool
 	CanvasIDs      map[string]bool
+	ResourceIDs    map[string]bool
+	ExternalAssets map[string]assistantturns.ExternalAssetRef
 	TaskIDs        map[string]bool
 	// SkillPins holds exact pin identities selected in this round or in an
 	// earlier round of the same conversation; a loaded skill stays readable.
@@ -48,20 +50,35 @@ func (s *AssistantScope) Allows(op *operations.Op, params json.RawMessage) error
 		return denied("本轮助手权限不允许该操作")
 	}
 	var args struct {
-		CanvasID    string `json:"canvasId"`
-		NodeID      string `json:"nodeId"`
-		AssetID     string `json:"assetId"`
-		TaskID      string `json:"taskId"`
-		SkillID     string `json:"skillId"`
-		VersionID   string `json:"versionId"`
-		ContentHash string `json:"contentHash"`
+		CanvasID    string   `json:"canvasId"`
+		NodeID      string   `json:"nodeId"`
+		AssetID     string   `json:"assetId"`
+		ResourceID  string   `json:"resourceId"`
+		TaskID      string   `json:"taskId"`
+		TaskIDs     []string `json:"taskIds"`
+		SkillID     string   `json:"skillId"`
+		VersionID   string   `json:"versionId"`
+		ContentHash string   `json:"contentHash"`
+		Model       string   `json:"model"`
 	}
 	if len(params) > 0 {
 		_ = json.Unmarshal(params, &args)
 	}
+	if op.ID == "media.transcribe" && strings.TrimSpace(args.Model) != "" && assistantturns.Mode(s.PermissionMode) == assistantturns.PermissionReadOnly {
+		return denied("本轮助手只能读取，不能调用云端付费转写")
+	}
+	if op.ID == "canvas.ui.control" {
+		if assistantturns.Mode(s.PermissionMode) == assistantturns.PermissionFullAccess || args.CanvasID == s.CanvasID {
+			return nil
+		}
+		return denied("只能控制当前画布的界面视图")
+	}
 	// Broad modes rely on each shared domain handler's current ownership check.
 	// Skills remain pinned rather than discovering filesystem instructions.
 	if assistantturns.Mode(s.PermissionMode) != assistantturns.PermissionCanvas && op.ID != "skill.get" && op.ID != "skill.file" && op.ID != "skill.catalog" && op.ID != "skill.script.run" {
+		return nil
+	}
+	if op.ID == "localmount.materialize" {
 		return nil
 	}
 	if !op.ReadOnly && op.Scope == operations.ScopeCanvas && op.ID != "skill.script.run" {
@@ -71,14 +88,26 @@ func (s *AssistantScope) Allows(op *operations.Op, params json.RawMessage) error
 		return denied("只能修改当前画布")
 	}
 	switch op.ID {
-	case "model.catalog":
+	case "model.catalog", "asset.list", "canvas.search", "generation.estimate", "localmount.list", "localmount.items":
 		return nil
 	case "project.media.search", "project.canvas.search":
 		if args.CanvasID == s.CanvasID {
 			return nil
 		}
 		return denied("只能搜索当前画布所属项目")
+	case "project.bible.get":
+		if s.canvasAllowed(args.CanvasID) {
+			return nil
+		}
+		return denied("只能读取当前画布所属项目的创作设定集")
 	case "skill.catalog", "skill.market.search", "skill.market.get", "skill.market.file":
+		return nil
+	case "web.search", "web.fetch",
+		"workspace.channel.list", "workspace.channel.probe", "workspace.channel.upsert",
+		"workspace.web_search.configure",
+		"workspace.settings.get", "workspace.settings.update",
+		"plugin.catalog", "plugin.market.search", "plugin.protocol.validate", "plugin.protocol.try", "plugin.protocol.install", "plugin.install",
+		"skill.market.install", "skill.github.install":
 		return nil
 	case "skill.publish.status":
 		if args.CanvasID == s.CanvasID {
@@ -103,7 +132,7 @@ func (s *AssistantScope) Allows(op *operations.Op, params json.RawMessage) error
 			return nil
 		}
 		return denied("请先加载或选用该技能，再运行它的脚本")
-	case "canvas.get":
+	case "canvas.digest", "canvas.get", "canvas.nodes.get":
 		if s.canvasAllowed(args.CanvasID) || s.projectReferenceAllowed("canvas", args.CanvasID) {
 			return nil
 		}
@@ -119,22 +148,50 @@ func (s *AssistantScope) Allows(op *operations.Op, params json.RawMessage) error
 			return nil
 		}
 		return denied("这个素材与当前画布无关，也没有被本次对话引用")
-	case "media.overview", "media.inspect", "media.check", "media.review":
+	case "media.overview", "media.inspect", "media.check", "media.review", "media.transcribe":
 		if args.CanvasID != s.CanvasID {
 			return denied("只能检查当前画布关联的媒体")
 		}
-		if args.NodeID != "" && args.AssetID == "" {
+		nodeID := strings.TrimSpace(args.NodeID)
+		assetID := strings.TrimSpace(args.AssetID)
+		if nodeID != "" && assetID == "" {
 			return nil
 		}
-		if args.AssetID != "" && args.NodeID == "" && (s.AssetIDs[args.AssetID] || s.projectReferenceAllowed("asset", args.AssetID)) {
+		if assetID != "" && nodeID == "" && (s.AssetIDs[assetID] || s.projectReferenceAllowed("asset", assetID)) {
 			return nil
 		}
 		return denied("这个媒体未关联到当前画布或本次对话")
-	case "task.get":
+	case "file.read":
+		if s.ResourceIDs[strings.TrimSpace(args.ResourceID)] {
+			return nil
+		}
+		return denied("这个文件没有在本次对话中附带")
+	case "task.get", "task.cancel":
 		if s.TaskIDs[strings.TrimSpace(args.TaskID)] {
 			return nil
 		}
 		return denied("这个任务与当前画布无关")
+	case "task.wait":
+		if canvasID := strings.TrimSpace(args.CanvasID); canvasID != "" && !s.canvasAllowed(canvasID) {
+			return denied("这个画布不在本次对话范围内")
+		}
+		rawIDs := args.TaskIDs
+		if id := strings.TrimSpace(args.TaskID); id != "" {
+			rawIDs = []string{id}
+		}
+		if len(rawIDs) == 0 {
+			return nil
+		}
+		for _, id := range rawIDs {
+			trimmed := strings.TrimSpace(id)
+			if trimmed == "" {
+				continue
+			}
+			if !s.TaskIDs[trimmed] {
+				return denied("这个任务与当前画布无关")
+			}
+		}
+		return nil
 	default:
 		return denied("内置助手不能调用该操作")
 	}
@@ -150,6 +207,31 @@ func (s *AssistantScope) canvasAllowed(canvasID string) bool {
 
 func (s *AssistantScope) projectReferenceAllowed(kind, id string) bool {
 	return id != "" && s.ProjectReference != nil && s.ProjectReference(kind, id) == nil
+}
+
+// ExternalAsset resolves a Go-validated external plugin asset attached in this
+// turn or an earlier turn of the same session. Accepts either canonical
+// `external:<source>:<id>` or bare `<source>:<id>`.
+func (s *AssistantScope) ExternalAsset(id string) (assistantturns.ExternalAssetRef, bool) {
+	if s == nil || len(s.ExternalAssets) == 0 {
+		return assistantturns.ExternalAssetRef{}, false
+	}
+	trimmed := strings.TrimSpace(id)
+	if trimmed == "" {
+		return assistantturns.ExternalAssetRef{}, false
+	}
+	if ref, ok := s.ExternalAssets[trimmed]; ok {
+		return ref, true
+	}
+	canonical := trimmed
+	if !strings.HasPrefix(canonical, "external:") {
+		canonical = "external:" + canonical
+	}
+	if ref, ok := s.ExternalAssets[canonical]; ok {
+		return ref, true
+	}
+	ref, ok := s.ExternalAssets[strings.TrimPrefix(trimmed, "external:")]
+	return ref, ok
 }
 
 func denied(message string) *Error {

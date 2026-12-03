@@ -77,7 +77,7 @@ func TestBindTaskOutputReconcilesUnboundStoredMediaNodes(t *testing.T) {
 			"nodes":[
 				{"id":"ref-slot","type":"image","metadata":{"storageKey":"resource:res-ref","content":"/api/resources/res-ref/file"}},
 				{"id":"batch-root","type":"image","metadata":{"isBatchRoot":true,"primaryImageId":"ref-slot","storageKey":"resource:res-ref","content":"/api/resources/res-ref/file"}},
-				{"id":"video-node","type":"video","metadata":{"taskId":"task-seedance","status":"loading","taskOutcome":{"phase":"running","regenerate":"blocked","reason":"task_running"},"taskOutcomeSource":"canvas_task","generationFailure":"previous","generationPreflightError":"preflight","content":"/api/resources/res-old-video/file","storageKey":"resource:res-old-video","assetId":"asset-old-video","videoPreview":{"content":"/api/resources/res-ref/file","storageKey":"resource:res-ref"},"previewContent":"/api/resources/res-ref/file","durationMs":9000,"hasAudio":true}}
+				{"id":"video-node","type":"video","metadata":{"taskId":"task-seedance","status":"loading","providerAsset":{"uri":"asset://stale-external-video","protocols":["volcengine-ark-video"]},"taskOutcome":{"phase":"running","regenerate":"blocked","reason":"task_running"},"taskOutcomeSource":"canvas_task","generationFailure":"previous","generationPreflightError":"preflight","content":"/api/resources/res-old-video/file","storageKey":"resource:res-old-video","assetId":"asset-old-video","videoPreview":{"content":"/api/resources/res-ref/file","storageKey":"resource:res-ref"},"previewContent":"/api/resources/res-ref/file","durationMs":9000,"hasAudio":true}}
 			],
 			"connections":[]
 		}`,
@@ -118,6 +118,9 @@ func TestBindTaskOutputReconcilesUnboundStoredMediaNodes(t *testing.T) {
 		t.Fatalf("alsoChanged = %#v, want %#v", result.AlsoChanged, wantChanged)
 	}
 	meta := nodeMetadata(result.Node)
+	if _, staleProvider := meta["providerAsset"]; staleProvider {
+		t.Fatalf("expected binding local task output to delete stale providerAsset, got %#v", meta["providerAsset"])
+	}
 	if nodeString(meta, "storageKey") != "resource:res-video" || nodeString(meta, "content") != "/api/resources/res-video/file" {
 		t.Fatalf("new video did not replace retained media: %+v", meta)
 	}
@@ -289,6 +292,34 @@ func TestBindTaskOutputPreservesDistinctAssetsSharingResource(t *testing.T) {
 	secondaryNode := findCanvasNode(secondaryDoc, "node-secondary")
 	if got := nodeString(nodeMetadata(secondaryNode), "assetId"); got != "" {
 		t.Fatalf("secondary resource node assetId = %q, want empty", got)
+	}
+
+	historyDoc := map[string]any{
+		"nodes": []any{
+			map[string]any{
+				"id":    "node-history-repair",
+				"title": "抽卡节点",
+				"type":  "image",
+				"metadata": map[string]any{
+					"assetId":    "asset-copy-a",
+					"storageKey": "resource:res-shared",
+					"content":    "/api/resources/res-shared/file",
+					"imageHistory": []any{
+						map[string]any{"id": "t1:0", "storageKey": "resource:res-unbound", "content": "/api/resources/res-unbound/file"},
+					},
+				},
+			},
+		},
+	}
+	historyChanges := svc.reconcileBoundCanvasDocMediaAssets("owner", historyDoc, "bound-node")
+	if len(historyChanges) != 1 || historyChanges[0].NodeID != "node-history-repair" || len(historyChanges[0].Fields) != 1 || historyChanges[0].Fields[0] != "imageHistory" {
+		t.Fatalf("expected AlsoChanged for node-history-repair, got %#v", historyChanges)
+	}
+	repairedMeta := nodeMetadata(findCanvasNode(historyDoc, "node-history-repair"))
+	repairedHist, _ := repairedMeta["imageHistory"].([]any)
+	firstHist, _ := repairedHist[0].(map[string]any)
+	if got := nodeString(firstHist, "assetId"); got != "asset-unbound" {
+		t.Fatalf("repaired history assetId = %q, want asset-unbound", got)
 	}
 }
 

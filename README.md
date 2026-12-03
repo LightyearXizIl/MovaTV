@@ -23,9 +23,9 @@
 </p>
 
 <p align="center">
-  <a href="https://beeftv.app/"><img src="assets/readme/button-website.svg" width="180" alt="访问 BeefTV 官网"></a>
+  <a href="https://beeftv.cn/"><img src="assets/readme/button-website.svg" width="180" alt="访问 BeefTV 官网"></a>
   <a href="https://github.com/glanderness/BeefTV/releases/latest"><img src="assets/readme/button-download.svg" width="175" alt="下载 BeefTV 桌面版"></a>
-  <a href="https://beeftv.app/assets/beeftv-wecom-qr.png"><img src="assets/readme/button-community.svg" width="185" alt="扫码加入 BeefTV 社群"></a>
+  <a href="https://beeftv.cn/assets/beeftv-wecom-qr.png"><img src="assets/readme/button-community.svg" width="185" alt="扫码加入 BeefTV 社群"></a>
   <a href="https://x.com/beefnoode"><img src="assets/readme/button-x.svg" width="180" alt="在 X 关注 @beefnoode"></a>
 </p>
 
@@ -43,17 +43,19 @@
 
 ## 最近更新
 
-- **[v2.2.2](https://github.com/glanderness/BeefTV/releases/tag/v2.2.2)** — 上线实时余额与在线充值，完善生成费用预估，升级 DeepSeek Harness 协同与画布视频处理。
-- **[v2.2.1](https://github.com/glanderness/BeefTV/releases/tag/v2.2.1)** — 新增银盛云枢壹算渠道插件，改版插件与账户设置，改善画布预览及生成报错与重试。
-- **[v2.2.0](https://github.com/glanderness/BeefTV/releases/tag/v2.2.0)** — 新增 Claude Code 与 Codex 一键接入，扩展模型服务预设与脚本能力，优化视频生成与配音。
-- **[v2.1.6](https://github.com/glanderness/BeefTV/releases/tag/v2.1.6)** — RunningHub 与 ComfyUI 转为市场插件，完善插件管理，新增手动分镜表、提示词预设与剧本导入。
-- **[v2.1.5](https://github.com/glanderness/BeefTV/releases/tag/v2.1.5)** — 新增插件快捷入口与 LL2 模型服务一键连接。
+- **[v2.8.0](https://github.com/glanderness/BeefTV/releases/tag/v2.8.0)** — 接入 Seed Audio 1.5 全套音频能力（音色合成、音频分轨、视频配音与 30 语种视频翻译配音）；推出全新 Agent 创作启动页、预算内免打断三档执行模式与设定集参考图绑定；画布新增节点大纲、输入框「/」快捷技能菜单、拖拽节点进对话及多版本并排对比选优，并修复 Windows 右键黑屏与添加模型服务弹窗滚动异常。
+- **[v2.7.0](https://github.com/glanderness/BeefTV/releases/tag/v2.7.0)** — 升级内置创作助手导演调度、画布实时跟随、5 套风格模板与标注/时间点局部返工；时间线补齐快捷键、自动左移、一键自动字幕与 FCPXML 工程导出，开放时间线插件扩展与外部素材库；同时补齐样片转成片费用确认，并修复本地渲染卡在 30%、3D 模型上传取消闪退、批量传图超时与视频静音开关失灵等问题。
+- **[v2.6.3](https://github.com/glanderness/BeefTV/releases/tag/v2.6.3)** — 升级画布模型参数面板与选择器：新增四列比例网格、自定义宽高、常用模型置顶与隐藏（刷新与重启不丢失），支持多格式图片、视频联网搜索及自定义渠道一键套用能力模板；同时修复失败任务「重新生成」偶发被误拦、系统时间不准报错提示不清，以及异常任务长时间卡在恢复中反复查询的问题。
+- **[v2.6.2](https://github.com/glanderness/BeefTV/releases/tag/v2.6.2)** — 新增内置助手联网搜索与网页文档读取能力：使用 BeefTV 官方算力开箱可用，自带 Key 用户可在「账号设置 → 通用设置 → 联网搜索」配置 DeepSeek、Tavily、Exa 或自定义搜索服务，并兼容本机与代理环境；同时支持把第三方 API Key 和接口文档直接交给助手完成模型渠道配置、安装插件与技能，并修复切换存储目录后已装用户插件失效的问题。
+- **[v2.6.1](https://github.com/glanderness/BeefTV/releases/tag/v2.6.1)** — 修复 Mac 切换画布后外部 Agent 操作画布不刷新或界面卡顿的问题，外部写入与素材库实时同步，并修复分镜连线资产不同步导致的提示词报红拦截；升级内置助手与外部 MCP 精简工具入口、自带 5 个官方创作技能，并支持助手调用画质超分、视频智能擦除与直接聚焦画布和时间线。
 
 [查看全部版本与详细说明](https://github.com/glanderness/BeefTV/releases)
 
 ## 特别鸣谢
 
 感谢支持 BeefTV 持续发展的合作伙伴、赞助商与客户。
+
+如果你也想赞助 BeefTV 开源项目，为 AIGC 开源社区做一份贡献，可以具体参考[商用授权和赞助](#商用授权和赞助)。
 
 <table>
   <tr><th width="26%" align="center">鸣谢对象</th><th align="center">介绍</th></tr>
@@ -64,6 +66,20 @@
   <tr>
     <td align="center" valign="middle"><img src="assets/readme/partner-ysdui.png" width="32" height="32" alt="银盛·云枢壹算图标"><br><strong>银盛·云枢壹算</strong></td>
     <td><a href="https://www.ysdui.cn/">银盛·云枢壹算</a>是银盛通信有限公司旗下的企业级一站式 AI 服务平台，为企业提供算力支持与 AI 产品解决方案。感谢银盛·云枢壹算为本项目提供的算力支持与生态扶持。</td>
+  </tr>
+  <tr>
+    <td align="center" valign="middle"><img src="assets/readme/partner-infistar.png" width="32" alt="Infistar.cc 无限星河标志"><br><strong>Infistar.cc 无限星河</strong></td>
+    <td>
+      感谢 <a href="https://www.infistar.cc/register?aff=KBR9PG8Z&amp;ref_source=link">Infistar.cc 无限星河</a> 赞助 BeefTV！提供多模型 API 服务，适合 AI 图片、视频、短剧及多媒体创作工作流。<br>
+      <strong>⚙ 一键接入：</strong>在 BeefTV「设置 → 模型服务 → 连接你的模型服务 → 合作伙伴」中直接选择 <strong>无限星河 AI</strong>，填写 API Key 即可使用内置的 38 款文本、图片与视频预置模型。<br>
+      <strong>✨ 多模型选择：</strong>聚合 Claude、GPT、Gemini、DeepSeek 及多种图片、视频生成模型，满足剧本、分镜、素材和成片制作需求。<br>
+      <strong>🏷 价格与服务：</strong>部分模型低至官方定价的 0.1 折，支持人民币结算及技术支持，具体模型和价格以平台页面为准。<br>
+      <strong>🎁 BeefTV 专属福利：</strong>通过 <a href="https://www.infistar.cc/register?aff=KBR9PG8Z&amp;ref_source=link">专属推广链接注册</a> 可领取 5 元体验额度，领取条件以活动页面为准。
+    </td>
+  </tr>
+  <tr>
+    <td align="center" valign="middle"><img src="assets/readme/partner-compshare-transparent.png" width="96" alt="优云智算标志"><br><strong>优云智算</strong></td>
+    <td><a href="https://www.compshare.cn/video-studio?ytag=GPU_YY_YX_git_BeefTV">优云智算</a>提供高性价比 H3 视频生成服务，涵盖文生视频、首尾帧及全能参考。支持最长 30s 视频、4K 画质，768P 仅 0.08 元/秒。支持 API 调用、企业高并发、自助开票。通过<a href="https://www.compshare.cn/video-studio?ytag=GPU_YY_YX_git_BeefTV">专属链接注册</a>，即可领取免费赠送额度。</td>
   </tr>
   <tr>
     <td align="center" valign="middle"><img src="assets/readme/partner-tencent-cloud.png" width="32" height="32" alt="腾讯云图标"><br><strong>腾讯云</strong></td>
@@ -175,6 +191,14 @@ BeefTV 同时提供项目库、个人资产库、异步任务、模型渠道与�
 - 项目、画布、素材与任务由统一工作区管理，数据可以本地保存和迁移。
 - 桌面端基于 React、Go 与 Wails，模型协议和工作台能力可继续自定义或者扩展。
 
+### 开发插件与技能
+
+想给 BeefTV 加自定义模型渠道、画布节点、多轨时间线工具/导出格式（如字幕批处理、自定义剪辑工程导出），或者把创作流程沉淀成可复用的助手技能：
+
+- **一键起步**：用自带命令行 `beeftv plugin init <name> --template timeline|canvas-node|provider` 生成插件骨架，再用 `beeftv plugin validate <dir>` 校验，在应用内「插件 → 安装 → 本地目录」实时加载调试。
+- **插件文档与 SDK**：[五分钟开发第一个插件](docs/content/docs/plugins/plugin-development.mdx) · [插件挂点与宿主接口参考](docs/content/docs/plugins/plugin-reference.mdx) · [接入生成服务](docs/content/docs/plugins/plugin-generation.mdx) · [`@beeftv/plugin-sdk`](packages/plugin-sdk/README.md) · [时间线插件参考示例](plugin-packages/beeftv-plugin-timeline-subtitle-tools/README.md)。
+- **创作技能（Skills）**：[技能编写与投稿指南](docs/content/docs/plugins/skills.mdx) · [完整文档目录](docs/index.md) · [插件市场目录仓库](https://github.com/Sunnyender-org/beeftv-plugins)。
+
 ## 开始使用
 
 1. [下载桌面版](https://github.com/glanderness/BeefTV/releases/latest)，按[首次打开说明](QUICKSTART.md#下载与首次打开)进入本地工作区，无需注册。
@@ -183,15 +207,39 @@ BeefTV 同时提供项目库、个人资产库、异步任务、模型渠道与�
 
 模型配置与源码构建见 [快速开始](QUICKSTART.md)，打包要求见[桌面发布文档](docs/desktop-release.md)。
 
+## 商用授权和赞助
+
+如需基于BeefTV进行商用或二次开发，请取得BeefTV团队官方授权，想了解具体商用授权方案，请扫描下方二维码添加我的企业微信，并备注 **“BeefTV 授权”**。
+
+同时 BeefTV 目前已经开放了赞助渠道。如果你也想让自己的算力渠道或者产品通过 BeefTV 被更多人看见并用上，可以扫描下方的企业微信二维码，并备注“BeefTV 赞助”。
+
+目前 BeefTV 已经取得了超过 2.5K stars、480 个 Fork，社群人数超过 2000 人，团队也已经与多家赞助企业达成了深度合作。
+
+<p align="center">
+  <img src="assets/readme/commercial-license-wecom.jpg" width="200" alt="BeefTV 商用授权和赞助联系企业微信二维码">
+</p>
+
 ## 贡献与许可
 
 欢迎提交 Issue 和 Pull Request。开发流程与测试要求见 [`CONTRIBUTING.md`](CONTRIBUTING.md)。
 
 仓库采用分范围许可：自首次引入新许可的提交起，符合授权条件的新增原创内容适用 [`BeefTV Source Available License 1.0`](LICENSE)；已按 MIT 发布的历史内容继续适用同文件保留的 MIT 条款，上游和第三方材料保留各自许可。
 
-新许可允许自部署、内部二开及使用 BeefTV 制作并销售作品；对其覆盖的软件进行商业转售、套壳销售、收费部署或定制交付，以及免费或收费向第三方提供托管功能，均需事先书面授权。独立教程、培训和一般技术咨询可收费，不能借此变相交付软件系统。授权联系：[lucas@bf-labs.cn](mailto:lucas@bf-labs.cn)。
+新许可允许自部署、内部二开及使用 BeefTV 制作并销售作品；对其覆盖的软件进行商业转售、套壳销售、收费部署或定制交付，以及免费或收费向第三方提供托管功能，均需事先书面授权。独立教程、培训和一般技术咨询可收费，不能借此变相交付软件系统。
 
 新限制不追溯适用于历史 MIT 内容，也不覆盖第三方独立许可的材料。这是一份源码可用许可，不能将整个仓库视为标准 MIT 或 OSI 定义的开源项目。具体场景及覆盖边界见[许可说明](docs/content/docs/overview/licensing.mdx)，上游来源与第三方归属见 [`NOTICE`](NOTICE)。
+
+## 开源参考
+
+BeefTV 的开发基于并参考了以下开源项目与技术：
+
+- **[影策 Open AI Canvas](https://github.com/ddcat-ai/open-ai-canvas)**：面向 AI 影视与短剧创作的工作台。BeefTV 是基于该项目进行二次开发，画布节点编排、模型渠道接入、任务与素材管理及社区内置插件等基础能力来自该项目，并在此基础上持续改进优化为本地应用版本。再次感谢 [ddcat](https://github.com/ddcat-ai) 及所有 Open AI Canvas 贡献者对开源 AIGC 社区作出的贡献。
+  
+- **[basketikun 的 infinite-canvas](https://github.com/basketikun/infinite-canvas)**：将无限画布与 AI 图片创作结合的开源工作台。BeefTV 参考了其无限画布整体架构，并沿用了部分画布代码与技术能力，包括节点拖拽与缩放、连线、撤销重做、画布导入导出等。感谢 [basketikun](https://github.com/basketikun) 及所有贡献者。
+  
+- **[Pi（Pi Agent）](https://github.com/earendil-works/pi)**：轻量、可扩展的 Agent 框架，提供 Agent 执行循环、工具调用与会话管理等能力。BeefTV 内置 Agent 基于 Pi 构建，并围绕视频创作场景进行适配与扩展，接入画布操作、创作计划与技能管理等能力。感谢 Pi 的作者、[维护团队](https://github.com/earendil-works)及所有贡献者。
+
+感谢以上项目作者、维护者及所有贡献者提供的基础与启发。BeefTV 在这些成果之上持续进行独立开发和深度优化；上游与第三方代码、版权声明及许可仍按各自条款保留，具体归属与许可范围见 [`NOTICE`](NOTICE)、[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) 和 [`LICENSE`](LICENSE)。
 
 ## ⭐ Star History
 

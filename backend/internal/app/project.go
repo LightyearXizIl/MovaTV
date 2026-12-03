@@ -13,7 +13,6 @@ type ImportProjectUnitsRequest = localproject.ImportProjectUnitsRequest
 type ReorderProjectUnitsRequest = localproject.ReorderProjectUnitsRequest
 type LinkCanvasUnitRequest = localproject.LinkCanvasUnitRequest
 type CreateProjectFolderRequest = localproject.CreateProjectFolderRequest
-type ProjectSummary = localproject.Summary
 type ProjectListPage = localproject.ListPage
 type ProjectCore = localproject.Core
 type ProjectUnitSummaries = localproject.UnitSummaries
@@ -38,10 +37,6 @@ type ProjectDetail struct {
 	ShotReferences  []model.ShotAssetReference    `json:"shotReferences"`
 	AssetCandidates []model.ProjectAssetCandidate `json:"assetCandidates"`
 	Tasks           []TaskSummary                 `json:"tasks"`
-}
-
-func (s *Service) ListProjects(userID string) ([]ProjectSummary, error) {
-	return s.projectDomain().ListProjects(userID)
 }
 
 func (s *Service) ProjectDetail(userID string, id string) (ProjectDetail, error) {
@@ -76,14 +71,6 @@ func (s *Service) activeProjectForUser(userID string, projectID string) (*model.
 	return s.projectDomain().Active(userID, projectID)
 }
 
-func IsProjectNotFound(err error) bool {
-	return localproject.IsNotFound(err)
-}
-
 func (s *Service) ensureTaskProjectActive(userID string, canvasOrProjectID string) error {
 	return s.projectDomain().EnsureTaskScopeActive(userID, canvasOrProjectID)
-}
-
-func normalizeProjectPage(page int, pageSize int, maximum int) (int, int) {
-	return localproject.NormalizePage(page, pageSize, maximum)
 }

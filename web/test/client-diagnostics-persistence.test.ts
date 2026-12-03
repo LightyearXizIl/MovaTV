@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { createDiagnosticEventStore } from "@/services/diagnostics/diagnostic-event-store";
+import { DIAGNOSTIC_RETENTION_HOURS } from "@/services/diagnostics/diagnostic-window";
 import type { ClientDiagnosticEvent } from "@/services/diagnostics/client-diagnostics";
 
 const now = Date.parse("2026-10-21T06:00:00Z");
@@ -49,7 +50,7 @@ test("limits preserve decisive events over successful polling and persist loss c
 
 test("byte and age limits report missing evidence instead of claiming a complete bundle", async () => {
     const h = harness(); const store = h.make(); store.setScope("owner");
-    store.record(event("old", { timestamp: new Date(now - 25 * 3600_000).toISOString() }));
+    store.record(event("old", { timestamp: new Date(now - (DIAGNOSTIC_RETENTION_HOURS + 1) * 3600_000).toISOString() }));
     for (let n = 0; n < 100; n++) store.record(event(`large-${n}`, { message: "中".repeat(3000) }));
     const snapshot = await store.snapshot();
     expect(snapshot.coverage.expiredCount).toBe(1); expect(snapshot.coverage.droppedCount).toBeGreaterThan(0);
@@ -105,4 +106,30 @@ test("a late hydration merges original history before allowing any replacement w
     expect(snapshot.events.map(item => item.id)).toEqual(["original", "new"]);
     expect(snapshot.coverage).toMatchObject({ readErrorCount: 1, droppedCount: 2, persisted: true });
     expect(JSON.parse(persisted).events.length).toBe(2);
+});
+
+test("paired or stale request_started records are evicted before decisive error events", async () => {
+    const h = harness(); const store = h.make(); store.setScope("owner");
+    store.record(event("decisive", { level: "error", category: "task", code: "generation_bind_refused" }));
+    const oldTs = new Date(now - 120_000).toISOString();
+    for (let n = 0; n < 520; n++) {
+        store.record(event(`started-${n}`, { timestamp: oldTs, category: "request", level: "info", code: "request_started", message: "POST /ops" }));
+    }
+    const snapshot = await store.snapshot();
+    expect(snapshot.events.length).toBe(500);
+    expect(snapshot.events.some(item => item.id === "decisive")).toBe(true);
+});
+
+test("short-window paired request_started and info response bursts never evict decisive errors", async () => {
+    const h = harness(); const store = h.make(); store.setScope("owner");
+    store.record(event("decisive", { level: "error", category: "task", code: "generation_bind_refused" }));
+    const freshTs = new Date(now - 5_000).toISOString();
+    for (let n = 0; n < 300; n++) {
+        const spanId = n.toString(16).padStart(16, "0");
+        store.record(event(`start-${n}`, { timestamp: freshTs, category: "request", level: "info", code: "request_started", spanId, message: "PUT /canvas-projects/1" }));
+        store.record(event(`done-${n}`, { timestamp: freshTs, category: "request", level: "info", spanId, httpStatus: 200, message: "PUT /canvas-projects/1" }));
+    }
+    const snapshot = await store.snapshot();
+    expect(snapshot.events.length).toBe(500);
+    expect(snapshot.events.some(item => item.id === "decisive")).toBe(true);
 });

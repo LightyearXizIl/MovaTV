@@ -168,27 +168,28 @@ type Parameter struct {
 }
 
 type Metadata struct {
-	ID                      string            `json:"id"`
-	Version                 string            `json:"version"`
-	Name                    string            `json:"name"`
-	Vendor                  string            `json:"vendor"`
-	Description             string            `json:"description,omitempty"`
-	Categories              []Capability      `json:"categories"`
-	Scopes                  []Surface         `json:"scopes"`
-	Parameters              []Parameter       `json:"parameters,omitempty"`
-	Create                  string            `json:"-"`
-	Poll                    string            `json:"-"`
-	Cancel                  string            `json:"-"`
-	ContentType             string            `json:"-"`
-	Documentation           string            `json:"documentation,omitempty"`
-	LegacyAliases           []string          `json:"-"`
-	Enabled                 bool              `json:"enabled"`
-	Installable             bool              `json:"installable"`
+	ID                      string               `json:"id"`
+	Version                 string               `json:"version"`
+	Name                    string               `json:"name"`
+	Vendor                  string               `json:"vendor"`
+	Description             string               `json:"description,omitempty"`
+	Categories              []Capability         `json:"categories"`
+	Scopes                  []Surface            `json:"scopes"`
+	Parameters              []Parameter          `json:"parameters,omitempty"`
+	Create                  string               `json:"-"`
+	Poll                    string               `json:"-"`
+	Cancel                  string               `json:"-"`
+	ContentType             string               `json:"-"`
+	Documentation           string               `json:"documentation,omitempty"`
+	LegacyAliases           []string             `json:"-"`
+	Enabled                 bool                 `json:"enabled"`
+	Installable             bool                 `json:"installable"`
 	Execution               string               `json:"-"`
 	BaseURL                 string               `json:"-"`
 	RequiresPublicMediaURLs bool                 `json:"-"`
 	MediaTransport          map[string]string    `json:"-"`
 	MediaUpload             *ManifestMediaUpload `json:"-"`
+	PassthroughMediaSchemes []string             `json:"-"`
 	UnavailableReason       string               `json:"-"`
 }
 
@@ -332,6 +333,7 @@ type ManifestProvider struct {
 	RequiresPublicMediaURLs bool                   `json:"requiresPublicMediaUrls,omitempty"`
 	MediaTransport          map[string]string      `json:"mediaTransport,omitempty"`
 	MediaUpload             *ManifestMediaUpload   `json:"mediaUpload,omitempty"`
+	PassthroughMediaSchemes []string               `json:"passthroughMediaSchemes,omitempty"`
 	Auth                    ManifestAuth           `json:"auth,omitempty"`
 	Parameters              []Parameter            `json:"parameters,omitempty"`
 	Validations             []ManifestValidation   `json:"validations,omitempty"`
@@ -379,12 +381,13 @@ type ManifestVariable struct {
 }
 
 type ManifestWorkflow struct {
-	ID         string         `json:"id"`
-	Label      string         `json:"label"`
-	ProviderID string         `json:"providerId"`
-	Capability Capability     `json:"capability"`
-	Parameters []Parameter    `json:"parameters"`
-	Defaults   map[string]any `json:"defaults,omitempty"`
+	ID                string         `json:"id"`
+	Label             string         `json:"label"`
+	ProviderID        string         `json:"providerId"`
+	Capability        Capability     `json:"capability"`
+	Parameters        []Parameter    `json:"parameters"`
+	Defaults          map[string]any `json:"defaults,omitempty"`
+	CapabilityProfile map[string]any `json:"capabilityProfile,omitempty"`
 }
 
 type ManifestCanvasNode struct {

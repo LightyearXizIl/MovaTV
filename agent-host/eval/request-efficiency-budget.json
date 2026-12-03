@@ -1,6 +1,98 @@
 {
   "minAdjacentPrefixCoverageRatio": 0.95,
-  "maxHeaderChars": 2977,
-  "maxToolsChars": 19918,
-  "maxHeaderPlusToolsChars": 22894
+  "maxHeaderChars": 3376,
+  "maxToolsChars": 23340,
+  "maxHeaderPlusToolsChars": 26713,
+  "toolChars": {
+    "asset_get": 176,
+    "asset_list": 377,
+    "canvas_edge_create": 283,
+    "canvas_generation_propose": 599,
+    "canvas_generation_regenerate": 474,
+    "canvas_generation_submit": 470,
+    "canvas_get": 653,
+    "canvas_node_configure": 2870,
+    "canvas_node_move": 353,
+    "canvas_node_update": 423,
+    "canvas_nodes_configure": 3015,
+    "canvas_nodes_create": 382,
+    "canvas_nodes_get": 281,
+    "canvas_project_export": 221,
+    "canvas_script_prepare": 1383,
+    "canvas_script_row_remove": 312,
+    "canvas_script_row_update": 699,
+    "canvas_script_rows_append": 528,
+    "canvas_search": 309,
+    "file_read": 555,
+    "media_inspect": 706,
+    "media_overview": 714,
+    "model_catalog": 304,
+    "skill_file": 378,
+    "skill_script_run": 677,
+    "web_fetch": 390,
+    "web_search": 356,
+    "canvas_timeline_deliver": 2390,
+    "plan_update": 487,
+    "skill_load": 229,
+    "tool_search": 646,
+    "codemode": 1667
+  },
+  "raises": [
+    {
+      "reason": "#453 节点配置参数改为从能力目录生成，补上此前漏掉的音高、音量、数量、质量等字段（#457 调整）",
+      "maxToolsChars": 19918,
+      "maxHeaderPlusToolsChars": 22894
+    },
+    {
+      "reason": "开放 canvas_nodes_configure 与 canvas_nodes_get 给内置助手，取消单轮及批量人为上限",
+      "maxToolsChars": 21588,
+      "maxHeaderPlusToolsChars": 24532
+    },
+    {
+      "reason": "开放文档分页读取 file_read（含超长单行 byteOffset 续读）、原地重做 canvas_generation_regenerate、任务取消 task_cancel 及 propose regenerate 参数",
+      "maxHeaderChars": 2972,
+      "maxToolsChars": 22938,
+      "maxHeaderPlusToolsChars": 25910
+    },
+    {
+      "reason": "Phase 2.1 在当前画布模式开放 asset.list、canvas.search、generation.estimate 只读查询工具，对齐外部 MCP 能力",
+      "maxToolsChars": 24317,
+      "maxHeaderPlusToolsChars": 27289
+    },
+    {
+      "reason": "Phase 2.2: enable pi-durable tool_search + codemode and add file.export",
+      "maxHeaderChars": 3139,
+      "maxToolsChars": 25135,
+      "maxHeaderPlusToolsChars": 28274
+    },
+    {
+      "reason": "Phase 2.3: allow mixed kind in canvas.generation.propose/submit/regenerate for unified multi-model confirmation cards",
+      "maxToolsChars": 25148,
+      "maxHeaderPlusToolsChars": 28287
+    },
+    {
+      "reason": "启用 Pi 原生 7 命名空间分组与延迟工具发现，头部增 237 字但工具定义净降 5180 字、总上下文净降 4943 字",
+      "maxHeaderChars": 3376
+    },
+    {
+      "reason": "保留 canvas_node_move 直露以兼容既有跨画布移动探针（工具定义仍较基线净缩减约 4800 字）",
+      "maxToolsChars": 20322,
+      "maxHeaderPlusToolsChars": 23698
+    },
+    {
+      "reason": "新增内置联网搜索 web.search 与公开网页读取 web.fetch 两个直露基础工具",
+      "maxToolsChars": 21070,
+      "maxHeaderPlusToolsChars": 24443
+    },
+    {
+      "reason": "时间线保存与本地渲染新增 subtitleStyle 字幕预设样式（preset/position/scale）参数",
+      "maxToolsChars": 21612,
+      "maxHeaderPlusToolsChars": 24985
+    },
+    {
+      "reason": "补齐画布节点配置的视频高级参数（promptExpansionMode、damageLevel、seed、videoMiddleFrameTime、returnLastFrame、videoWebSearch）与 Seedream 提示词优化参数，与 UI 参数表对齐",
+      "maxToolsChars": 23340,
+      "maxHeaderPlusToolsChars": 26713
+    }
+  ]
 }

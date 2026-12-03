@@ -2,6 +2,7 @@ package assistantturns
 
 import (
 	"encoding/json"
+	"infinite-canvas/backend/internal/generation"
 	"infinite-canvas/backend/internal/skills"
 	"reflect"
 	"sort"
@@ -77,6 +78,20 @@ type Change struct {
 	TimelineUpdated bool     `json:"timelineUpdated,omitempty"`
 }
 
+// ExternalAssetRef is a backend-validated external plugin media reference
+// explicitly attached by the user in chat. Models cannot forge or mutate its URI.
+type ExternalAssetRef struct {
+	ID            string                      `json:"id"`
+	Title         string                      `json:"title,omitempty"`
+	Kind          string                      `json:"kind"`
+	ProviderAsset generation.ProviderAssetRef `json:"providerAsset"`
+	PreviewURL    string                      `json:"previewUrl,omitempty"`
+	MimeType      string                      `json:"mimeType,omitempty"`
+	Width         int                         `json:"width,omitempty"`
+	Height        int                         `json:"height,omitempty"`
+	DurationMs    int64                       `json:"durationMs,omitempty"`
+}
+
 // Input is the backend-verified explicit context at Begin. The model cannot
 // grant extra references.
 type Input struct {
@@ -84,6 +99,8 @@ type Input struct {
 	SelectedNodeIDs []string
 	AssetIDs        []string
 	CanvasIDs       []string
+	ResourceIDs     []string
+	ExternalAssets  []ExternalAssetRef
 	SkillPins       []skills.Pin
 }
 
@@ -93,6 +110,8 @@ type Scope struct {
 	CanvasID        string
 	AssetIDs        []string
 	CanvasIDs       []string
+	ResourceIDs     []string
+	ExternalAssets  []ExternalAssetRef
 	TaskIDs         []string
 	SkillPins       []skills.Pin
 	ActiveSkillPins []skills.Pin
@@ -114,28 +133,29 @@ type HistoryState struct {
 // Record is the in-memory business round. Document is the pre-turn canvas
 // snapshot, not a chat transcript.
 type Record struct {
-	ContinuationInvalidated     bool
-	GenerationAuthorizationJSON string
+	ContinuationInvalidated bool
 
-	DurableNativeSources string
-	DurableSessionID     string
-	PermissionMode       string
-	CanvasSnapshots      map[string]CanvasSnapshot
-	TurnID               string
-	UserID               string
-	CanvasID             string
-	RevisionBefore       int64
-	CreatedAt            time.Time
-	State                string
-	SelectedNodeIDs      []string
-	ReferencedAssetIDs   []string
-	ReferencedCanvasIDs  []string
-	AssociatedAssetIDs   []string
-	AssociatedTaskIDs    []string
-	SkillPins            []skills.Pin
-	Undone               bool
-	Change               *Change
-	Document             json.RawMessage
+	DurableNativeSources  string
+	DurableSessionID      string
+	PermissionMode        string
+	CanvasSnapshots       map[string]CanvasSnapshot
+	TurnID                string
+	UserID                string
+	CanvasID              string
+	RevisionBefore        int64
+	CreatedAt             time.Time
+	State                 string
+	SelectedNodeIDs       []string
+	ReferencedAssetIDs    []string
+	ReferencedCanvasIDs   []string
+	ReferencedResourceIDs []string
+	ExternalAssets        []ExternalAssetRef
+	AssociatedAssetIDs    []string
+	AssociatedTaskIDs     []string
+	SkillPins             []skills.Pin
+	Undone                bool
+	Change                *Change
+	Document              json.RawMessage
 }
 
 func (r Record) effectiveState() string {
@@ -151,6 +171,8 @@ func (r Record) sameBeginScope(userID, canvasID string, input Input) bool {
 		equalStringLists(r.SelectedNodeIDs, uniqueSorted(input.SelectedNodeIDs)) &&
 		equalStringLists(r.ReferencedAssetIDs, uniqueSorted(input.AssetIDs)) &&
 		equalStringLists(r.ReferencedCanvasIDs, uniqueSorted(input.CanvasIDs)) &&
+		equalStringLists(r.ReferencedResourceIDs, uniqueSorted(input.ResourceIDs)) &&
+		reflect.DeepEqual(NormalizeExternalAssetRefs(r.ExternalAssets), NormalizeExternalAssetRefs(input.ExternalAssets)) &&
 		reflect.DeepEqual(skillPinIdentities(r.SkillPins), skillPinIdentities(input.SkillPins))
 }
 

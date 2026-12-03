@@ -1,10 +1,10 @@
-import { defaultModelCapabilityConfig, hasUserModelCapability, sanitizeServerImageCapability, versionedVideoCapability, type ModelCapabilityConfig, type VideoCapabilityConfig, type ImageCapabilityConfig } from "@/lib/model-capabilities";
+import { defaultModelCapabilityConfig, hasUserModelCapability, hasVersionedModelCapability, sanitizeServerImageCapability, versionedVideoCapability, type ModelCapabilityConfig, type VideoCapabilityConfig, type ImageCapabilityConfig } from "@/lib/model-capabilities";
 import { modelProtocolCapability, protocolForModelCatalog, protocolForBeefTVCatalog, type ModelProtocol } from "@/lib/model-protocols";
 import type { ModelChannel } from "@/stores/use-config-store";
 import { isBeefTVEndpoint } from "@/lib/beeftv-video-contracts";
 import { beefTVImageContract } from "@/lib/beeftv-image-contracts";
-import { sanitizeVideoPriceQuote, seedancePortraitModel, type VideoPriceQuote } from "@/lib/seedance-portrait";
-import { sanitizeMediaCapabilities, type MediaCapabilities } from "@/lib/media-capabilities";
+import { sanitizeVideoPriceQuote, type VideoPriceQuote } from "@/lib/video-pricing";
+import { isDedicatedMediaToolCapability, sanitizeMediaCapabilities, type MediaCapabilities } from "@/lib/media-capabilities";
 
 export type ChannelModelCatalogOption = { value: string; label?: string };
 
@@ -13,6 +13,7 @@ export type ChannelModelCatalogItem = {
     displayName?: string;
     modelType?: "text" | "image" | "video" | "audio";
     supportedEndpointTypes?: string[];
+    inputModalities?: string[];
     imageCapabilities?: ImageCapabilityConfig;
     imageCapabilitiesVersion?: string;
     defaultParameters?: {
@@ -63,7 +64,7 @@ export function sanitizeChannelModelCatalogItem(value: unknown): ChannelModelCat
     return compactCatalogItem({
         id,
         displayName: stringValue(record.displayName),
-        ...(record.videoPricing !== undefined || seedancePortraitModel(id) ? { videoPricing: sanitizeVideoPriceQuote(record.videoPricing) } : {}),
+        ...(record.videoPricing !== undefined ? { videoPricing: sanitizeVideoPriceQuote(record.videoPricing) } : {}),
         modelType: ["text", "image", "video", "audio"].includes(modelType) ? (modelType as ChannelModelCatalogItem["modelType"]) : undefined,
         supportedEndpointTypes: stringArray(record.supportedEndpointTypes),
         ...(imageCapabilities && stringValue(record.imageCapabilitiesVersion) ? { imageCapabilities, imageCapabilitiesVersion: stringValue(record.imageCapabilitiesVersion) } : {}),
@@ -72,9 +73,34 @@ export function sanitizeChannelModelCatalogItem(value: unknown): ChannelModelCat
         supportsImages: typeof record.supportsImages === "boolean" ? record.supportsImages : undefined,
         minImages: nonNegativeInteger(record.minImages),
         maxImages: nonNegativeInteger(record.maxImages),
+        ...(normalizeCatalogInputModalities(record.inputModalities, record.input_modalities).length > 0
+            ? { inputModalities: normalizeCatalogInputModalities(record.inputModalities, record.input_modalities) }
+            : {}),
         ...catalogVideoFields(record),
         ...catalogMediaFields(record),
     });
+}
+
+function normalizeCatalogInputModalities(...rawGroups: unknown[]): string[] {
+    const out: string[] = [];
+    for (const group of rawGroups) {
+        if (!Array.isArray(group)) continue;
+        for (const raw of group) {
+            if (typeof raw !== "string") continue;
+            const lower = raw.trim().toLowerCase();
+            const normalized = lower === "vision" || lower.startsWith("image/")
+                ? "image"
+                : lower === "video/mp4"
+                  ? "video"
+                  : lower === "audio/wav"
+                    ? "audio"
+                    : lower === "text" || lower === "image" || lower === "video" || lower === "audio"
+                      ? lower
+                      : "";
+            if (normalized && !out.includes(normalized)) out.push(normalized);
+        }
+    }
+    return out;
 }
 
 export function catalogModelMapping(
@@ -90,7 +116,9 @@ export function catalogModelMapping(
         .trim()
         .toLowerCase();
     const endpoints = (item.supportedEndpointTypes || []).map((value) => value.trim().toLowerCase()).filter(Boolean);
-    if (item.mediaCapabilitiesVersion && item.mediaCapabilities?.audio) return { capability: "audio", protocol: "openai-audio" };
+    const mediaCaps = item.mediaCapabilitiesVersion ? sanitizeMediaCapabilities(item.mediaCapabilities) : undefined;
+    if (isDedicatedMediaToolCapability(mediaCaps)) return {};
+    if (mediaCaps?.audio) return { capability: "audio", protocol: "openai-audio" };
     const imageContract = options.providerNameFallback ? beefTVImageContract(id) : undefined;
     if (imageContract) return { capability: "image", protocol: imageContract.protocol };
     if (endpoints.some((endpoint) => endpoint === "audio.transcriptions" || endpoint === "audio-transcriptions" || endpoint === "transcriptions")) {
@@ -164,6 +192,19 @@ export function mergeFetchedChannelModelProfiles(channel: ModelChannel, catalog:
         if (mapped.skipGeneration) {
             continue;
         }
+        const sanitizedMediaCaps = item.mediaCapabilitiesVersion ? sanitizeMediaCapabilities(item.mediaCapabilities) : undefined;
+        if (managed && sanitizedMediaCaps && isDedicatedMediaToolCapability(sanitizedMediaCaps)) {
+            next.push({
+                ...(existing || {}),
+                model: item.id,
+                ...(item.displayName ? { displayName: item.displayName } : {}),
+                capability: "" as unknown as ChannelModelProfile["capability"],
+                protocol: undefined,
+                mediaCapabilities: sanitizedMediaCaps,
+                mediaCapabilitiesVersion: item.mediaCapabilitiesVersion,
+            });
+            continue;
+        }
         if (existing) {
             if (!catalogVideo && managed && (!item.modelType || item.modelType === "video") && versionedVideoCapability(existing.capabilityConfig?.video, existing.videoCapabilitiesVersion)) {
                 next.push({ ...existing, ...(item.displayName ? { displayName: item.displayName } : {}), videoPricing: sanitizeVideoPriceQuote(item.videoPricing) });
@@ -181,28 +222,32 @@ export function mergeFetchedChannelModelProfiles(channel: ModelChannel, catalog:
             const capability = inferredCapability || existing.capability;
             const capabilityChanged = capability !== existing.capability;
             const keepUserCapability = !managed && hasUserModelCapability(existing) && !capabilityChanged;
+            const isModuleWorkflowRefresh = (existing.protocol === "comfyui" || channel.interfaceType === "comfyui") && Boolean(item.modelType);
             const sourcedVideo = capability === "video" && !keepUserCapability ? catalogVideo : null;
             const keepSourced = keepUserCapability || (capability === "video" && Boolean(versionedVideoCapability(existing.capabilityConfig?.video, existing.videoCapabilitiesVersion)) && !sourcedVideo);
             const missingManagedVideo = managed && capability === "video" && !sourcedVideo && !keepSourced;
             const patchCapabilityConfig = !missingManagedVideo && !keepSourced && !sourcedVideo && hasCatalogCapabilityConfig(item) && (capability === "image" || capability === "video");
+            const refreshModuleCapability = isModuleWorkflowRefresh && !keepUserCapability && !hasVersionedModelCapability(existing, capability);
             const capabilityConfig = sourcedVideo
                 ? { version: 1, video: sourcedVideo }
                 : keepSourced
                   ? existing.capabilityConfig
                   : missingManagedVideo ? undefined : patchCapabilityConfig
                     ? catalogCapabilityConfig(item, protocol || channel.interfaceType, capability, capabilityChanged ? undefined : existing.capabilityConfig, false)
-                    : capabilityChanged
-                      ? undefined
-                      : existing.capabilityConfig;
+                    : refreshModuleCapability
+                      ? ((capability === "image" || capability === "video") ? defaultModelCapabilityConfig(protocol || "comfyui", item.id) : undefined)
+                      : capabilityChanged
+                        ? undefined
+                        : existing.capabilityConfig;
             next.push({
                 ...existing,
                 ...(existing.imageCapabilitiesVersion !== undefined ? { imageCapabilitiesVersion: "", capabilityConfig: undefined } : {}),
-                ...(item.videoPricing !== undefined || existing.videoPricing !== undefined || seedancePortraitModel(item.id) ? { videoPricing: sanitizeVideoPriceQuote(item.videoPricing) } : {}),
+                ...(item.videoPricing !== undefined || existing.videoPricing !== undefined ? { videoPricing: sanitizeVideoPriceQuote(item.videoPricing) } : {}),
                 ...(item.displayName ? { displayName: item.displayName } : {}),
                 capability,
                 ...(protocol ? { protocol } : {}),
                 ...(capabilityChanged || sourcedVideo || missingManagedVideo ? { capabilitySource: undefined } : {}),
-                ...(patchCapabilityConfig || capabilityChanged || sourcedVideo || keepSourced || missingManagedVideo ? { capabilityConfig } : {}),
+                ...(patchCapabilityConfig || refreshModuleCapability || capabilityChanged || sourcedVideo || keepSourced || missingManagedVideo ? { capabilityConfig } : {}),
                 ...(missingManagedVideo ? { videoCapabilitiesVersion: undefined } : {}),
                 ...(sourcedVideo ? { videoCapabilitiesVersion: item.videoCapabilitiesVersion ?? "" } : {}),
             });
@@ -221,7 +266,7 @@ export function mergeFetchedChannelModelProfiles(channel: ModelChannel, catalog:
         next.push({
             model: item.id,
             ...(sourcedImage ? { imageCapabilitiesVersion: item.imageCapabilitiesVersion } : {}),
-            ...(item.videoPricing !== undefined || seedancePortraitModel(item.id) ? { videoPricing: sanitizeVideoPriceQuote(item.videoPricing) } : {}),
+            ...(item.videoPricing !== undefined ? { videoPricing: sanitizeVideoPriceQuote(item.videoPricing) } : {}),
             ...(item.displayName ? { displayName: item.displayName } : {}),
             capability,
             protocol,
@@ -258,13 +303,13 @@ export function applyFetchedChannelModelCatalog(
             const hasServerCapability =
                 Boolean(item && ((item.imageCapabilitiesVersion && sanitizeServerImageCapability(item.imageCapabilities)) || versionedVideoCapability(item.videoCapabilities, item.videoCapabilitiesVersion))) ||
                 Boolean(item && hasCatalogCapabilityConfig(item));
-            if (hasServerCapability && !hasUserModelCapability(previous)) {
+            const isModuleWorkflowRefresh = (previous.protocol === "comfyui" || channel.interfaceType === "comfyui") && Boolean(item?.modelType);
+            if ((hasServerCapability || isModuleWorkflowRefresh) && (!hasUserModelCapability(previous) || previous.capability !== profile.capability)) {
                 return profile;
             }
-            if (seedancePortraitModel(profile.model)) return { ...previous, videoPricing: profile.videoPricing ?? null };
-            return profile.videoPricing ? { ...previous, videoPricing: profile.videoPricing } : previous;
+            return profile.videoPricing !== undefined ? { ...previous, videoPricing: profile.videoPricing } : previous;
         }).concat((channel.modelProfiles || []).filter((profile) => !profiles.some((item) => item.model === profile.model))
-            .map((profile) => seedancePortraitModel(profile.model) ? { ...profile, videoPricing: null } : profile)),
+            .map((profile) => profile.videoPricing ? { ...profile, videoPricing: null } : profile)),
     };
 }
 
@@ -344,7 +389,7 @@ function compactCatalogItem(item: ChannelModelCatalogItem): ChannelModelCatalogI
     const options = item.options && Object.values(item.options).some((values) => values?.length) ? item.options : undefined;
     return {
         id: item.id,
-        ...(item.videoPricing !== undefined || seedancePortraitModel(item.id) ? { videoPricing: sanitizeVideoPriceQuote(item.videoPricing) } : {}),
+        ...(item.videoPricing !== undefined ? { videoPricing: sanitizeVideoPriceQuote(item.videoPricing) } : {}),
         ...(item.displayName ? { displayName: item.displayName } : {}),
         ...(item.modelType ? { modelType: item.modelType } : {}),
         ...(item.supportedEndpointTypes?.length ? { supportedEndpointTypes: item.supportedEndpointTypes } : {}),

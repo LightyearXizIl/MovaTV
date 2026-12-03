@@ -1,7 +1,6 @@
 package app
 
 import (
-	"infinite-canvas/backend/internal/kernel"
 	"infinite-canvas/backend/internal/model"
 	localtask "infinite-canvas/backend/internal/task"
 )
@@ -21,16 +20,8 @@ func taskClientContext(raw string) *TaskClientContext {
 	return localtask.ClientContextFromInput(raw)
 }
 
-func taskMediaPreview(raw string, taskType string) (string, string) {
-	return localtask.MediaPreview(raw, taskType)
-}
-
 func taskMediaPreviewWithPoster(raw string, taskType string) (string, string, string) {
 	return localtask.MediaPreviewWithPoster(raw, taskType)
-}
-
-func truncateRunes(value string, limit int) string {
-	return kernel.TruncateRunes(value, limit)
 }
 
 func taskForOutput(task model.Task) *model.Task {
@@ -44,8 +35,4 @@ func safePersistedFailureMessage(message, stage, errorCode string) string {
 
 func publicTaskInputJSON(raw string) string {
 	return localtask.PublicTaskInputJSON(raw)
-}
-
-func correctPersistedVODParameterFailure(task model.Task) model.Task {
-	return localtask.CorrectPersistedVODParameterFailure(task)
 }

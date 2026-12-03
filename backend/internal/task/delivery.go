@@ -29,6 +29,7 @@ const (
 	MaterializeErrorDeliveryUnreadable = "delivery_unreadable"
 	MaterializeErrorUnsupportedShape   = "unsupported_result_shape"
 	MaterializeErrorAssetForeign       = "asset_foreign"
+	MaterializeErrorAssetDeleted       = "asset_deleted"
 )
 
 // CanonicalOutput is the durable generation product identity the backend owns
@@ -131,7 +132,18 @@ func CanonicalOutputs(resultJSON string, taskType string) []CanonicalOutput {
 	}
 	if video, ok := payload["video"]; ok {
 		if output, ok := outputFromValue(video, "video", 0); ok {
-			return []CanonicalOutput{output}
+			outputs := []CanonicalOutput{output}
+			if audio, hasAudio := payload["audio"]; hasAudio {
+				if audioOut, ok := outputFromValue(audio, "audio", 1); ok {
+					outputs = append(outputs, audioOut)
+				}
+			}
+			return outputs
+		}
+	}
+	if audios, ok := payload["audios"]; ok {
+		if outputs := outputsFromList(audios, "audio"); len(outputs) > 0 {
+			return outputs
 		}
 	}
 	if audio, ok := payload["audio"]; ok {
@@ -219,14 +231,19 @@ func ResultState(status model.TaskStatus, outputs []CanonicalOutput, failedRetry
 		if len(outputs) == 0 {
 			return ResultStateReady
 		}
-		ready := true
+		materialized := 0
+		deleted := 0
 		retryable := false
 		permanent := false
 		for _, output := range outputs {
 			if output.MaterializedAssetID != "" {
+				materialized++
 				continue
 			}
-			ready = false
+			if output.MaterializationErrorCode == MaterializeErrorAssetDeleted {
+				deleted++
+				continue
+			}
 			switch output.MaterializationErrorCode {
 			case MaterializeErrorResourceForeign, MaterializeErrorAssetForeign, MaterializeErrorUnsupportedShape:
 				permanent = true
@@ -238,14 +255,17 @@ func ResultState(status model.TaskStatus, outputs []CanonicalOutput, failedRetry
 				}
 			}
 		}
-		if ready {
-			return ResultStateReady
+		if retryable {
+			return ResultStateFailedRetryable
 		}
-		if permanent && !retryable {
+		if permanent {
 			return ResultStateFailedPermanent
 		}
-		if retryable || permanent {
-			return ResultStateFailedRetryable
+		if materialized+deleted == len(outputs) {
+			if materialized == 0 && deleted > 0 {
+				return ResultStateFailedPermanent
+			}
+			return ResultStateReady
 		}
 		return ResultStatePendingMaterialization
 	case model.TaskStatusFailed:
@@ -307,7 +327,7 @@ func DeliveryComplete(resultJSON string, stored []CanonicalOutput, taskType stri
 
 func terminalMaterializeError(code string) bool {
 	switch code {
-	case MaterializeErrorResourceForeign, MaterializeErrorAssetForeign, MaterializeErrorUnsupportedShape:
+	case MaterializeErrorResourceForeign, MaterializeErrorAssetForeign, MaterializeErrorUnsupportedShape, MaterializeErrorAssetDeleted:
 		return true
 	default:
 		return false
@@ -357,7 +377,7 @@ func InspectResultJSON(resultJSON string, taskType string) (outputs []CanonicalO
 	if json.Unmarshal([]byte(resultJSON), &payload) != nil {
 		return nil, "invalid_result_json"
 	}
-	for _, key := range []string{"images", "image", "video", "audio"} {
+	for _, key := range []string{"images", "image", "video", "audios", "audio"} {
 		if _, ok := payload[key]; ok {
 			return nil, "unusable_" + key
 		}

@@ -1,0 +1,39 @@
+//go:build windows
+
+package main
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+
+	"infinite-canvas/backend/internal/workspacesettings"
+)
+
+func platformDownloadsDir() string {
+	return workspacesettings.PlatformDownloadsDir()
+}
+
+func revealFileInFileManager(targetPath string) error {
+	clean := filepath.Clean(strings.TrimSpace(targetPath))
+	if clean == "" || !filepath.IsAbs(clean) || strings.ContainsAny(clean, "\"\r\n\x00") {
+		return errors.New("诊断包文件路径无效")
+	}
+	info, err := os.Stat(clean)
+	if err != nil || info.IsDir() {
+		return errors.New("未找到已导出的诊断包文件")
+	}
+	command := exec.Command("explorer.exe")
+	command.SysProcAttr = &syscall.SysProcAttr{
+		CmdLine: fmt.Sprintf(`explorer.exe /select,"%s"`, clean),
+	}
+	if err := command.Start(); err != nil {
+		return errors.New("无法在资源管理器中定位诊断包文件")
+	}
+	go func() { _ = command.Wait() }()
+	return nil
+}

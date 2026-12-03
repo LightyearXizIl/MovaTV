@@ -98,7 +98,7 @@
   "id": "openai-images",
   "name": "OpenAI Images",
   "version": "2.0.0",
-  "author": "BeefTV Contributors",
+  "author": "影策 / Open AI Canvas contributors",
   "description": "OpenAI Images 独立请求协议插件。",
   "documentation": "<当前插件的完整 documentation，由 README.md 与 docs/interface.md 拼接而成；为避免 JSON 递归，此处不重复展开正文。>",
   "permissions": [
@@ -416,6 +416,41 @@
             "user": {
               "$omitEmpty": {
                 "$ref": "request.providerOptions.openai-image.user"
+              }
+            },
+            "complexity": {
+              "$omitEmpty": {
+                "$ref": "request.providerOptions.openai-image.complexity"
+              }
+            },
+            "frame_count": {
+              "$omitEmpty": {
+                "$ref": "request.providerOptions.openai-image.frame_count"
+              }
+            },
+            "frame_duration_ms": {
+              "$omitEmpty": {
+                "$ref": "request.providerOptions.openai-image.frame_duration_ms"
+              }
+            },
+            "svg": {
+              "$omitEmpty": {
+                "$ref": "request.providerOptions.openai-image.svg"
+              }
+            },
+            "revise": {
+              "$omitEmpty": {
+                "$ref": "request.providerOptions.openai-image.revise"
+              }
+            },
+            "footnote": {
+              "$omitEmpty": {
+                "$ref": "request.providerOptions.openai-image.footnote"
+              }
+            },
+            "seed": {
+              "$omitEmpty": {
+                "$ref": "request.providerOptions.openai-image.seed"
               }
             }
           },

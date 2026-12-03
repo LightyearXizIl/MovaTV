@@ -8,7 +8,10 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strings"
 	"time"
+
+	"infinite-canvas/backend/internal/supporttrace"
 )
 
 // AnalyzeBundle reads only exported evidence. It needs no application process,
@@ -49,6 +52,12 @@ func AnalyzeBundle(data []byte) ([]Finding, error) {
 			target = &c.AssistantEvidence
 		case "backend/resources.jsonl":
 			target = &c.Resources
+		case "desktop/boot.jsonl":
+			target = &c.BootEvents
+		case "desktop/crashpad-reports.json":
+			target = &c.CrashpadReports
+		case "context/network-and-account.json":
+			target = &c.NetworkAccount
 		default:
 			continue
 		}
@@ -61,7 +70,7 @@ func AnalyzeBundle(data []byte) ([]Finding, error) {
 		if err != nil {
 			return nil, err
 		}
-		if file.Name == "manifest.json" {
+		if file.Name == "manifest.json" || file.Name == "desktop/crashpad-reports.json" || file.Name == "context/network-and-account.json" {
 			err = json.Unmarshal(body, target)
 		} else {
 			err = decodeJSONL(body, target)
@@ -73,12 +82,16 @@ func AnalyzeBundle(data []byte) ([]Finding, error) {
 	if manifest.SchemaVersion != SchemaVersion || manifest.Collectors == nil {
 		return nil, errors.New("schema 3 manifest required")
 	}
+	c.Window = timeWindow{From: manifest.TimeRange.From, To: manifest.TimeRange.To}
 	c.Collectors = manifest.Collectors
 	// A removed file cannot silently masquerade as an empty successful source.
 	for name, path := range map[string]string{"tasks": "backend/tasks.jsonl", "canvasBindings": "backend/canvas-bindings.jsonl", "clientEvents": "client/events.jsonl", "backendEvents": "backend/events.jsonl", "assistantTurns": "backend/assistant-turns.jsonl", "assistantRuntime": "backend/assistant-runtime.jsonl", "resources": "backend/resources.jsonl"} {
 		if !seen[path] {
 			c.Collectors[name] = CollectorCoverage{Status: "failed", Scope: "bundle", Reason: "evidence_file_missing"}
 		}
+	}
+	if c.Collectors["bootLog"].Records > 0 && !seen["desktop/boot.jsonl"] {
+		c.Collectors["bootLog"] = CollectorCoverage{Status: "failed", Scope: "bundle", Reason: "evidence_file_missing"}
 	}
 	return analyze(c), nil
 }
@@ -109,6 +122,29 @@ func analyze(c *collection) []Finding {
 	add := func(status, stage, reason, explanation string, refs, missing []string) {
 		findings = append(findings, Finding{ID: fmt.Sprintf("finding-%03d", len(findings)+1), Status: status, Stage: stage, Reason: reason, Explanation: explanation, EvidenceRefs: refs, MissingEvidence: missing})
 	}
+	if len(c.BootEvents) > 0 {
+		latest := c.BootEvents[len(c.BootEvents)-1]
+		stage := "desktop_boot"
+		if latest.Phase != "" {
+			stage += "/" + latest.Phase
+		}
+		switch latest.State {
+		case "failed":
+			reason := latest.Reason
+			if reason == "" {
+				reason = "desktop_startup_failed"
+			}
+			add("confirmed", stage, reason, "桌面启动记录确认本地工作区在启动阶段失败，尚未进入正常服务。", []string{recordRef("desktop/boot.jsonl", latest.ID)}, nil)
+		case "starting":
+			add("inconclusive", stage, "desktop_boot_in_progress", "桌面启动记录显示当前实例仍在执行启动阶段，尚未写入就绪或失败终态。", []string{recordRef("desktop/boot.jsonl", latest.ID)}, []string{"terminal_boot_state"})
+		}
+	}
+	if refs := crashpadRefsInWindow(c.CrashpadReports, c.Window); len(refs) > 0 {
+		add("confirmed", "desktop_webview", "webview_crashpad_dump_detected", "诊断时间窗内检测到桌面渲染进程崩溃转储元数据，说明 WebView 曾异常退出；本诊断包不含转储正文。", refs, nil)
+	}
+	if c.NetworkAccount != nil && c.NetworkAccount.CatalogErrorCode == "clock_skew_or_cert_time" {
+		add("confirmed", "local_network/tls", "clock_skew_or_cert_time", "官方算力连接记录确认 TLS 证书时间校验失败，常见于电脑系统日期或时间不准确，请开启系统自动同步时间后重试。", []string{"context/network-and-account.json"}, nil)
+	}
 	for _, task := range c.Tasks {
 		ref := recordRef("backend/tasks.jsonl", task.ID)
 		if task.Status != "failed" {
@@ -116,6 +152,18 @@ func analyze(c *collection) []Finding {
 		}
 		diagnostic := task.FailureDiagnostics
 		switch {
+		case isCertificateTimeFailureText(task.Error) || (diagnostic != nil && isCertificateTimeFailureText(diagnostic.Summary)):
+			add("confirmed", "local_network/tls", "clock_skew_or_cert_time", "记录确认 TLS 证书时间校验失败，常见于电脑系统日期或时间不准确，请开启系统自动同步时间后重试。", []string{ref}, nil)
+		case diagnostic != nil && (diagnostic.Source == "local_render" || diagnostic.Source == "local_media"):
+			stage := diagnostic.Source
+			if diagnostic.Stage != "" {
+				stage += "/" + diagnostic.Stage
+			}
+			reason := diagnostic.ProviderCode
+			if reason == "" {
+				reason = diagnostic.Source + "_failed"
+			}
+			add("confirmed", stage, reason, "记录确认本地媒体或时间线渲染任务失败，非远端模型生成扣费错误。", []string{ref}, nil)
 		case diagnostic != nil && diagnostic.Source == "local_network":
 			stage := "local_network"
 			if diagnostic.TransportPhase != "" && diagnostic.TransportPhase != "unknown" {
@@ -170,6 +218,26 @@ func analyze(c *collection) []Finding {
 		if event.Media != nil && event.Media.ErrorCode != nil && *event.Media.ErrorCode > 0 {
 			add("confirmed", "playback", "media_element_error", "播放器记录了媒体错误；不能据此断定上游生成失败。", []string{recordRef("client/events.jsonl", event.ID)}, nil)
 		}
+		if event.Code == "desktop_loopback_fallback" {
+			add("confirmed", "desktop_transport", "loopback_blocked_using_asset_proxy", "客户端记录确认本机回环端口直连失败，已自动切换为窗口内同源通道（实时流受限）。", []string{recordRef("client/events.jsonl", event.ID)}, nil)
+		}
+		if event.Code == "workspace_bootstrap_failed" {
+			reason := event.Reason
+			if reason == "" {
+				reason = "workspace_bootstrap_failed"
+			}
+			add("confirmed", "workspace_bootstrap", reason, "客户端记录确认工作区初始化失败，界面已阻止降级写入临时本地作用域。", []string{recordRef("client/events.jsonl", event.ID)}, nil)
+		}
+	}
+	if refs := detectLoopbackTimeoutBurst(c.ClientEvents, c.BackendEvents); len(refs) > 0 {
+		add(
+			"confirmed",
+			"desktop_transport",
+			"client_loopback_timeout_while_backend_alive",
+			"客户端在同一时间窗内连续出现本地接口请求超时，但本地后端同期仍在正常响应其他通道请求；常见于 WebView 本地回环连接被占满或通道阻塞。",
+			refs,
+			nil,
+		)
 	}
 	for _, event := range c.BackendEvents {
 		if event.Phase == "start" && event.SpanID != "" {
@@ -183,6 +251,10 @@ func analyze(c *collection) []Finding {
 			if !ended {
 				add("inconclusive", event.Name, "operation_end_not_recorded", "已记录步骤开始，未记录结束；可能仍在运行、进程退出或结束记录缺失，不能仅凭这一点确认故障。", []string{recordRef("backend/events.jsonl", event.ID)}, []string{"operation_end_or_recovery_event"})
 			}
+		}
+		if event.Name == "assistant.host" && event.Phase == "event" && isAssistantHostFailureReason(event.Reason) {
+			add("confirmed", "assistant_host", event.Reason, "后台记录确认内置创作助手宿主进程启动失败或异常退出。", []string{recordRef("backend/events.jsonl", event.ID)}, nil)
+			continue
 		}
 		if event.Phase != "end" || event.Status != "error" || event.Reason == "" {
 			continue
@@ -298,4 +370,97 @@ func eventAfter(after, before string) bool {
 	a, e1 := time.Parse(time.RFC3339Nano, after)
 	b, e2 := time.Parse(time.RFC3339Nano, before)
 	return e1 == nil && e2 == nil && !a.Before(b)
+}
+
+func detectLoopbackTimeoutBurst(clientEvents []clientEventRecord, backendEvents []supporttrace.Event) []string {
+	type timedClientTimeout struct {
+		id string
+		ts time.Time
+	}
+	timeouts := make([]timedClientTimeout, 0)
+	httpResponses := make([]time.Time, 0)
+	for _, event := range clientEvents {
+		if event.Category != "request" {
+			continue
+		}
+		ts, err := time.Parse(time.RFC3339Nano, event.Timestamp)
+		if err != nil {
+			continue
+		}
+		if event.HTTPStatus > 0 {
+			httpResponses = append(httpResponses, ts)
+			continue
+		}
+		if event.Code == "NETWORK_ERROR" && event.DurationMs >= 3500 {
+			timeouts = append(timeouts, timedClientTimeout{id: event.ID, ts: ts})
+		}
+	}
+	if len(timeouts) < 5 {
+		return nil
+	}
+	sort.Slice(timeouts, func(i, j int) bool { return timeouts[i].ts.Before(timeouts[j].ts) })
+	sort.Slice(httpResponses, func(i, j int) bool { return httpResponses[i].Before(httpResponses[j]) })
+
+	hasInterveningHTTPResponse := func(after, before time.Time) bool {
+		idx := sort.Search(len(httpResponses), func(i int) bool { return httpResponses[i].After(after) })
+		return idx < len(httpResponses) && httpResponses[idx].Before(before)
+	}
+
+	for start := 0; start < len(timeouts); {
+		end := start
+		for end+1 < len(timeouts) && timeouts[end+1].ts.Sub(timeouts[end].ts) <= 60*time.Second && !hasInterveningHTTPResponse(timeouts[end].ts, timeouts[end+1].ts) {
+			end++
+		}
+		count := end - start + 1
+		winStart := timeouts[start].ts
+		winEnd := timeouts[end].ts
+		if count >= 5 && winEnd.Sub(winStart) >= 10*time.Second && !hasInterveningHTTPResponse(winStart, winEnd) {
+			for _, be := range backendEvents {
+				if isBackendHTTPRequestSpan(be.Name) && be.Phase == "end" && be.Status == "ok" && !be.Timestamp.Before(winStart) && !be.Timestamp.After(winEnd) {
+					return []string{
+						recordRef("client/events.jsonl", timeouts[start].id),
+						recordRef("client/events.jsonl", timeouts[end].id),
+						recordRef("backend/events.jsonl", be.ID),
+					}
+				}
+			}
+		}
+		start = end + 1
+	}
+	return nil
+}
+
+func isAssistantHostFailureReason(reason string) bool {
+	switch reason {
+	case "host_start_failed", "host_ready_timeout", "host_exited_unexpectedly", "host_exited_before_ready":
+		return true
+	default:
+		return false
+	}
+}
+
+func isBackendHTTPRequestSpan(name string) bool {
+	switch name {
+	case "http.request", "canvas.request", "generation.request", "assistant.request":
+		return true
+	default:
+		return strings.HasPrefix(name, "op.")
+	}
+}
+
+func crashpadRefsInWindow(reports []CrashpadReportMeta, window timeWindow) []string {
+	var refs []string
+	for _, report := range reports {
+		if report.FileName == "" {
+			continue
+		}
+		if !window.From.IsZero() && !window.To.IsZero() {
+			modifiedAt, err := time.Parse(time.RFC3339Nano, report.ModifiedAt)
+			if err != nil || modifiedAt.Before(window.From) || modifiedAt.After(window.To) {
+				continue
+			}
+		}
+		refs = append(refs, recordRef("desktop/crashpad-reports.json", report.FileName))
+	}
+	return refs
 }

@@ -66,28 +66,29 @@ description: 插件的 package.json 字段、权限、界面挂点、宿主事�
 
 ## 权限
 
-BeefTV 不做沙箱。`permissions` 用来告诉用户插件会做什么，显示在插件设置里，不会限制插件代码。插件和 BeefTV 运行在同一个页面和同一台电脑上，所以用户只应该安装信任的插件。
+BeefTV 不在独立 JS 沙箱里隔离插件代码（插件运行在同一页面和本机环境，因此仍应只安装信任来源的插件），但宿主对能力接口会按 `package.json` 声明的 `permissions` 做实际校验：
 
-唯一的例外是剪辑工作台和模型渠道写入：缺少下表里的权限时，对应剪辑挂点不会显示，插件也不能通过 `host.channels` 读写模型渠道。
+- 缺少对应能力权限时，`host.ai`、`host.assets`、`host.media`、`host.api`、`host.ops.call` 和 `host.channels` 会按权限裁剪或直接拒绝调用。
+- 仅 `host.contribute` 的画布/页面 UI 挂点（例如菜单项、设置页、侧栏）不做额外运行时权限拦截。
 
 | 权限 | 含义 |
 | --- | --- |
-| `canvas.read` | 读取画布 |
-| `canvas.write` | 修改画布 |
-| `asset.read` | 读取素材 |
-| `asset.search` | 搜索素材 |
-| `asset.import` | 导入素材 |
-| `asset.upload` | 上传素材 |
-| `generation.run` | 调用生成 |
-| `ai.text` | 调用已配置的文本或视觉理解模型 |
-| `media.read` | 读取输入媒体 |
+| `canvas.read` | 读取画布（`canvas.get`、`canvas.nodes.get`、`canvas.search`、`project.canvas.search` 等） |
+| `canvas.write` | 修改画布、写入生成结果图片缓存及本地推理运行时重连 |
+| `asset.read` | 读取素材、`host.assets.list` / `imageToDataUrl` 及读取 `/api/plugins/<pluginId>/*`、`/api/resources/*` |
+| `asset.search` | 搜索素材及读取素材目录接口 |
+| `asset.import` | 从外部素材源读取、导入素材及调用 `/api/plugins/<pluginId>/*` 写入接口 |
+| `asset.upload` | 上传素材及调用 `/api/plugins/<pluginId>/*` 写入接口 |
+| `generation.run` | 调用 `host.ai.createApprovedToolRunner` 及 `canvas.generation.submit` / `regenerate` 付费生成 |
+| `ai.text` | 调用 `host.ai.getTextModelConfig` 和 `host.ai.text.requestToolResponse` |
+| `media.read` | 读取输入媒体（`host.media` 只读方法、`/api/resources/:id/file` 及外部媒体 `fetchBlob`） |
+| `skill.write` | 创建或修改草稿技能及准备技能投稿（`skill.draft`、`skill.publish.prepare` 等） |
 | `usage.read` | 读取用量 |
 | `external.open` | 打开外部详情 |
 | `ui.slot` | 挂载界面扩展位 |
-| `settings.write` | 读写插件自身命名空间下的模型渠道设置（仅可信内置插件生效） |
-| `timeline.read` | 读取时间线（`editor.preview-renderer`、`editor.ai-assistant` 需要） |
-| `timeline.command` | 修改时间线（`editor.timeline-panel`、`editor.inspector`、`editor.asset-ingest`、`editor.subtitle-tool`、`editor.transcription-provider` 需要） |
-| `export.run` | 导出（`editor.export-renderer` 需要） |
+| `settings.write` | 读写本插件创建的自有命名空间模型渠道及探测在线模型目录（脱敏已保存密钥与请求头，不允许覆盖官方、历史官方标识、内置预设、系统内置、受管凭证或非本插件创建的渠道） |
+| `timeline.command`、`timeline.write` | 调用画布时间线操作（`canvas.timeline.*`；持有 `canvas.write` 时也一并允许） |
+| `timeline.read`、`export.run` | 兼容保留的时间线只读与导出声明（不单独解锁额外宿主操作） |
 
 ## 使用位置
 
@@ -118,23 +119,17 @@ BeefTV 不做沙箱。`permissions` 用来告诉用户插件会做什么，显�
 | 画布 | `canvas.promptActions` | `id`、`label`、`onClick` 或 `render` | 提示词输入框旁的按钮 |
 | 画布 | `canvas.sidePanel` | `id`、`label`、`render` | 画布右侧面板，和创作助手并列 |
 | 生成 | `generation.beforeSubmit` | `id`、`label`、`transform` | 提交生成前改写提示词。BeefTV 会告诉用户是哪个插件改的，模型参数保持用户的设置 |
-| 剪辑 | `editor.timeline-panel` | `render` | 时间线面板 |
-| 剪辑 | `editor.preview-renderer` | `render` | 预览渲染 |
-| 剪辑 | `editor.inspector` | `render` | 属性面板 |
-| 剪辑 | `editor.asset-ingest` | `render` | 素材导入 |
-| 剪辑 | `editor.subtitle-tool` | `render` | 字幕工具 |
-| 剪辑 | `editor.transcription-provider` | `render` | 语音转写 |
-| 剪辑 | `editor.export-renderer` | `render` | 导出 |
-| 剪辑 | `editor.ai-assistant` | `render` | AI 助手面板 |
-| 素材 | `assets.source` | `id`、`label`、`listFolders`、`list`、`importAsset`、`render` | 外部素材库 |
-| 素材 | `assets.itemActions` | `id`、`label`、`applicable`、`onSelect` | 素材卡片和详情上的操作 |
+| 时间线 | `timeline.toolbar` | `id`、`label`、`title`、`disabled`、`onClick` 或 `render` | 多轨时间线顶部工具栏按钮或控件；通过 `ctx.commitTimeline(next)` 写入改动并自动接入撤销重做 |
+| 时间线 | `timeline.export` | `id`、`label`、`description`、`disabled`、`onExport` | 挂载到多轨时间线底部「导出剪辑工程」菜单，适合扩展剪映草稿、WebVTT、EDL 等导出格式 |
+| 素材 | `assets.itemActions` | `id`、`label`、`applicable`、`onSelect` | 素材卡片菜单项，回调直接收到当前 `asset` 对象 |
 | 全局 | `app.page` | `id`、`path`、`title`、`render` | 独立页面，地址是 `/p/<插件 ID>/...` |
 | 全局 | `app.sidebar` | `id`、`label`、`path`、`icon` | 工作区左侧导航 |
 | 全局 | `app.command` | `id`、`label`、`shortcut`、`keywords`、`onSelect` | 命令面板（`Cmd/Ctrl+K`）的命令 |
 | 全局 | `app.settings` | `id`、`title`、`render` | 插件中心里这个插件的设置内容 |
 | 全局 | `pluginCenter.section` | `id`、`label`、`render` | 插件中心左侧栏目，插件市场就挂在这里 |
-| 项目 | `project.view` | `id`、`label`、`render` | 项目详情页的分页 |
-| 助手 | `assistant.toolCard` | `toolName`、`label`、`render` | 助手对话里这个工具结果的卡片 |
+| 助手 | `assistant.toolCard` | `toolName`、`label`、`render` | 助手对话里对应工具结果的卡片（含 `toolName`、`args`、`result`、`status`、`isError`、`error`） |
+
+> 兼容说明：`assets.source` 与 `project.view` 目前作为兼容保留挂点存在于类型定义中，尚未在界面渲染，新插件请勿依赖这两项。
 
 字段的完整类型见 `@beeftv/plugin-sdk` 的 `BeefTVSlotMap`。
 
@@ -159,14 +154,19 @@ BeefTV 不做沙箱。`permissions` 用来告诉用户插件会做什么，显�
 | 接口 | 用途 |
 | --- | --- |
 | `host.pluginId`、`host.manifest` | 这个插件自己的 ID 和清单 |
-| `host.React` | BeefTV 的 React，不要再带一份 |
+| `host.React`、`host.ReactDOM` | BeefTV 的 React 与 `createPortal`，不要在插件里再带一份 React |
 | `host.contribute(slot, payload)` | 往挂点加内容 |
 | `host.events.on(event, callback)` | 订阅事件 |
 | `host.ops.call(op, params)` | 调用业务操作 |
 | `host.context.getCanvasId()` | 当前打开的画布 ID |
-| `host.assets.list()` | 当前已加载的素材 |
+| `host.assets` | `list()`、`imageToDataUrl()`（需 `asset.read`）及 `uploadImageBlob()`、`uploadMediaFileBlob()`（需 `asset.upload`） |
+| `host.ai` | `getTextModelConfig()`、`text.requestToolResponse()`（需 `ai.text`）及带付费确认的 `createApprovedToolRunner()`（需 `generation.run`） |
+| `host.media` | `resolveImageUrl()`、`resolveMediaUrl()`、`getMediaBlob()`、`saveBlobToDisk()`、`renderableMediaUrl()`、`captureVideoPoster()`、`inspectImage()`、`runLocalPreprocess()`（需 `media.read`）及 `saveImageBlob()`、`reconnectLocalRuntime()`（需 `canvas.write`） |
+| `host.api` | 受限后端客户端：`baseURL()`、`resolveBackendApiPath()`、`get()`、`post()`、`getBlob()`、`fetchBlob()`（仅限 `/plugins/<pluginId>/*` 与 `/resources/:id/file`） |
+| `host.utils` | `copyText(text, successText?)`、`getActiveUserScope()`、`getBrandName()` |
 | `host.storage.get/set/remove` | 插件自己的键值存储 |
 | `host.config.get/getAll/set` | 用户在插件设置里填的值 |
+| `host.channels.list/upsert/fetchCatalog` | 声明 `settings.write` 权限时，读取、一键写入本插件创建的自有命名空间模型渠道（允许 ID 形式：`<插件ID>`、`<去 beeftv-plugin- 前缀名>`、`<去前缀名>-channel`、`<插件ID>:*`；无归属标记但与目标 ID 同名且网关同源的存量渠道，在用户提交非空 API Key 时将归入该插件管理并覆盖更新，官方与历史官方渠道标识、内置预设、系统与受管凭证渠道及异源渠道均受保护不可覆盖）并探测上游模型列表 |
 | `host.ui.notify(message, level)` | 弹出提示，`level` 是 `info`、`success`、`warning`、`error` |
 | `host.ui.navigate(path)` | 跳转页面 |
 | `host.ui.requestInstallPlugin({ source, registry? })` | 打开安装确认框，用户确认后才会安装 |

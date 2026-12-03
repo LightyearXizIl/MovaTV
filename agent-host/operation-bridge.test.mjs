@@ -337,8 +337,13 @@ test('media discovery preserves descriptions, required versions and modes in mod
       expect(tool.parameters.properties.mode.description).toContain('不能判断连续运动或声音');
       expect(tool.parameters.properties.mode.enum).toEqual(['frames', 'video', 'audio']);
       expect(tool.parameters.properties.expectedVersion).toEqual(original.params.properties.expectedVersion);
-      expect(tool.parameters.properties.expectedVersion.minLength).toBe(1);
-      expect(tool.parameters.required.includes('expectedVersion')).toBe(tool.label !== 'media.overview');
+      if (tool.label === 'media.overview') {
+        expect(tool.parameters.properties.expectedVersion).toBeUndefined();
+        expect(tool.parameters.required.includes('expectedVersion')).toBe(false);
+      } else {
+        expect(tool.parameters.properties.expectedVersion.minLength).toBe(1);
+        expect(tool.parameters.required.includes('expectedVersion')).toBe(true);
+      }
       expect(tool.parameters.properties.canvasId).toBeUndefined();
     }
     expect(tools.find(tool => tool.name === 'media_inspect').description).toContain('15 秒');
@@ -377,6 +382,47 @@ test('media review exposes and forwards the selected resource with its owned tar
     const params = { nodeId: 'node', resourceId: 'selected-resource', expectedVersion: 'version', startMs: 0, endMs: 1000, question: '观察片段' };
     await tool.execute('review-call', params);
     expect(requests).toEqual([{ path: '/ops/media.review', body: { opId: '', params: { ...params, canvasId: 'canvas' } } }]);
+  } finally {
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
+test('stale_media_version surfaces details.currentVersion in the tool error message for one-step recovery', async () => {
+  const descriptor = descriptors.find(op => op.id === 'media.inspect');
+  const currentVersion = 'a'.repeat(64);
+  const server = createServer(async (req, res) => {
+    res.setHeader('content-type', 'application/json');
+    if (req.url === '/ops') {
+      res.end(JSON.stringify({ code: 0, data: { ops: [descriptor] } }));
+      return;
+    }
+    res.writeHead(409);
+    res.end(JSON.stringify({
+      code: 409,
+      reason: 'stale_media_version',
+      msg: '素材内容已变化，请重新读取 overview',
+      details: { currentVersion },
+    }));
+  });
+  const port = await listen(server);
+  try {
+    const bridge = createOperationBridge({ opsUrl: `http://127.0.0.1:${port}`, hostToken: 'test-only', turnBudgetContext: new AsyncLocalStorage() });
+    await bridge.loadDescriptors();
+    const log = [];
+    const tool = bridge.buildTools('canvas', log, { aborted: false }, newTurnAccumulator(), 'session')[0];
+    let caught = null;
+    try {
+      await tool.execute('inspect-stale', { nodeId: 'n1', expectedVersion: 'wrong-version', mode: 'frames' });
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    expect(caught.reason).toBe('stale_media_version');
+    expect(caught.details).toEqual({ currentVersion });
+    expect(caught.message).toContain('stale_media_version');
+    expect(caught.message).toContain(currentVersion);
+    expect(log[0].error).toContain(currentVersion);
   } finally {
     server.closeAllConnections();
     await new Promise(resolve => server.close(resolve));
@@ -509,5 +555,191 @@ describe('同一轮的并行写入', () => {
       expect(state.seen.at(-1).expectedRevision).toBe(9);
       expect(log.at(-1).rebasedFrom).toBeUndefined();
     });
+  });
+
+  test('内置助手隐藏 skill_get 与技能工具上的 versionId/contentHash，并将 offset/limit 透传给 Go 流式分页', async () => {
+    const fileSchema = scopedSchema({
+      type: 'object',
+      properties: {
+        skillId: { type: 'string' },
+        versionId: { type: 'string' },
+        contentHash: { type: 'string' },
+        path: { type: 'string' },
+        offset: { type: 'integer', minimum: 1, description: '起始行号（从 1 开始）' },
+        limit: { type: 'integer', minimum: 1, maximum: 2000, description: '读取行数（单次最多 2000 行、50KB）' },
+      },
+      required: ['skillId', 'versionId', 'contentHash'],
+    }, false, 'skill.file');
+    expect(fileSchema.required).toEqual(['skillId', 'path']);
+    expect(fileSchema.properties.versionId).toBeUndefined();
+    expect(fileSchema.properties.contentHash).toBeUndefined();
+    expect(fileSchema.properties.byteOffset).toBeUndefined();
+    expect(fileSchema.properties.offset).toEqual({ type: 'integer', minimum: 1, description: '起始行号（从 1 开始）' });
+    expect(fileSchema.properties.limit).toEqual({ type: 'integer', minimum: 1, maximum: 2000, description: '读取行数（单次最多 2000 行、50KB）' });
+
+    const scriptSchema = scopedSchema({
+      type: 'object',
+      properties: { canvasId: { type: 'string' }, skillId: { type: 'string' }, versionId: { type: 'string' }, contentHash: { type: 'string' }, scriptPath: { type: 'string' } },
+      required: ['canvasId', 'skillId', 'versionId', 'contentHash', 'scriptPath'],
+      additionalProperties: false,
+    }, false, 'skill.script.run');
+    expect(scriptSchema.required).toEqual(['skillId', 'scriptPath']);
+    expect(scriptSchema.properties.versionId).toBeUndefined();
+    expect(scriptSchema.properties.contentHash).toBeUndefined();
+    expect(scriptSchema.additionalProperties).toBeUndefined();
+
+    const seen = [];
+    const server = createServer(async (req, res) => {
+      res.setHeader('content-type', 'application/json');
+      if (req.url === '/ops') {
+        res.end(JSON.stringify({
+          code: 0,
+          data: {
+            ops: [
+              {
+                id: 'skill.get',
+                summary: 'Read skill body',
+                assistantModes: ['read-only', 'canvas', 'full-access'],
+                replay: 'safe',
+                readOnly: true,
+                params: {
+                  type: 'object',
+                  properties: { skillId: { type: 'string' }, versionId: { type: 'string' }, contentHash: { type: 'string' } },
+                  required: ['skillId', 'versionId', 'contentHash'],
+                },
+              },
+              {
+                id: 'skill.file',
+                summary: 'Read skill file',
+                assistantModes: ['read-only', 'canvas', 'full-access'],
+                replay: 'safe',
+                readOnly: true,
+                params: {
+                  type: 'object',
+                  properties: {
+                    skillId: { type: 'string' },
+                    versionId: { type: 'string' },
+                    contentHash: { type: 'string' },
+                    path: { type: 'string' },
+                    offset: { type: 'integer', minimum: 1 },
+                    limit: { type: 'integer', minimum: 1, maximum: 2000 },
+                  },
+                  required: ['skillId', 'versionId', 'contentHash'],
+                },
+              },
+            ],
+          },
+        }));
+        return;
+      }
+      let raw = '';
+      for await (const chunk of req) raw += chunk;
+      const body = JSON.parse(raw);
+      seen.push(body);
+      res.end(JSON.stringify({
+        code: 0,
+        data: {
+          op: 'skill.file',
+          result: {
+            pin: { skillId: body.params.skillId, versionId: body.params.versionId, contentHash: body.params.contentHash },
+            file: { path: body.params.path },
+            content: '参考第3行\n参考第4行',
+            pagination: { startLine: 3, endLine: 4, totalLines: 10, truncated: true },
+            executionSupported: false,
+          },
+        },
+      }));
+    });
+    const port = await listen(server);
+    try {
+      const bridge = createOperationBridge({ opsUrl: `http://127.0.0.1:${port}`, hostToken: 'secret', turnBudgetContext: new AsyncLocalStorage() });
+      await bridge.loadDescriptors();
+      expect(bridge.descriptors.has('skill_get')).toBe(true);
+      const tools = bridge.buildTools('canvas-1', [], { aborted: false }, resetTurnAccumulator(newTurnAccumulator(), 1, 'turn-1'), 'sess-1');
+      expect(tools.map((t) => t.name)).toEqual(['skill_file']);
+      const res = await tools[0].execute('call-f1', {
+        skillId: 's1',
+        versionId: 'v1',
+        contentHash: 'a'.repeat(64),
+        path: 'references/guide.md',
+        offset: 3,
+        limit: 2,
+        byteOffset: 120,
+      });
+      expect(seen[0].params.offset).toBe(3);
+      expect(seen[0].params.limit).toBe(2);
+      expect(seen[0].params.byteOffset).toBeUndefined();
+      const parsed = JSON.parse(res.content[0].text);
+      expect(parsed.result.pagination).toEqual({ startLine: 3, endLine: 4, totalLines: 10, truncated: true });
+      expect(parsed.result.content).toContain('参考第3行\n参考第4行');
+      expect(parsed.result.content).toContain('offset=5');
+    } finally {
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  test('敏感生态工具执行成功或失败时，operation-bridge 日志必须脱敏 apiKey / secretKey / customHeaders', async () => {
+    const server = createServer(async (req, res) => {
+      res.setHeader('content-type', 'application/json');
+      if (req.url === '/ops') {
+        res.end(JSON.stringify({
+          code: 0,
+          data: {
+            ops: [
+              {
+                id: 'workspace.channel.upsert',
+                summary: 'Upsert channel',
+                assistantModes: ['canvas', 'full-access'],
+                replay: 'safe',
+                readOnly: false,
+                noTurnCanvas: true,
+                params: {
+                  type: 'object',
+                  properties: {
+                    name: { type: 'string' },
+                    baseUrl: { type: 'string' },
+                    apiKey: { type: 'string' },
+                    secretKey: { type: 'string' },
+                    customHeaders: { type: 'object' },
+                  },
+                },
+              },
+            ],
+          },
+        }));
+        return;
+      }
+      if (req.url === '/ops/workspace.channel.upsert') {
+        res.end(JSON.stringify({ code: 0, data: { op: 'workspace.channel.upsert', result: { channel: { id: 'ds', hasApiKey: true } } } }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end('{}');
+    });
+    const port = await listen(server);
+    try {
+      const bridge = createOperationBridge({ opsUrl: `http://127.0.0.1:${port}`, hostToken: 'secret', turnBudgetContext: new AsyncLocalStorage() });
+      await bridge.loadDescriptors();
+      const log = [];
+      const tools = bridge.buildTools('canvas-1', log, { aborted: false }, resetTurnAccumulator(newTurnAccumulator(), 1, 'turn-1'), 'sess-1');
+      await tools[0].execute('call-eco-1', {
+        name: 'DeepSeek',
+        baseUrl: 'https://api.deepseek.com/v1',
+        apiKey: 'sk-bridge-raw-secret-111',
+        secretKey: 'sk-bridge-raw-secret-222',
+        customHeaders: { 'X-Api-Key': 'raw-hdr-333' },
+      });
+      const serialized = JSON.stringify(log);
+      expect(serialized).not.toContain('sk-bridge-raw-secret-111');
+      expect(serialized).not.toContain('sk-bridge-raw-secret-222');
+      expect(serialized).not.toContain('raw-hdr-333');
+      expect(log[0].args.apiKey).toBe('[redacted]');
+      expect(log[0].args.secretKey).toBe('[redacted]');
+      expect(log[0].args.customHeaders).toBe('[redacted]');
+    } finally {
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+    }
   });
 });

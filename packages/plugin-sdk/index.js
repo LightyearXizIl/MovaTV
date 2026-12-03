@@ -9,14 +9,6 @@ export const BEEFTV_SLOTS = Object.freeze([
   "canvas.promptActions",
   "canvas.sidePanel",
   "generation.beforeSubmit",
-  "editor.timeline-panel",
-  "editor.preview-renderer",
-  "editor.inspector",
-  "editor.asset-ingest",
-  "editor.subtitle-tool",
-  "editor.transcription-provider",
-  "editor.export-renderer",
-  "editor.ai-assistant",
   "assets.source",
   "assets.itemActions",
   "app.page",
@@ -26,6 +18,8 @@ export const BEEFTV_SLOTS = Object.freeze([
   "pluginCenter.section",
   "project.view",
   "assistant.toolCard",
+  "timeline.toolbar",
+  "timeline.export",
 ]);
 
 export const BEEFTV_EVENTS = Object.freeze([

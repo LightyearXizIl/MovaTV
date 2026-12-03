@@ -10,7 +10,8 @@ import (
 const (
 	SchemaVersion    = 3
 	RedactionVersion = 1
-	maxWindow        = 24 * time.Hour
+	DefaultWindow    = 7 * 24 * time.Hour
+	maxWindow        = DefaultWindow
 	maxClientEvents  = 500
 	maxBundleBytes   = 10 << 20
 	maxDescription   = 1000
@@ -97,6 +98,8 @@ type collection struct {
 	ClientCoverage    *ClientCoverage
 	TraceCoverage     *supporttrace.Coverage
 	Collectors        map[string]CollectorCoverage
+	BootEvents        []BootLogEntry
+	CrashpadReports   []CrashpadReportMeta
 	BackendEvents     []supporttrace.Event
 	AssistantTurns    []AssistantTurnEvidence
 	AssistantEvidence []AssistantRuntimeEvidence
@@ -115,6 +118,8 @@ type collection struct {
 	TaskLogs          []taskLogRecord
 	APICalls          []apiCallRecord
 	ModelConfig       *modelConfigSummary
+	NetworkAccount    *NetworkAccountSummary
+	Ecosystem         *EcosystemSummary
 	Truncated         bool
 }
 
@@ -127,15 +132,16 @@ type modelConfigSummary struct {
 }
 
 type channelConfigSummary struct {
-	ID            string             `json:"id"`
-	Name          string             `json:"name,omitempty"`
-	APIFormat     string             `json:"apiFormat,omitempty"`
-	InterfaceType string             `json:"interfaceType,omitempty"`
-	Scope         string             `json:"scope,omitempty"`
-	Enabled       bool               `json:"enabled"`
-	BaseURLHost   string             `json:"baseUrlHost,omitempty"`
-	ModelCount    int                `json:"modelCount"`
-	Models        []modelConfigEntry `json:"models"`
+	ID              string             `json:"id"`
+	Name            string             `json:"name,omitempty"`
+	APIFormat       string             `json:"apiFormat,omitempty"`
+	InterfaceType   string             `json:"interfaceType,omitempty"`
+	Scope           string             `json:"scope,omitempty"`
+	Enabled         bool               `json:"enabled"`
+	BaseURLHost     string             `json:"baseUrlHost,omitempty"`
+	ModelCount      int                `json:"modelCount"`
+	ModelsTruncated bool               `json:"modelsTruncated,omitempty"`
+	Models          []modelConfigEntry `json:"models,omitempty"`
 }
 
 type modelConfigEntry struct {
@@ -145,11 +151,12 @@ type modelConfigEntry struct {
 }
 
 type defaultModelSelection struct {
-	ImageModel     string `json:"imageModel,omitempty"`
-	VideoModel     string `json:"videoModel,omitempty"`
-	TextModel      string `json:"textModel,omitempty"`
-	AudioModel     string `json:"audioModel,omitempty"`
-	AssistantModel string `json:"assistantModel,omitempty"`
+	ImageModel       string `json:"imageModel,omitempty"`
+	VideoModel       string `json:"videoModel,omitempty"`
+	TextModel        string `json:"textModel,omitempty"`
+	AudioModel       string `json:"audioModel,omitempty"`
+	AssistantModel   string `json:"assistantModel,omitempty"`
+	MediaReviewModel string `json:"mediaReviewModel,omitempty"`
 }
 
 type runtimeRecord struct {
@@ -288,6 +295,7 @@ type timeRange struct {
 }
 
 type counts struct {
+	BootEvents        int `json:"bootEvents,omitempty"`
 	BackendEvents     int `json:"backendEvents"`
 	AssistantTurns    int `json:"assistantTurns"`
 	AssistantEvidence int `json:"assistantEvidence"`

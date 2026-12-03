@@ -85,6 +85,16 @@ type TopUpReconcileResult struct {
 	Connection Summary `json:"connection"`
 }
 
+// QuotaPerYuan returns the enterprise wallet scale supplied by the server.
+func (s *Service) QuotaPerYuan() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.state.hasCredential() {
+		return 0
+	}
+	return s.state.QuotaPerUnit
+}
+
 func normalizeRemoteBalance(rawCNY string, quota *int64, fallbackBalance, fallbackCNY string) (string, string) {
 	trimmed := strings.TrimSpace(rawCNY)
 	validCNY := validCNYBalancePattern.MatchString(trimmed)
@@ -185,6 +195,9 @@ func (s *Service) applyRemoteConnectionViewIfCurrent(seq uint64, view connection
 	if strings.TrimSpace(view.Market) != "" {
 		s.state.Market = strings.TrimSpace(view.Market)
 	}
+	if view.QuotaPerUnit > 0 {
+		s.state.QuotaPerUnit = view.QuotaPerUnit
+	}
 	s.state.Balance, s.state.BalanceCNY = normalizeRemoteBalance(view.BalanceCNY, view.Quota, s.state.Balance, s.state.BalanceCNY)
 	_ = s.persistState(s.state)
 }
@@ -201,6 +214,9 @@ func mapResolveError(err error) error {
 }
 
 func mapTransportError(err error, fallback string) error {
+	if IsCertificateTimeError(err) {
+		return kernel.WrapAppError(http.StatusBadGateway, CertificateTimeHint, err)
+	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return kernel.WrapAppError(http.StatusGatewayTimeout, "连接充值服务超时，请稍后重试", err)
 	}
@@ -277,6 +293,7 @@ func (s *Service) RefreshBalance(ctx context.Context) (Summary, error) {
 		return s.Status(), kernel.WrapAppError(http.StatusBadGateway, "账户连接信息格式无效", err)
 	}
 	s.applyRemoteConnectionViewIfCurrent(seq, view)
+	s.NoteRemoteCatalogETag(firstNonEmpty(view.CatalogETag, response.Header.Get(CatalogETagHeader)))
 	return s.Status(), nil
 }
 

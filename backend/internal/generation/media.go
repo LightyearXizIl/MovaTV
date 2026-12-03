@@ -1,6 +1,7 @@
 package generation
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -11,6 +12,18 @@ import (
 	"time"
 )
 
+func prefixPreparationUserError(prefix string, err error) error {
+	var userPrep PreparationUserError
+	if errors.As(err, &userPrep) && strings.TrimSpace(userPrep.Reason) != "" {
+		if !strings.HasPrefix(userPrep.Reason, prefix) {
+			userPrep.Reason = prefix + userPrep.Reason
+		}
+		userPrep.Cause = err
+		return RequestPreparationError{Cause: userPrep}
+	}
+	return fmt.Errorf("%s%w", prefix, err)
+}
+
 func HydrateMedia(ctx context.Context, userID string, input *Input, policy MediaHydrationPolicy) error {
 	if input == nil {
 		return nil
@@ -20,7 +33,8 @@ func HydrateMedia(ctx context.Context, userID string, input *Input, policy Media
 		groupPolicy := mediaPolicyForKind(ctx, *input, []string{"image", "video", "audio"}[kind], policy)
 		for index := range group {
 			if err := HydrateOne(ctx, userID, &group[index], groupPolicy); err != nil {
-				return fmt.Errorf("%s %d：%w", []string{"参考图片", "参考视频", "参考音频"}[kind], index+1, err)
+				prefix := fmt.Sprintf("%s %d：", []string{"参考图片", "参考视频", "参考音频"}[kind], index+1)
+				return prefixPreparationUserError(prefix, err)
 			}
 		}
 	}
@@ -36,7 +50,11 @@ func HydrateOne(ctx context.Context, userID string, media *Media, policy MediaHy
 	}
 	if !strings.HasPrefix(media.StorageKey, "resource:") {
 		if policy.RequireURL && (strings.HasPrefix(strings.TrimSpace(media.DataURL), "data:") || strings.HasPrefix(strings.TrimSpace(media.URL), "data:")) {
-			return errors.New("当前渠道暂不支持直接使用本地素材，请使用可访问的 HTTPS 素材链接，或选择支持本地素材的渠道")
+			return RequestPreparationError{Cause: PreparationUserError{
+				Category: CategoryInvalidParams,
+				Reason:   "当前渠道暂不支持直接使用内嵌本地素材",
+				Action:   "请使用可公开访问的 HTTPS 素材链接，或在设置 → 存储设置中开启「参考素材对象存储」后重试",
+			}}
 		}
 		return nil
 	}
@@ -50,10 +68,10 @@ func HydrateOne(ctx context.Context, userID string, media *Media, policy MediaHy
 		return fmt.Errorf("读取任务参考资源失败：%w", err)
 	}
 	if resource.Status != "ready" {
-		return errors.New("任务参考资源尚未上传完成")
+		return RequestPreparationError{Cause: resourceNotReadyError()}
 	}
 	if runtime.Resources.LocalMode() && resource.UsesObjectStorage() {
-		return errors.New("本地工作区检测到旧的远程素材记录，请重新导入到本地资源目录")
+		return RequestPreparationError{Cause: PreparationUserError{Category: CategoryInputInaccessible, Reason: "本地工作区检测到旧的远程素材记录", Action: "请重新导入到本地资源目录后重试"}}
 	}
 	if policy.KeepLocal {
 		media.URL = ""
@@ -87,7 +105,11 @@ func HydrateOne(ctx context.Context, userID string, media *Media, policy MediaHy
 	useObjectURL := policy.RequireURL || (policy.PreferURL && resource.UsesObjectStorage())
 	if useObjectURL {
 		if runtime.Resources.LocalMode() && policy.RequireURL {
-			return errors.New("当前模型协议要求公网素材地址，本地工作区请改用支持内嵌素材的模型")
+			return RequestPreparationError{Cause: PreparationUserError{
+				Category: CategoryInvalidParams,
+				Reason:   "当前模型协议要求公网素材地址，本地工作区尚未开启对象存储自动上传",
+				Action:   "请前往设置 → 存储设置开启「参考素材对象存储」，或在模型设置中切换参考素材传输方式 / 改用支持内嵌素材的模型后重试",
+			}}
 		}
 		signedURL, err := runtime.Resources.PublicURL(resource, time.Now().Add(ResourceURLTTL))
 		if err != nil {
@@ -119,7 +141,7 @@ func HydrateOne(ctx context.Context, userID string, media *Media, policy MediaHy
 		return err
 	}
 	if int64(len(data)) > resourceLimit {
-		return fmt.Errorf("任务参考资源超过 %s", formatStorageLimit(resourceLimit))
+		return RequestPreparationError{Cause: PreparationUserError{Category: CategoryInputTooLarge, Reason: fmt.Sprintf("任务参考资源超过 %s", formatStorageLimit(resourceLimit)), Action: "请压缩素材或调高资源上限后重试"}}
 	}
 	mimeType := NormalizedMediaMIMEType(firstNonEmpty(media.MimeType, resource.MimeType), data)
 	media.DataURL = DataURL(mimeType, data)
@@ -167,12 +189,46 @@ func MediaBytes(media Media) ([]byte, string, error) {
 	return raw, NormalizedMediaMIMEType(defaultString(mimeType, media.Type), raw), nil
 }
 
+func IsSVGImageBytes(data []byte) bool {
+	trimmed := bytes.TrimSpace(bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF}))
+	if len(trimmed) < 4 {
+		return false
+	}
+	headLen := len(trimmed)
+	if headLen > 1024 {
+		headLen = 1024
+	}
+	head := strings.ToLower(string(trimmed[:headLen]))
+	if strings.Contains(head, "<!doctype html") || strings.Contains(head, "<html") {
+		return false
+	}
+	return strings.HasPrefix(head, "<svg") ||
+		((strings.HasPrefix(head, "<?xml") || strings.HasPrefix(head, "<!doctype svg") || strings.HasPrefix(head, "<!--")) && strings.Contains(head, "<svg"))
+}
+
 func NormalizedMediaMIMEType(declared string, data []byte) string {
 	declared = strings.TrimSpace(strings.Split(declared, ";")[0])
+	if IsSVGImageBytes(data) {
+		return "image/svg+xml"
+	}
+	detected := strings.TrimSpace(strings.Split(http.DetectContentType(data), ";")[0])
+	// Some upstream or plugin adapters hardcode image/png for base64 outputs even when
+	// output_format is jpeg/gif/webp. Prefer unambiguous image magic bytes over a stale image/png label.
+	if strings.EqualFold(declared, "image/png") && (detected == "image/jpeg" || detected == "image/gif" || detected == "image/webp") {
+		return detected
+	}
 	if declared != "" && declared != "application/octet-stream" {
 		return declared
 	}
-	detected := strings.TrimSpace(strings.Split(http.DetectContentType(data), ";")[0])
+	if (detected == "" || detected == "application/octet-stream") && len(data) >= 12 && string(data[4:8]) == "ftyp" {
+		if string(data[8:10]) == "qt" {
+			return "video/quicktime"
+		}
+		switch string(data[8:12]) {
+		case "isom", "iso2", "iso3", "iso4", "iso5", "iso6", "mp41", "mp42", "avc1", "hev1", "hvc1", "dash", "M4V ", "f4v ", "MSNV":
+			return "video/mp4"
+		}
+	}
 	return defaultString(detected, "application/octet-stream")
 }
 

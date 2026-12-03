@@ -6,6 +6,12 @@ on:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      run_extended_matrix:
+        description: Run optional cross-platform SQLite and published Windows upgrade drills
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: quality-${{ github.event.pull_request.number || github.ref }}
@@ -14,10 +20,361 @@ concurrency:
 permissions:
   contents: read
 
-# Core behavior checks run on every change. Formatting stays a local command.
-# Browser coverage lives in director-e2e.yml and runs for web changes or on demand.
+# Fast repository-wide gates always run; heavy runtime suites run only when their paths change.
+# Browser Director E2E lives in director-e2e.yml and runs for web changes or on demand.
 jobs:
+  gates:
+    name: Structure and docs gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      backend: ${{ steps.changes.outputs.backend }}
+      web: ${{ steps.changes.outputs.web }}
+      agent_host: ${{ steps.changes.outputs.agent_host }}
+      windows_storage: ${{ steps.changes.outputs.windows_storage }}
+      release_scripts: ${{ steps.changes.outputs.release_scripts }}
+      docker: ${{ steps.changes.outputs.docker }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run structure and public documentation gates
+        run: |
+          node --test scripts/structure-budget.test.mjs
+          node --test scripts/repo-hygiene-scan.test.mjs
+          node scripts/structure-budget.mjs
+          sh scripts/audit-public-docs.sh
+
+      - name: Check diff whitespace and detect affected subsystems
+        id: changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          all_true() {
+            for key in backend web agent_host windows_storage release_scripts; do
+              echo "${key}=true" >> "$GITHUB_OUTPUT"
+            done
+            echo "docker=false" >> "$GITHUB_OUTPUT"
+          }
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            all_true
+            exit 0
+          fi
+
+          changed_files=""
+          if [[ "$EVENT_NAME" == "pull_request" && -n "$PR_BASE_SHA" ]] && git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+            git diff --check "${PR_BASE_SHA}...HEAD"
+            changed_files="$(git diff --name-only "${PR_BASE_SHA}...HEAD")"
+          elif [[ "$EVENT_NAME" == "push" && -n "$PUSH_BEFORE_SHA" && "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]] && git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; then
+            git diff --check "${PUSH_BEFORE_SHA}" HEAD
+            changed_files="$(git diff --name-only "${PUSH_BEFORE_SHA}" HEAD)"
+          else
+            all_true
+            exit 0
+          fi
+
+          echo "Changed files:"
+          printf '%s\n' "$changed_files"
+
+          matches() {
+            local pattern="$1"
+            if [[ -z "$changed_files" ]]; then
+              return 1
+            fi
+            grep -Eq "$pattern" <<< "$changed_files"
+          }
+
+          emit() {
+            local key="$1" pattern="$2"
+            if matches "$pattern"; then
+              echo "${key}=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "${key}=false" >> "$GITHUB_OUTPUT"
+            fi
+          }
+
+          emit backend '^(backend/|agent-host/|plugin-packages/|plugins/|scripts/deadcode|\.github/workflows/quality\.yml$)'
+          emit web '^(web/|plugins/deepseek-harness/|plugin-packages/|scripts/(public-release-(export|audit)|audit-public-docs|verify-beeftv-local-release|build-beeftv-release)\.sh$|(backend/)?Dockerfile$|docker-compose.*\.yml$|\.github/workflows/(quality|publish-images)\.yml$)'
+          emit agent_host '^(agent-host/|plugins/deepseek-harness/|backend/internal/assistant|scripts/package-agent-host|\.github/workflows/quality\.yml$)'
+          emit windows_storage '^(agent-host/|plugins/deepseek-harness/|backend/cmd/(desktop|beeftv)/|backend/internal/(desktopstorage|desktopupdate|environment|database|diagnostics|localipc|webviewlock|assistantruntime|supporttrace|assistantdiagnostics)/|scripts/.*windows|scripts/installers/|\.github/workflows/quality\.yml$)'
+          emit release_scripts '(^(\.github/workflows/|scripts/|licenses/|web/public/canvas/models/|web/public/mediapipe/wasm/|web/public/three/basis/|VERSION$|CHANGELOG\.md$|NOTICE$|THIRD_PARTY_NOTICES\.md$|web/package\.json$|agent-host/package\.json$|backend/go\.mod$|backend/internal/skills/seed/skills\.json$|web/public/welcome/credits\.html$|web/src/lib/canvas/camera-prompt-library\.ts$|plugin-packages/[^/]+/(manifest\.json|README\.md)$)|(^|/)LICENSE(\.[^/]+)?$)'
+          emit docker '^((backend/)?Dockerfile$|docker-compose.*\.yml$|\.github/workflows/publish-images\.yml$)'
+
+  release-scripts:
+    needs: gates
+    if: needs.gates.outputs.release_scripts == 'true'
+    name: Release publisher checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache: false
+      - name: Test release scripts and notices
+        run: |
+          node --test scripts/audit-third-party-notices.test.mjs
+          node --test scripts/configure-ubuntu-apt.test.mjs
+          node --test scripts/distribution-notices.test.mjs
+          python3 -m unittest discover -s scripts -p 'test_publish_desktop_r2.py'
+          python3 -m unittest discover -s scripts -p 'test_package_desktop_release.py'
+          python3 -m unittest discover -s scripts -p 'test_mirror_desktop_cnb.py'
+          python3 -m unittest discover -s scripts -p 'test_package_macos_media_source.py'
+          python3 -m unittest discover -s scripts -p 'test_package_wasm_sources.py'
+          python3 -m unittest discover -s scripts -p 'test_smoke_desktop_installer.py'
+          python3 scripts/smoke-packaged-cli_test.py
+
+  backend:
+    needs: gates
+    if: needs.gates.outputs.backend == 'true'
+    name: Backend checks (${{ matrix.slice }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        slice: [packages, app-1, app-2, app-3]
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - name: Record runner image version
+        run: echo "RUNNER_IMAGE_VERSION=${ImageVersion:-ubuntu}" >> "$GITHUB_ENV"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/beeftv-apt-backend
+          key: apt-backend-v2-${{ runner.os }}-${{ env.RUNNER_IMAGE_VERSION }}-ffmpeg-fontconfig-fonts-noto-cjk
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache: true
+          cache-dependency-path: backend/go.sum
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.1'
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - name: Install agent host dependencies for Go integration tests
+        working-directory: agent-host
+        run: bun install --frozen-lockfile
+      - name: Install native media test dependencies
+        run: |
+          set -euo pipefail
+          bash ../scripts/configure-ubuntu-apt.sh
+          pkgs=(ffmpeg fontconfig fonts-noto-cjk)
+          deps_ready() {
+            local pkg
+            for pkg in "${pkgs[@]}"; do
+              [[ "$(dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null || true)" == "install ok installed" ]] || return 1
+            done
+            ffmpeg -version >/dev/null 2>&1 && ffprobe -version >/dev/null 2>&1 && fc-list ':lang=zh-cn' | grep -q .
+          }
+          if ! deps_ready && compgen -G "$HOME/.cache/beeftv-apt-backend/*.deb" >/dev/null; then
+            sudo dpkg -i "$HOME/.cache/beeftv-apt-backend/"*.deb || true
+            if command -v fc-cache >/dev/null 2>&1; then
+              fc-cache -f || true
+            fi
+          fi
+          if ! deps_ready; then
+            mkdir -p "$HOME/.cache/beeftv-apt-backend"
+            sudo apt-get update
+            sudo apt-get -f install -y --no-install-recommends
+            sudo apt-get install -y --no-install-recommends -o APT::Keep-Downloaded-Packages=true -o Dir::Cache::Archives="$HOME/.cache/beeftv-apt-backend" "${pkgs[@]}"
+            fc-cache -f
+            sudo rm -f "$HOME/.cache/beeftv-apt-backend/lock"
+            sudo rm -rf "$HOME/.cache/beeftv-apt-backend/partial"
+            sudo chown -R "$USER:$USER" "$HOME/.cache/beeftv-apt-backend"
+          fi
+          fc-match ':lang=zh-cn'
+          ffmpeg -version
+          ffprobe -version
+      - name: Build official protocol packages
+        run: sh ../plugin-packages/build-packages.sh
+      - name: Run Go tests
+        run: |
+          case "${{ matrix.slice }}" in
+            packages)
+              all_pkgs="$(go list ./...)"
+              mapfile -t pkgs < <(grep -v '/internal/app$' <<< "$all_pkgs")
+              [[ "${#pkgs[@]}" -gt 0 ]]
+              go test "${pkgs[@]}"
+              ;;
+            app-1)
+              go test ./internal/app -run '^Test([A-H]|$)'
+              ;;
+            app-2)
+              go test ./internal/app -run '^Test[I-R]'
+              ;;
+            app-3)
+              go test ./internal/app -run '^Test[^A-R]'
+              ;;
+            *)
+              go test ./...
+              ;;
+          esac
+      - name: Check dead code budget
+        if: matrix.slice == 'packages'
+        run: node ../scripts/deadcode-budget.mjs
+
+  agent-host:
+    needs: gates
+    if: needs.gates.outputs.agent_host == 'true'
+    name: Agent host checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache: true
+          cache-dependency-path: backend/go.sum
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.1'
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - name: Ensure ffmpeg for offline creative harness eval
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
+            bash scripts/configure-ubuntu-apt.sh
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+      - name: Select bundled Node runtime
+        run: |
+          node -e 'const fs=require("fs"),p=require("path"); fs.appendFileSync(process.env.GITHUB_ENV, `BEEFTV_NODE_RUNTIME=${p.dirname(p.dirname(process.execPath))}\n`);'
+      - name: Install agent host dependencies
+        working-directory: agent-host
+        run: bun install --frozen-lockfile
+      - name: Verify bundled agent-host packaging
+        run: bun test scripts/package-agent-host.test.mjs
+      - name: Verify real production timing report
+        working-directory: agent-host/eval
+        run: python3 -m unittest report_production_test.py
+      - name: Verify agent-host request efficiency gate
+        working-directory: agent-host
+        run: |
+          bun test studio-digest.test.mjs skill-resource.test.mjs plan-and-skills.test.mjs eval/request-efficiency-gate.test.mjs timeline-tool-schema.test.mjs durable-stream-events.test.mjs durable-recovery.test.mjs durable-session-owner.test.mjs host-runtime-probe.test.mjs local-ipc.test.mjs canvas-turn.test.mjs media-content.test.mjs native-part-store.test.mjs pi-creative-media.test.mjs mcp-preview.test.mjs mcp-approval.test.mjs phase2-1-harness.test.mjs byok-protocols.test.mjs phase2-2-harness.test.mjs phase2-3-harness.test.mjs eval/creative-harness-eval.test.mjs
+          node --test mcp-servers.test.mjs test/plugin-packages-reload.test.mjs
+          bun eval/request-efficiency-gate.mjs
+      - name: Run DeepSeek Harness plugin tests
+        working-directory: plugins/deepseek-harness
+        run: bun run test
+
+  web:
+    needs: gates
+    if: needs.gates.outputs.web == 'true'
+    name: Web checks (${{ matrix.shard }}/4)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - name: Record runner image version
+        run: echo "RUNNER_IMAGE_VERSION=${ImageVersion:-ubuntu2404}" >> "$GITHUB_ENV"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/beeftv-apt-web
+          key: apt-web-v2-${{ runner.os }}-${{ env.RUNNER_IMAGE_VERSION }}-ffmpeg
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-v1-${{ runner.os }}-${{ hashFiles('web/bun.lock') }}
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - name: Install native media test dependencies
+        run: |
+          set -euo pipefail
+          bash ../scripts/configure-ubuntu-apt.sh
+          pkgs=(ffmpeg)
+          deps_ready() {
+            local pkg
+            for pkg in "${pkgs[@]}"; do
+              [[ "$(dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null || true)" == "install ok installed" ]] || return 1
+            done
+            ffmpeg -version >/dev/null 2>&1 && ffprobe -version >/dev/null 2>&1
+          }
+          if ! deps_ready && compgen -G "$HOME/.cache/beeftv-apt-web/*.deb" >/dev/null; then
+            sudo dpkg -i "$HOME/.cache/beeftv-apt-web/"*.deb || true
+          fi
+          if ! deps_ready; then
+            mkdir -p "$HOME/.cache/beeftv-apt-web"
+            sudo apt-get update
+            sudo apt-get -f install -y --no-install-recommends
+            sudo apt-get install -y --no-install-recommends -o APT::Keep-Downloaded-Packages=true -o Dir::Cache::Archives="$HOME/.cache/beeftv-apt-web" "${pkgs[@]}"
+            sudo rm -f "$HOME/.cache/beeftv-apt-web/lock"
+            sudo rm -rf "$HOME/.cache/beeftv-apt-web/partial"
+            sudo chown -R "$USER:$USER" "$HOME/.cache/beeftv-apt-web"
+          fi
+          ffmpeg -version
+          ffprobe -version
+      - name: Lint retired Ant Design APIs
+        if: matrix.shard == 1
+        run: bun run lint
+      - name: Typecheck
+        if: matrix.shard == 1
+        run: bun run typecheck
+      - name: Build production bundle and verify WebView syntax compatibility
+        if: matrix.shard == 1
+        run: bunx vite build
+      - name: Ensure Playwright Chromium browser
+        run: |
+          if ! bun -e 'import { chromium } from "playwright"; const b = await chromium.launch(); await b.close();' >/dev/null 2>&1; then
+            bunx playwright install --with-deps chromium
+          fi
+      - name: Run tests
+        env:
+          BEEFTV_TEST_SHARD: ${{ matrix.shard }}/4
+        run: bun run test
+      - name: Run DeepSeek Harness plugin browser tests
+        if: matrix.shard == 4
+        working-directory: plugins/deepseek-harness
+        run: |
+          ln -s ../../web/node_modules node_modules
+          bun test client.browser.test.ts
+      - name: Preserve environment check screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: environment-check-screenshots-${{ github.sha }}-${{ matrix.shard }}
+          path: output/environment-check/*.png
+          if-no-files-found: ignore
+
+  docker:
+    needs: gates
+    if: needs.gates.outputs.docker == 'true'
+    name: Container build check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Validate web and backend Dockerfiles
+        run: |
+          docker buildx build --file Dockerfile .
+          docker buildx build --file backend/Dockerfile .
+
   windows-storage:
+    needs: gates
+    if: needs.gates.outputs.windows_storage == 'true'
     name: Windows storage migration
     runs-on: windows-latest
     timeout-minutes: 20
@@ -27,6 +384,30 @@ jobs:
         with:
           go-version-file: backend/go.mod
           cache-dependency-path: backend/go.sum
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.1'
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - name: Install agent-host dependencies and verify Windows Named Pipe in Node 24
+        working-directory: agent-host
+        run: |
+          bun install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node test-support/local-ipc-node-smoke.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify Windows installer WebView reclamation script syntax and execution
+        run: |
+          $tokens = $null
+          $parseErrors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path .\scripts\installers\reclaim-webview.ps1), [ref]$tokens, [ref]$parseErrors)
+          if ($parseErrors.Count -gt 0) {
+            $parseErrors | ForEach-Object { Write-Error $_.ToString() }
+            exit 1
+          }
+          powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\scripts\installers\reclaim-webview.ps1 "$env:TEMP\beeftv-empty-webview"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Verify migration with real Windows file locks
         working-directory: backend
         run: go test ./internal/environment ./internal/desktopstorage -count=1 -v
@@ -42,17 +423,38 @@ jobs:
         run: powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\assert-windows-dwarf5-cgo.ps1
       - name: Verify open desktop migration and rollback
         working-directory: backend
-        run: go test ./cmd/desktop -run 'TestWindowsOpenDesktopMigratesWithBusyScratch|TestNativeMigration' -count=1 -v
+        run: go test ./cmd/desktop -run 'TestWindowsOpenDesktopMigratesWithBusyScratch|TestNativeMigration|TestSeparateWorkspaceRunsItsOwnStartup|TestSecondLaunchReachesWailsWhilePrimaryOwnsWorkspace|TestWindowsWebViewUserDataPathPreservesDefaultAndIsolatesExtraWorkspaces|TestElevatedWebViewResidualAbortsStartupBeforeWailsRun|TestIsSameWorkspaceInstanceActive|TestHarnessAttachOnlyDoesNotCreateWorkspaceWindows|TestHarnessPrivateControlAttachesWithoutOpeningWorkspaceWindows|TestHarnessAttachTimesOutWhenPipeNeverWrites' -count=1 -v
+      - name: Verify DeepSeek Harness runtime store and platform detection on Windows
+        working-directory: plugins/deepseek-harness
+        run: |
+          node --test runtime-store.test.js await-machine.test.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Verify diagnostic persistence and offline analysis on Windows
         working-directory: backend
         run: |
+          $ipcLog = @(go test ./internal/localipc ./internal/webviewlock ./internal/desktopupdate ./internal/assistantruntime -count=1 -v)
+          $ipcExit = $LASTEXITCODE
+          $ipcLog | Write-Host
+          if ($ipcExit -ne 0) { exit $ipcExit }
+          if (-not ($ipcLog | Select-String -SimpleMatch '--- PASS: TestRealNodeAgentHostOverLocalPipeWithBlockedLoopbackOps')) {
+            Write-Error 'TestRealNodeAgentHostOverLocalPipeWithBlockedLoopbackOps did not execute and pass on Windows'
+            exit 1
+          }
+          $bootLog = @(go test ./internal/bootstrap -run '^TestDesktopRuntimeClearsPipeDescriptorAndStopsHostWhenPipeListenerFails$' -count=1 -v)
+          $bootExit = $LASTEXITCODE
+          $bootLog | Write-Host
+          if ($bootExit -ne 0) { exit $bootExit }
+          if (-not ($bootLog | Select-String -SimpleMatch '--- PASS: TestDesktopRuntimeClearsPipeDescriptorAndStopsHostWhenPipeListenerFails')) {
+            Write-Error 'TestDesktopRuntimeClearsPipeDescriptorAndStopsHostWhenPipeListenerFails did not execute and pass on Windows'
+            exit 1
+          }
           go test ./internal/supporttrace ./internal/diagnostics ./internal/assistantdiagnostics -count=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          go test ./cmd/beeftv -run '^TestOfflineDiagnostics' -count=1
+          go test ./cmd/beeftv -run '^TestOfflineDiagnostics|^TestCLI' -count=1 -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   released-windows-upgrades:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && inputs.run_extended_matrix == true
     name: Published Windows upgrade and rollback
     runs-on: windows-latest
     timeout-minutes: 20
@@ -76,140 +478,8 @@ jobs:
           name: released-windows-upgrade-evidence
           path: upgrade-evidence/
 
-  structure-budget:
-    name: Structure budget
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v4
-      - name: Structure numbers may only shrink
-        run: |
-          node --test scripts/structure-budget.test.mjs
-          node scripts/structure-budget.mjs
-
-  release-publisher:
-    name: Release publisher checks
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Test immutable publication and activation
-        run: |
-          sh scripts/audit-public-docs.sh
-          node --test scripts/configure-ubuntu-apt.test.mjs
-          node --test scripts/verify-real-generation-release.test.mjs
-          python3 -m unittest discover -s scripts -p 'test_publish_desktop_r2.py'
-          python3 -m unittest discover -s scripts -p 'test_mirror_desktop_cnb.py'
-          node --test scripts/distribution-notices.test.mjs
-          python3 -m unittest discover -s scripts -p 'test_package_macos_media_source.py'
-          python3 -m unittest discover -s scripts -p 'test_package_wasm_sources.py'
-          python3 -m unittest discover -s scripts -p 'test_desktop_cos_store.py'
-          python3 -m unittest discover -s scripts -p 'test_smoke_desktop_installer.py'
-
-  backend:
-    name: Backend checks
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    defaults:
-      run:
-        working-directory: backend
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: backend/go.mod
-          cache: true
-          cache-dependency-path: backend/go.sum
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24.22.1'
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.2
-      - name: Install agent host dependencies
-        working-directory: agent-host
-        run: bun install --frozen-lockfile
-      - name: Install native media test dependencies
-        run: |
-          bash ../scripts/configure-ubuntu-apt.sh
-          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null || ! fc-list ':lang=zh-cn' | grep -q .; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends ffmpeg fontconfig fonts-noto-cjk
-            fc-cache -f
-          fi
-          fc-match ':lang=zh-cn'
-          ffmpeg -version
-          ffprobe -version
-      - name: Build official protocol packages
-        run: sh ../plugin-packages/build-packages.sh
-      - name: Run Go tests
-        run: go test ./...
-      - name: Check dead code budget
-        run: node ../scripts/deadcode-budget.mjs
-      - name: Verify real production timing report
-        working-directory: agent-host/eval
-        run: python3 -m unittest report_production_test.py
-      - name: Verify agent-host request efficiency gate
-        working-directory: agent-host
-        run: |
-          bun test studio-digest.test.mjs skill-resource.test.mjs plan-and-skills.test.mjs eval/request-efficiency-gate.test.mjs timeline-tool-schema.test.mjs durable-stream-events.test.mjs
-          bun eval/request-efficiency-gate.mjs
-      - name: Run DeepSeek Harness plugin tests
-        working-directory: plugins/deepseek-harness
-        run: bun run test
-
-  web:
-    name: Web checks
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    defaults:
-      run:
-        working-directory: web
-    steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.3.9
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
-      - name: Install native media test dependencies
-        run: |
-          bash ../scripts/configure-ubuntu-apt.sh
-          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends ffmpeg
-          fi
-          ffmpeg -version
-          ffprobe -version
-      - name: Lint retired Ant Design APIs
-        run: bun run lint
-      - name: Typecheck
-        run: bun run typecheck
-      - name: Run tests
-        # Component browser tests use the Playwright version pinned by bun.lock.
-        # Install its matching browser instead of relying on a runner cache.
-        run: |
-          bunx playwright install --with-deps chromium
-          bun run test
-      - name: Run DeepSeek Harness plugin browser tests
-        # The plugin has no dependencies of its own; its browser test borrows
-        # React and Playwright (with the Chromium installed above) from web.
-        working-directory: plugins/deepseek-harness
-        run: |
-          ln -s ../../web/node_modules node_modules
-          bun test client.browser.test.ts
-      - name: Preserve environment check screenshots
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: environment-check-screenshots-${{ github.sha }}
-          path: output/environment-check/*.png
-          if-no-files-found: warn
-
   database-platforms:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && inputs.run_extended_matrix == true
     name: SQLite and runtime (${{ matrix.os }})
     strategy:
       fail-fast: false

@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"infinite-canvas/backend/internal/model"
+	"infinite-canvas/backend/internal/modelcatalog"
 	"infinite-canvas/backend/internal/protocol"
 )
 
@@ -32,9 +33,14 @@ func Execute(ctx context.Context, input Input) (map[string]any, error) {
 		input.Prompt = compiled
 	}
 	if input.SubtitleErase != nil && strings.TrimSpace(input.Prompt) == "" {
-		input.Prompt = "视频去字幕"
+		input.Prompt, _ = smartErasePromptAndStage(input.SubtitleErase, input.Config.Model)
 	}
-	if strings.TrimSpace(input.Prompt) == "" && !(input.Mode == "video" && strings.TrimSpace(metadataString(input.Metadata, "videoDraftTaskId")) != "") {
+	deferImagePromptCheck := input.Mode == "image" &&
+		input.Upscale == nil &&
+		len(input.ReferenceImages) > 0 &&
+		metadataString(input.Metadata, "maskEditMode") == "" &&
+		runtime.Config != nil
+	if strings.TrimSpace(input.Prompt) == "" && !allowsEmptyGenerationPrompt(input, runtime.Config != nil) && !deferImagePromptCheck {
 		return nil, errors.New("prompt is required")
 	}
 
@@ -47,6 +53,16 @@ func Execute(ctx context.Context, input Input) (map[string]any, error) {
 	} else if strings.TrimSpace(input.Config.ChannelID) != "" {
 		return nil, errors.New("无法解析系统渠道配置")
 	}
+	if input.Mode == "image" && metadataString(input.Metadata, "maskEditMode") == "local-composite" {
+		return runLocalMaskImageTask(ctx, input, executeConfigured)
+	}
+	return executeConfigured(ctx, input)
+}
+
+func executeConfigured(ctx context.Context, input Input) (map[string]any, error) {
+	runtime, _ := RuntimeFromContext(ctx)
+	userID := strings.TrimSpace(runtime.Call.UserID)
+	promptTemplateOperation := metadataString(input.Metadata, "promptTemplateOperation")
 	applyCanvasTextStreaming(runtime.Call.TaskType, &input)
 	if input.Upscale != nil {
 		if err := requireTaskRuntime(ctx); err != nil {
@@ -86,6 +102,13 @@ func Execute(ctx context.Context, input Input) (map[string]any, error) {
 			return nil, err
 		}
 	}
+	if strings.TrimSpace(input.Prompt) == "" && !allowsEmptyGenerationPrompt(input, runtime.Config != nil) {
+		err := errors.New("prompt is required")
+		if ResumedProviderRequestID(ctx) == "" {
+			return nil, RequestPreparationError{Cause: err}
+		}
+		return nil, err
+	}
 	if input.Mode == "image" && managedConnection(input.Config) {
 		return runManagedImageTask(ctx, input)
 	}
@@ -101,12 +124,24 @@ func Execute(ctx context.Context, input Input) (map[string]any, error) {
 			ctx = context.WithValue(ctx, managedClientContextKey{}, client)
 		}
 	}
+	if input.Mode == "audio" {
+		client, unified, err := useManagedMediaEnvelope(ctx, input.Config, "audio")
+		if err != nil {
+			return nil, err
+		}
+		if unified {
+			return RunAudioTask(context.WithValue(ctx, managedClientContextKey{}, client), input)
+		}
+		if client != nil {
+			ctx = context.WithValue(ctx, managedClientContextKey{}, client)
+		}
+	}
 
 	resumed := ResumedProviderRequestID(ctx) != ""
 	preparing := !resumed && hasReferenceMedia(input)
 	if !resumed {
 		if err := ValidateMediaTransport(ctx, input); err != nil {
-			return nil, err
+			return nil, RequestPreparationError{Cause: err}
 		}
 		if preparing {
 			if err := setExecutionStage(ctx, runtime, "正在准备参考素材"); err != nil {
@@ -133,7 +168,7 @@ func Execute(ctx context.Context, input Input) (map[string]any, error) {
 				return nil, err
 			}
 		}
-		if err := PrepareBeefTVVideoReferences(ctx, input.Config, &input, ownedSeedanceMediaReader(ctx, userID)); err != nil {
+		if err := PrepareBeefTVVideoReferences(ctx, input.Config, &input, nil); err != nil {
 			return nil, err
 		}
 		if err := prepareFullVideoReferences(ctx, &input, ownedFullVideoMediaReader(ctx, userID)); err != nil {
@@ -275,6 +310,28 @@ func validateInterfaceForContext(ctx context.Context, mode, interfaceType string
 		}
 	}
 	return ValidateGenerationInterface(mode, interfaceType)
+}
+
+func allowsEmptyGenerationPrompt(input Input, authoritativeImageOnly ...bool) bool {
+	authoritative := len(authoritativeImageOnly) > 0 && authoritativeImageOnly[0]
+	if input.Mode == "image" && len(input.ReferenceImages) > 0 && metadataString(input.Metadata, "maskEditMode") == "" {
+		profile := input.ImageCapability
+		if profile == nil && !authoritative && input.Config.CapabilityConfig != nil {
+			profile = input.Config.CapabilityConfig.Image
+		}
+		if modelcatalog.ImageCapabilityAllowsEmptyPrompt(profile) {
+			return true
+		}
+	}
+	if input.Mode == "video" {
+		if strings.TrimSpace(metadataString(input.Metadata, "videoDraftTaskId")) != "" {
+			return true
+		}
+		if metadataString(input.Metadata, "videoOperation") == "video_translation" {
+			return true
+		}
+	}
+	return input.Mode == "audio" && metadataString(input.Metadata, "audioOperation") == "stem_separation"
 }
 
 func requireTaskRuntime(ctx context.Context) error {

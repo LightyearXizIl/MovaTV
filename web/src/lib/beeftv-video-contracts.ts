@@ -1,3 +1,5 @@
+import { BEEFTV_OFFICIAL_HOSTS, cleanChannelBaseUrl, isRawChannelBaseUrl } from "@/lib/channel-url";
+
 type VideoContract = {
     models: string[];
     allowSuffix: boolean;
@@ -6,7 +8,6 @@ type VideoContract = {
     requiresHTTPReferences?: boolean;
     // An omitted kind keeps the model's existing capability limit, matching Go.
     maxReferences?: Partial<Record<"image" | "video" | "audio", number>>;
-    operationReferences?: Record<string, Partial<Record<"minImages" | "maxImages" | "maxVideos" | "maxAudios", number>>>;
     operations?: string[];
     resolutions?: string[];
     referenceResolution?: string;
@@ -14,7 +15,6 @@ type VideoContract = {
     duration?: { min: number; max: number; default: number };
     maxImageDuration?: number;
     generateAudio?: boolean;
-    middleFrame?: boolean;
 };
 
 const contracts: VideoContract[] = [
@@ -45,43 +45,22 @@ const contracts: VideoContract[] = [
         generateAudio: true,
     },
     {
-        models: ["minimax-h3-max-turbo"],
+        models: ["minimax-h3", "minimax-h3-max", "minimax-h3-max-turbo"],
+        allowSuffix: false,
+        protocol: "newapi-channel-2",
+        inlineMedia: true,
+    },
+    {
+        models: ["minimax-h3-beeftv"],
         allowSuffix: false,
         protocol: "newapi-channel-2",
         inlineMedia: true,
         maxReferences: { image: 9, video: 3, audio: 3 },
-        operationReferences: { image_to_video: { maxImages: 2, maxVideos: 0, maxAudios: 1 } },
-        operations: ["text_to_video", "image_to_video", "audio_to_video", "reference_to_video"],
-    },
-    {
-        models: ["minimax-h3-max"],
-        allowSuffix: false,
-        protocol: "newapi-channel-2",
-        inlineMedia: true,
-        maxReferences: { image: 9, video: 3, audio: 3 },
-        operationReferences: { image_to_video: { maxImages: 2, maxVideos: 0, maxAudios: 1 } },
-        operations: ["text_to_video", "image_to_video", "audio_to_video", "reference_to_video"],
-        middleFrame: true,
-    },
-    {
-        models: ["minimax-h3"],
-        allowSuffix: false,
-        protocol: "newapi-channel-2",
-        inlineMedia: true,
-        maxReferences: { image: 9, video: 3, audio: 3 },
-        operationReferences: { image_to_video: { maxImages: 2, maxVideos: 0, maxAudios: 1 } },
-        operations: ["text_to_video", "image_to_video", "audio_to_video", "reference_to_video"],
-    },
-    {
-        models: ["minimax-h3-max-style-hand-drawn", "minimax-h3-max-style-16bit-pixel", "minimax-h3-max-style-low-poly", "minimax-h3-max-style-retro-toon-70s", "minimax-h3-max-style-vhs"],
-        allowSuffix: false,
-        protocol: "newapi-channel-2",
-        inlineMedia: true,
-        maxReferences: { image: 1, video: 0, audio: 0 },
-        operations: ["text_to_video", "image_to_video"],
-        resolutions: ["768p"],
-        ratios: ["16:9", "9:16", "1:1", "21:9", "4:3", "3:4"],
+        operations: ["text_to_video", "image_to_video", "reference_to_video"],
+        resolutions: ["480p", "768p"],
+        ratios: ["16:9", "9:16", "1:1", "4:3", "3:4", "21:9"],
         duration: { min: 5, max: 15, default: 5 },
+        generateAudio: true,
     },
     {
         models: ["seedance-2.0", "seedance-2.5"],
@@ -102,8 +81,9 @@ const contracts: VideoContract[] = [
 
 export function isBeefTVEndpoint(baseUrl: string): boolean {
     try {
-        const url = new URL(baseUrl.trim());
-        return url.protocol === "https:" && url.hostname === "beeftv.app" && !url.username && !url.password && (!url.port || url.port === "443");
+        const trimmed = baseUrl.trim();
+        const url = new URL(isRawChannelBaseUrl(trimmed) ? cleanChannelBaseUrl(trimmed) : trimmed);
+        return url.protocol === "https:" && (BEEFTV_OFFICIAL_HOSTS as readonly string[]).includes(url.hostname) && !url.username && !url.password && (!url.port || url.port === "443");
     } catch { return false; }
 }
 

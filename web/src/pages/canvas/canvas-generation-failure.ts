@@ -1,8 +1,19 @@
 import { explainGenerationError, generationFailureMetadata } from "@/lib/generation-error";
-import { readNodeTaskOutcome, readTaskOutcome, taskOutcomeCopy, type TaskOutcome } from "@/lib/task-outcome";
+import {
+    deliveryPendingTaskOutcome,
+    notChargedTaskOutcome,
+    readNodeTaskOutcome,
+    readTaskOutcome,
+    readyTaskOutcome,
+    resultTargetUnavailableTaskOutcome,
+    taskOutcomeCopy,
+    type TaskOutcome,
+} from "@/lib/task-outcome";
 import { CanvasNodeType, type CanvasNodeData, type CanvasNodeMetadata } from "@/types/canvas";
 import type { GenerationTask } from "@/services/api/task-center";
 import { CanvasGenerationTargetSaveError } from "@/services/canvas-generation-errors";
+import { canCanvasNodeAcceptGenerationTask, resolveEffectiveCanvasNodeOrigin } from "@/lib/canvas/canvas-generation-task-identity";
+import { isFileUploadOverlayActive } from "@/lib/canvas/canvas-node-metadata-contract";
 import { generationTaskMetadata } from "@/lib/canvas/canvas-project-generation";
 import { attachNodeEffectKey } from "@/services/generation-task-materializer";
 
@@ -16,9 +27,8 @@ export type CanvasGenerationFailureInput = {
     mask?: GenerationReference;
 };
 
-function submittedReferences(input: CanvasGenerationFailureInput) {
-    if (input.mode === "audio") return [];
-    const videos = input.mode === "image" ? [] : input.referenceVideos || [];
+export function submittedReferences(input: CanvasGenerationFailureInput) {
+    const videos = input.mode === "image" || input.mode === "audio" ? [] : input.referenceVideos || [];
     const audios = input.mode === "image" || input.mode === "text" ? [] : input.referenceAudios || [];
     return [...(input.referenceImages || []), ...videos, ...audios, ...(input.mask ? [input.mask] : [])].map((reference) => ({
         id: reference.storageKey || reference.url || reference.dataUrl ? undefined : reference.id,
@@ -34,7 +44,7 @@ export function canvasGenerationFailureMetadata(error: unknown, input: CanvasGen
     if (failure.generationErrorCode === "result_target_unavailable") {
         return {
             ...failure,
-            taskOutcome: { phase: "failed" as const, regenerate: "blocked" as const, reason: "result_target_unavailable" },
+            taskOutcome: resultTargetUnavailableTaskOutcome(),
         };
     }
     if (error instanceof CanvasGenerationTargetSaveError) {
@@ -42,13 +52,13 @@ export function canvasGenerationFailureMetadata(error: unknown, input: CanvasGen
             ...failure,
             errorDetails: error.message,
             generationErrorSummary: error.message,
-            taskOutcome: { phase: "failed" as const, regenerate: "allowed" as const, reason: "not_charged" },
+            taskOutcome: notChargedTaskOutcome(),
         };
     }
     if (failure.generationErrorCode && CLIENT_DELIVERY_FAILURE_CODES.has(failure.generationErrorCode)) {
         return {
             ...failure,
-            taskOutcome: { phase: "retrievable" as const, regenerate: "blocked" as const, reason: "delivery_pending" },
+            taskOutcome: deliveryPendingTaskOutcome(),
         };
     }
     const embeddedOutcome = error && typeof error === "object" && "taskOutcome" in error ? (error as { taskOutcome?: TaskOutcome }).taskOutcome : undefined;
@@ -57,7 +67,7 @@ export function canvasGenerationFailureMetadata(error: unknown, input: CanvasGen
 
 export function textReplayRecoveryErrorMessage(task: GenerationTask): string {
     if (task.error) return task.error;
-    return taskOutcomeCopy(readTaskOutcome(task)).message;
+    return taskOutcomeCopy(readTaskOutcome(task), undefined, { providerCancelStatus: task.providerCancelStatus }).message;
 }
 
 export function canvasTaskFailureMetadata(task: GenerationTask, metadata?: CanvasNodeMetadata, error: unknown = { code: task.errorCode, message: task.error || (task.status === "cancelled" ? "任务已取消" : "任务失败") }) {
@@ -82,10 +92,10 @@ export function canvasTaskFailureMetadata(task: GenerationTask, metadata?: Canva
     // 原任务成功但本机应用失败时结果仍可取回；后台已判定结果取不回（phase=failed）时，结论和提示都以后台为准。
     const resultLost = task.status === "succeeded" && backendOutcome?.phase === "failed";
     const taskOutcome = task.status === "succeeded" && !resultLost
-        ? ("taskOutcome" in failure && failure.taskOutcome ? failure.taskOutcome : { phase: "retrievable" as const, regenerate: "blocked" as const, reason: "delivery_pending" })
+        ? ("taskOutcome" in failure && failure.taskOutcome ? failure.taskOutcome : deliveryPendingTaskOutcome())
         : (task.outcome ?? ("taskOutcome" in failure ? failure.taskOutcome : undefined) ?? backendOutcome);
-    const lostResultCopy = resultLost ? { errorDetails: taskOutcomeCopy(backendOutcome).message, generationErrorCode: undefined } : {};
-    return { ...failure, ...lostResultCopy, ...(taskOutcome ? { taskOutcome } : {}), taskFailureDiagnostics: diagnostics, taskProviderRequestId: task.providerRequestId };
+    const lostResultCopy = resultLost ? { errorDetails: taskOutcomeCopy(backendOutcome, undefined, { providerCancelStatus: task.providerCancelStatus }).message, generationErrorCode: undefined } : {};
+    return { ...failure, ...lostResultCopy, ...(taskOutcome ? { taskOutcome } : {}), taskFailureDiagnostics: diagnostics, taskProviderRequestId: task.providerRequestId, taskProviderCancelStatus: task.providerCancelStatus };
 }
 
 export function canvasImagePendingResultMessage(node: CanvasNodeData | undefined, nodes: CanvasNodeData[]) {
@@ -99,17 +109,10 @@ export function canvasImagePendingResultMessage(node: CanvasNodeData | undefined
     return missing?.metadata?.errorDetails || node?.metadata?.errorDetails || "生成结果已保留，请点击「继续取回」";
 }
 
-const TRANSIENT_POLL_TIMESTAMP_KEYS = new Set(["taskUpdatedAt", "taskDurationMs"]);
-
 function isSameGenerationTaskNodeMetadata(prev: CanvasNodeMetadata | undefined, next: CanvasNodeMetadata): boolean {
     if (!prev) return false;
-    const inFlightSameStatus =
-        prev.taskId === next.taskId &&
-        prev.taskStatus === next.taskStatus &&
-        (next.taskStatus === "queued" || next.taskStatus === "running" || next.taskStatus === "submitting");
     const keys = new Set([...Object.keys(prev), ...Object.keys(next)]);
     for (const key of keys) {
-        if (inFlightSameStatus && TRANSIENT_POLL_TIMESTAMP_KEYS.has(key)) continue;
         const a = prev[key as keyof CanvasNodeMetadata];
         const b = next[key as keyof CanvasNodeMetadata];
         if (a === b) continue;
@@ -121,11 +124,56 @@ function isSameGenerationTaskNodeMetadata(prev: CanvasNodeMetadata | undefined, 
     return true;
 }
 
+function healSettledTaskRunningOutcome(node: CanvasNodeData, task: GenerationTask): CanvasNodeData | null {
+    const meta = node.metadata;
+    if (!meta || isFileUploadOverlayActive(meta)) return null;
+    const effectiveOrigin = resolveEffectiveCanvasNodeOrigin(meta);
+    if (effectiveOrigin === "upload" || effectiveOrigin === "library" || effectiveOrigin === "imported") return null;
+    const nodeTaskId = meta.taskId?.trim() || "";
+    if (!nodeTaskId || nodeTaskId !== task.id.trim()) return null;
+    if (meta.status !== "success" || task.status !== "succeeded") return null;
+    if (!meta.content && !meta.storageKey) return null;
+    if (meta.taskOutcome?.phase !== "running" && meta.taskOutcome?.phase !== "fetching") return null;
+    const output = task.outputs?.find((item) => item.outputIndex === (meta.taskOutputIndex ?? 0));
+    const deliveryPaused = !output?.materializedAssetId
+        && [task.stage, output?.materializationErrorCode].some((code) => code === "delivery_paused" || code === "delivery_timed_out");
+    if (deliveryPaused) return null;
+    if (task.outcome) {
+        if (task.outcome.phase === "retrievable" || task.outcome.phase === "ready") {
+            return {
+                ...node,
+                metadata: {
+                    ...meta,
+                    taskOutcome: task.outcome,
+                },
+            };
+        }
+        return null;
+    }
+    return {
+        ...node,
+        metadata: {
+            ...meta,
+            taskOutcome: readyTaskOutcome(),
+        },
+    };
+}
+
 export function canvasGenerationTaskNodes(nodes: CanvasNodeData[], targetNodeId: string, task: GenerationTask): CanvasNodeData[] {
     let changed = false;
     const mapped = nodes.map((node) => {
         const failed = task.status === "failed" || task.status === "cancelled";
         if (node.id !== targetNodeId && !(failed && node.metadata?.taskId === task.id)) return node;
+        if (!canCanvasNodeAcceptGenerationTask(node, task)) {
+            if (node.id === targetNodeId) {
+                const healed = healSettledTaskRunningOutcome(node, task);
+                if (healed) {
+                    changed = true;
+                    return healed;
+                }
+            }
+            return node;
+        }
         const outputIndex = node.metadata?.taskOutputIndex ?? 0;
         const output = task.outputs?.find((item) => item.outputIndex === outputIndex);
         const paused = task.status === "succeeded" && !output?.materializedAssetId && ([task.stage, output?.materializationErrorCode].some((code) => code === "delivery_paused" || code === "delivery_timed_out") || task.outcome?.phase === "retrievable");
@@ -140,12 +188,18 @@ export function canvasGenerationTaskNodes(nodes: CanvasNodeData[], targetNodeId:
         // 后端已经判死（outcome.phase=failed）时，前端不能再合成「继续取回」把它盖掉。
         const backendTerminalFailure = task.outcome?.phase === "failed";
         const retainRecovery = task.status === "succeeded" && !backendTerminalFailure && !hasCompletedContent && (targetUnavailable || existingOutcome?.phase === "retrievable" || CLIENT_DELIVERY_FAILURE_CODES.has(node.metadata?.generationErrorCode || ""));
+        const stoppedRecovery = task.status === "failed" && task.stage === "recovery_stopped";
         const failure = paused
             ? {
-                  taskOutcome: task.outcome ?? ({ phase: "retrievable", regenerate: "blocked", reason: "delivery_pending" } as const),
+                  taskOutcome: task.outcome ?? deliveryPendingTaskOutcome(),
                   generationErrorCode: "download_failed" as const,
                   errorDetails: task.stage === "delivery_timed_out" ? "取回结果已超时，可以继续取回" : "已停止取回，可以继续取回",
               }
+            : stoppedRecovery
+              ? {
+                    ...canvasTaskFailureMetadata(task, node.metadata),
+                    errorDetails: "已停止自动取回，可随时点击继续取回",
+                }
             : failed
               ? canvasTaskFailureMetadata(task, node.metadata)
               : undefined;
@@ -156,14 +210,14 @@ export function canvasGenerationTaskNodes(nodes: CanvasNodeData[], targetNodeId:
             ...(failure || (retainRecovery
                 ? {
                       taskOutcome: targetUnavailable
-                          ? ({ phase: "failed", regenerate: "blocked", reason: "result_target_unavailable" } as const)
-                          : ({ phase: "retrievable", regenerate: "blocked", reason: "delivery_pending" } as const),
+                          ? resultTargetUnavailableTaskOutcome()
+                          : deliveryPendingTaskOutcome(),
                       generationErrorCode: node.metadata?.generationErrorCode,
                       errorDetails: node.metadata?.errorDetails || (targetUnavailable ? explainGenerationError({ code: "result_target_unavailable" }).message : "生成结果已保留，请点击「继续取回」"),
                   }
                 : {
                       ...(hasCompletedContent && (!task.outcome || task.outcome.phase === "running" || task.outcome.phase === "fetching")
-                          ? { taskOutcome: { phase: "ready", regenerate: "allowed", reason: "result_ready" } as const }
+                          ? { taskOutcome: readyTaskOutcome() }
                           : {}),
                       errorDetails: backendTerminalFailure ? (task.error || "生成结果已不可取回") : undefined,
                       generationErrorCode: undefined,

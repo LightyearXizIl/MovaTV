@@ -5,17 +5,17 @@ import { useEffect, useState } from "react";
 import { CanvasImagePreview } from "@/components/canvas/canvas-image-preview";
 import { TaskDetailItem } from "./canvas-project-feedback";
 import { generationTaskShowsProgress, generationTaskStageLabel } from "@/lib/generation-task-display";
-import { canRecoverTaskOutcome, readTaskOutcome } from "@/lib/task-outcome";
+import { canRecoverTaskOutcome, readTaskOutcome, taskStopActionKind, taskStopActionLabel } from "@/lib/task-outcome";
 import { formatTaskLog, type GenerationTask, type TaskLog } from "@/services/api/task-center";
-import { CanvasNodeType, type CanvasNodeData } from "@/types/canvas";
-import { VideoPlayer } from "@/components/video-player";
-import { AppModal } from "@/components/ui/product/app-modal";
+import { CanvasNodeType, type CanvasImageHistoryItem, type CanvasNodeData, type CanvasNodeMetadata } from "@/types/canvas";
+import { CanvasVideoViewer } from "@/components/canvas/image-viewer/canvas-video-viewer";
+
 import { modelDisplayName, useEffectiveConfig } from "@/stores/use-config-store";
 import { resolveImageUrl } from "@/services/image-storage";
-import { resolveMediaUrl } from "@/services/file-storage";
-import { buildLibTVVideoSourceUrl } from "@/lib/canvas/libtv-import";
 
 type CanvasProjectStatusDialogsProps = {
+    projectId?: string;
+    readOnly?: boolean;
     theme: { node: { stroke: string; panel: string; muted: string; fill: string } };
     task: GenerationTask | null;
     taskLogs: TaskLog[];
@@ -27,14 +27,21 @@ type CanvasProjectStatusDialogsProps = {
     retrievingTaskId?: string | null;
     previewNode: CanvasNodeData | null;
     onClosePreview: () => void;
+    onSelectPrimaryImage?: (nodeId: string, item: CanvasImageHistoryItem) => Promise<boolean> | boolean | void;
+    onRemoveHistoryItem?: (nodeId: string, itemId: string, discoveredItems?: CanvasImageHistoryItem[]) => void;
+    onSyncDiscoveredHistory?: (nodeId: string, discoveredItems: CanvasImageHistoryItem[]) => void;
+    onApplyImageParameters?: (nodeId: string, patch: Partial<CanvasNodeMetadata>) => void;
+    onOpenNodeInfo?: (nodeId: string) => void;
     clearConfirmOpen: boolean;
     onCancelClear: () => void;
     onConfirmClear: () => void;
 };
 
-export function CanvasProjectStatusDialogs({ theme, task, taskLogs, taskLoading, taskError, previewNode, clearConfirmOpen, onCloseTask, onCancelTask, onRetrieveTask, retrievingTaskId, onClosePreview, onCancelClear, onConfirmClear }: CanvasProjectStatusDialogsProps) {
+export function CanvasProjectStatusDialogs({ projectId, readOnly, theme, task, taskLogs, taskLoading, taskError, previewNode, clearConfirmOpen, onCloseTask, onCancelTask, onRetrieveTask, retrievingTaskId, onClosePreview, onSelectPrimaryImage, onRemoveHistoryItem, onSyncDiscoveredHistory, onApplyImageParameters, onOpenNodeInfo, onCancelClear, onConfirmClear }: CanvasProjectStatusDialogsProps) {
     const config = useEffectiveConfig();
     const previewSource = useResolvedPreviewSource(previewNode);
+    const stopAction = task ? taskStopActionKind(task) : null;
+    const stopLabel = stopAction ? taskStopActionLabel(stopAction) : null;
     return (
         <>
             <Modal title="任务详情" open={Boolean(task)} footer={null} width="min(920px, calc(100vw - 32px))" onCancel={onCloseTask}>
@@ -67,10 +74,10 @@ export function CanvasProjectStatusDialogs({ theme, task, taskLogs, taskLoading,
                                 <Button loading={retrievingTaskId === task.id} onClick={() => onRetrieveTask(task)}>取回结果</Button>
                             </div>
                         ) : null}
-                        {onCancelTask && (task.status === "queued" || task.status === "running") ? (
+                        {onCancelTask && stopLabel ? (
                             <div className="flex justify-end">
-                                <Button danger icon={<XCircle className="size-4" />} onClick={() => onCancelTask(task)}>
-                                    取消任务
+                                <Button danger={stopAction === "cancel"} icon={<XCircle className="size-4" />} onClick={() => onCancelTask(task)}>
+                                    {stopLabel}
                                 </Button>
                             </div>
                         ) : null}
@@ -87,26 +94,23 @@ export function CanvasProjectStatusDialogs({ theme, task, taskLogs, taskLoading,
             </Modal>
 
 
-            <AppModal
-                title="视频预览"
-                open={Boolean(previewNode?.metadata?.content && previewNode.type === CanvasNodeType.Video)}
-                centered
-                onCancel={onClosePreview}
-                footer={null}
-                width="min(1200px, calc(100vw - 32px))"
-                flush
-                styles={{ body: { display: "flex", justifyContent: "center", alignItems: "center", maxHeight: "84vh", overflow: "hidden", background: "var(--workspace-canvas-deep)" } }}
-            >
-                {previewSource && previewNode?.type === CanvasNodeType.Video ? (
-                    <VideoPlayer src={previewSource} mimeType={previewNode.metadata?.mimeType} title={previewNode.title || "视频预览"} hasAudio={typeof previewNode.metadata?.hasAudio === "boolean" ? previewNode.metadata.hasAudio : undefined} className="max-h-[84vh] max-w-full bg-black" />
-                ) : null}
-            </AppModal>
+            {previewNode?.type === CanvasNodeType.Video ? (
+                <CanvasVideoViewer key={previewNode.id} node={previewNode} onClose={onClosePreview} onOpenNodeInfo={onOpenNodeInfo} />
+            ) : null}
 
-            {previewSource && previewNode?.type === CanvasNodeType.Image ? (
+            {previewNode?.type === CanvasNodeType.Image && (previewSource || previewNode.metadata?.imageHistory?.length) ? (
                 <CanvasImagePreview
                     src={previewSource}
                     alt={previewNode.title || "图片"}
+                    node={previewNode}
+                    projectId={projectId}
+                    readOnly={readOnly}
                     onClose={onClosePreview}
+                    onSelectPrimary={onSelectPrimaryImage}
+                    onRemoveHistoryItem={onRemoveHistoryItem}
+                    onSyncDiscoveredHistory={onSyncDiscoveredHistory}
+                    onApplyParameters={onApplyImageParameters}
+                    onOpenNodeInfo={onOpenNodeInfo}
                 />
             ) : null}
 
@@ -134,21 +138,18 @@ function useResolvedPreviewSource(node: CanvasNodeData | null) {
     const [source, setSource] = useState("");
     useEffect(() => {
         let cancelled = false;
-        if (!node || (node.type !== CanvasNodeType.Image && node.type !== CanvasNodeType.Video)) {
+        if (!node || node.type !== CanvasNodeType.Image) {
             setSource("");
             return;
         }
         const content = node.metadata?.content || "";
-        const fallback = node.type === CanvasNodeType.Image
-            ? node.metadata?.previewContent || content
-            : node.metadata?.importSource?.provider === "libtv" ? buildLibTVVideoSourceUrl(content) : content;
+        const fallback = node.metadata?.previewContent || content;
         if (!node.metadata?.storageKey) {
             setSource(fallback);
             return;
         }
         setSource("");
-        const resolve = node.type === CanvasNodeType.Image ? resolveImageUrl : resolveMediaUrl;
-        void resolve(node.metadata.storageKey, fallback, { cacheMiss: true })
+        void resolveImageUrl(node.metadata.storageKey, fallback, { cacheMiss: true })
             .then((resolved) => { if (!cancelled) setSource(resolved || fallback); })
             .catch(() => { if (!cancelled) setSource(fallback); });
         return () => { cancelled = true; };

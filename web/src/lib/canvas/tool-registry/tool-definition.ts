@@ -37,7 +37,6 @@ export type ToolbarHandlers = {
     onAddVideo: () => void;
     onAddAudio: () => void;
     onAddScript: () => void;
-    onAddFrame: () => void;
     onAddFolder: () => void;
     onAddDrawing: () => void;
     onAddWorkflow: () => void;
@@ -102,7 +101,10 @@ export type ToolbarHandlers = {
     onNodeTrimVideoSegments: (node: CanvasNodeData) => void;
     onNodeCropVideo: (node: CanvasNodeData) => void;
     onNodeDepthCapture: (node: CanvasNodeData) => void;
-    onNodeSubtitleErase: (node: CanvasNodeData) => void;
+    onNodeSubtitleErase: (node: CanvasNodeData, eraseType?: "subtitle" | "watermark" | "privacy") => void;
+    onNodeStemSeparation: (node: CanvasNodeData) => void;
+    onNodeVideoDubbing: (node: CanvasNodeData) => void;
+    onNodeVideoTranslation: (node: CanvasNodeData) => void;
     onNodeSubtitles: (node: CanvasNodeData) => void;
     onNodeTimeline: (node: CanvasNodeData) => void;
     onNodeReversePrompt: (node: CanvasNodeData) => void;
@@ -115,6 +117,8 @@ export type ToolbarHandlers = {
 export type ToolContext = {
     selectedCount: number;
     selectedNodeTypes: Set<CanvasNodeTypeId>;
+    selectedNodeIds?: string[];
+    selectedNodes?: CanvasNodeData[];
     selectedVideoCount: number;
     canvasTool: CanvasToolMode;
     workspaceMode: CanvasWorkspaceMode;
@@ -151,7 +155,6 @@ export type AddNodeMenuContext = {
         | "onAddVideo"
         | "onAddAudio"
         | "onAddScript"
-        | "onAddFrame"
         | "onAddFolder"
         | "onAddDrawing"
         | "onAddWorkflow"

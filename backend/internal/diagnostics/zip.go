@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"infinite-canvas/backend/internal/supporttrace"
 	"time"
 )
 
@@ -29,12 +30,23 @@ func buildZIP(brandName string, bundleID string, manifest manifest, collection *
 	if err := writeJSONL(archive, "backend/events.jsonl", collection.BackendEvents); err != nil {
 		return nil, err
 	}
-	for name, record := range map[string]any{"context/client-coverage.json": collection.ClientCoverage, "backend/event-coverage.json": collection.TraceCoverage} {
-		body, err := json.MarshalIndent(record, "", "  ")
-		if err != nil {
-			return nil, err
+	for _, entry := range []struct {
+		name   string
+		record any
+	}{
+		{name: "context/client-coverage.json", record: collection.ClientCoverage},
+		{name: "backend/event-coverage.json", record: collection.TraceCoverage},
+	} {
+		var body []byte
+		if entry.record == nil || isNilPointer(entry.record) {
+			body = []byte("{}")
+		} else {
+			body, err = json.MarshalIndent(entry.record, "", "  ")
+			if err != nil {
+				return nil, err
+			}
 		}
-		if err := writeZipFile(archive, name, append(body, byte(10))); err != nil {
+		if err := writeZipFile(archive, entry.name, append(body, byte(10))); err != nil {
 			return nil, err
 		}
 	}
@@ -73,7 +85,9 @@ func buildZIP(brandName string, bundleID string, manifest manifest, collection *
 	if err := writeZipFile(archive, "context/runtime.json", append(runtimeData, byte(10))); err != nil {
 		return nil, err
 	}
-	environmentData, err := json.MarshalIndent(collection.Environment, "", "  ")
+	exportedEnv := collection.Environment
+	exportedEnv.Catalog.Cases = nil
+	environmentData, err := json.MarshalIndent(exportedEnv, "", "  ")
 	if err != nil {
 		return nil, err
 	}
@@ -89,6 +103,24 @@ func buildZIP(brandName string, bundleID string, manifest manifest, collection *
 			return nil, err
 		}
 	}
+	if collection.NetworkAccount != nil {
+		netData, err := json.MarshalIndent(collection.NetworkAccount, "", "  ")
+		if err != nil {
+			return nil, err
+		}
+		if err := writeZipFile(archive, "context/network-and-account.json", append(netData, byte(10))); err != nil {
+			return nil, err
+		}
+	}
+	if collection.Ecosystem != nil {
+		ecoData, err := json.MarshalIndent(collection.Ecosystem, "", "  ")
+		if err != nil {
+			return nil, err
+		}
+		if err := writeZipFile(archive, "context/ecosystem.json", append(ecoData, byte(10))); err != nil {
+			return nil, err
+		}
+	}
 	if collection.UpdateLog != nil {
 		metadata, err := json.MarshalIndent(collection.UpdateLog, "", "  ")
 		if err != nil {
@@ -98,6 +130,20 @@ func buildZIP(brandName string, bundleID string, manifest manifest, collection *
 			return nil, err
 		}
 		if err := writeZipFile(archive, "desktop/update.log", []byte(collection.UpdateLog.Text)); err != nil {
+			return nil, err
+		}
+	}
+	if len(collection.BootEvents) > 0 {
+		if err := writeJSONL(archive, "desktop/boot.jsonl", collection.BootEvents); err != nil {
+			return nil, err
+		}
+	}
+	if len(collection.CrashpadReports) > 0 {
+		crashData, err := json.MarshalIndent(collection.CrashpadReports, "", "  ")
+		if err != nil {
+			return nil, err
+		}
+		if err := writeZipFile(archive, "desktop/crashpad-reports.json", append(crashData, byte(10))); err != nil {
 			return nil, err
 		}
 	}
@@ -127,4 +173,15 @@ func writeZipFile(archive *zip.Writer, name string, data []byte) error {
 	}
 	_, err = file.Write(data)
 	return err
+}
+
+func isNilPointer(value any) bool {
+	switch typed := value.(type) {
+	case *ClientCoverage:
+		return typed == nil
+	case *supporttrace.Coverage:
+		return typed == nil
+	default:
+		return false
+	}
 }

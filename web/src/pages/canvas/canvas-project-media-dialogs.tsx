@@ -1,9 +1,14 @@
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 
-import { CanvasNodeUpscaleDialog, type CanvasImageUpscaleParams } from "@/components/canvas/canvas-node-upscale-dialog";
+import type { CanvasImageUpscaleParams } from "@/components/canvas/canvas-node-upscale-dialog";
 import type { CanvasNodeData } from "@/types/canvas";
 import type { AiConfig } from "@/stores/use-config-store";
+import { ownedResourceStorageKey, renderableMediaUrl } from "@/services/api/resources";
 import { resolveImageUrl } from "@/services/image-storage";
+
+const CanvasNodeUpscaleDialog = lazy(() =>
+    import("@/components/canvas/canvas-node-upscale-dialog").then((module) => ({ default: module.CanvasNodeUpscaleDialog })),
+);
 
 type CanvasProjectMediaDialogsProps = {
     upscaleNode: CanvasNodeData | null;
@@ -22,35 +27,40 @@ export function CanvasProjectMediaDialogs({
 
     return (
         <>
-            {upscaleNode && upscaleImageUrl ? <CanvasNodeUpscaleDialog dataUrl={upscaleImageUrl} open onClose={onCloseUpscale} onConfirm={(params) => onUpscale(upscaleNode, params)} /> : null}
+            {upscaleNode && upscaleImageUrl ? (
+                <Suspense fallback={null}>
+                    <CanvasNodeUpscaleDialog dataUrl={upscaleImageUrl} open onClose={onCloseUpscale} onConfirm={(params) => onUpscale(upscaleNode, params)} />
+                </Suspense>
+            ) : null}
         </>
     );
 }
 
 function useResolvedCanvasImageUrl(node: CanvasNodeData | null) {
-    const storageKey = node?.metadata?.storageKey || "";
     const content = node?.metadata?.content || "";
+    const storageKey = ownedResourceStorageKey(node?.metadata?.storageKey, content);
+    const safeFallback = renderableMediaUrl(content);
     const [url, setUrl] = useState("");
 
     useEffect(() => {
         let active = true;
         setUrl("");
         if (!storageKey) {
-            setUrl(content);
+            setUrl(safeFallback);
             return () => {
                 active = false;
             };
         }
 
-        void resolveImageUrl(storageKey, content, { cacheMiss: true }).then((resolved) => {
-            if (active) setUrl(resolved || content);
+        void resolveImageUrl(storageKey, content, { cacheMiss: true, renderable: true }).then((resolved) => {
+            if (active) setUrl(resolved || safeFallback);
         }).catch(() => {
-            if (active) setUrl(content);
+            if (active) setUrl(safeFallback);
         });
         return () => {
             active = false;
         };
-    }, [content, storageKey]);
+    }, [content, safeFallback, storageKey]);
 
     return url;
 }

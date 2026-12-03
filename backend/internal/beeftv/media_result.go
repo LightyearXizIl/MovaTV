@@ -1,14 +1,21 @@
 package beeftv
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"time"
+
+	"infinite-canvas/backend/internal/outbound"
 )
 
 const historicalReceiptLimit = int64(64 << 20)
@@ -61,7 +68,134 @@ func (c *MediaClient) storageClient(tooMany string) *http.Client {
 	return &client
 }
 
-const storageRedirectLimit = 10
+const (
+	storageRedirectLimit         = 10
+	storageStreamHeaderTimeout   = 45 * time.Second
+	storageStreamIdleReadTimeout = 60 * time.Second
+)
+
+// downloadStorageToFile streams a /content download directly to a file on disk
+// using outbound's shared resumable/streaming primitives so 1-2 GiB tool results
+// never enter Go heap memory or hang indefinitely. When /content redirects to an
+// object-storage URL and destDir is provided, the storage hop runs through
+// outbound.DownloadResumableToFile for full Range resume; direct 200 responses
+// stream through outbound.StreamResponseToFile. The caller owns the returned
+// file path and must remove it when done.
+func (c *MediaClient) downloadStorageToFile(ctx context.Context, path, tooMany, destDir string, limit int64) (filePath, mimeType string, size int64, retErr error) {
+	contentPath := path
+	if !strings.HasSuffix(contentPath, "/content") {
+		contentPath += "/content"
+	}
+	reqCtx, stopHeader, reqCancel := outbound.WithHeaderTimeout(ctx, storageStreamHeaderTimeout)
+	defer reqCancel(nil)
+	defer stopHeader()
+	req, err := c.request(reqCtx, http.MethodGet, contentPath, nil)
+	if err != nil {
+		return "", "", 0, err
+	}
+	req.Header.Del(MediaProtocolHeader)
+
+	client := c.storageClient(tooMany)
+	client.Timeout = 0
+	if strings.TrimSpace(destDir) != "" {
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
+	startedAt := time.Now()
+	var resp *http.Response
+	var errSnippet []byte
+	observe := true
+	defer func() {
+		if observe && c.Observe != nil {
+			c.Observe(req, resp, errSnippet, startedAt, retErr)
+		}
+	}()
+
+	resp, err = client.Do(req)
+	stopHeader()
+	if err != nil {
+		if cause := context.Cause(reqCtx); cause != nil && ctx.Err() == nil {
+			err = cause
+		}
+		return "", "", 0, err
+	}
+	closed := false
+	closeResp := func() {
+		if !closed {
+			closed = true
+			_ = resp.Body.Close()
+		}
+	}
+	defer closeResp()
+
+	if strings.TrimSpace(destDir) != "" && isRedirectStatus(resp.StatusCode) {
+		if loc := strings.TrimSpace(resp.Header.Get("Location")); loc != "" {
+			if resolved, parseErr := req.URL.Parse(loc); parseErr == nil {
+				// Release the 3xx control-plane connection immediately before
+				// starting a potentially multi-minute 1-2 GiB storage download.
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+				closeResp()
+				targetURL := resolved.String()
+				if valErr := c.validURLContext(ctx, targetURL); valErr != nil {
+					observe = false
+					return "", "", 0, valErr
+				}
+				return c.downloadStorageRedirectResumable(ctx, contentPath, targetURL, tooMany, destDir, limit)
+			}
+		}
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		errSnippet, _ = io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		var envelope struct {
+			Error MediaTaskError `json:"error"`
+		}
+		_ = json.Unmarshal(errSnippet, &envelope)
+		if envelope.Error.Message == "" {
+			envelope.Error.Message = fmt.Sprintf("媒体服务请求未能确认（HTTP %d）", resp.StatusCode)
+		}
+		return "", "", 0, &MediaHTTPError{StatusCode: resp.StatusCode, TaskError: envelope.Error, Body: string(errSnippet), RequestID: resp.Header.Get("X-Request-Id")}
+	}
+	res, err := outbound.StreamResponseToFile(ctx, resp, outbound.StreamFileOptions{
+		Dir:         destDir,
+		MaxBytes:    outbound.ExclusiveByteLimit(limit),
+		IdleTimeout: storageStreamIdleReadTimeout,
+		Cancel:      func() { reqCancel(context.DeadlineExceeded) },
+	})
+	if err != nil {
+		if errors.Is(err, outbound.ErrResourceTooLarge) {
+			err = errors.New("媒体服务控制响应过大")
+		}
+		return "", "", 0, err
+	}
+	return res.Path, res.MimeType, res.Size, nil
+}
+
+func (c *MediaClient) downloadStorageRedirectResumable(ctx context.Context, contentPath, targetURL, tooMany, destDir string, limit int64) (string, string, int64, error) {
+	sum := sha256.Sum256([]byte(contentPath))
+	storageHopClient := c.storageClient(tooMany)
+	storageHopClient.Timeout = 0
+	if limit <= 0 {
+		limit = 2 << 30
+	}
+	res, err := outbound.DownloadResumableToFile(c.networkContext(ctx), targetURL, outbound.ResumableOptions{
+		PartialPath:   filepath.Join(destDir, "beeftv-content-"+hex.EncodeToString(sum[:8])+".part"),
+		MaxBytes:      outbound.ExclusiveByteLimit(limit),
+		Attempts:      2,
+		HeaderTimeout: storageStreamHeaderTimeout,
+		IdleTimeout:   storageStreamIdleReadTimeout,
+		OpenResponse:  storageHopClient.Do,
+	})
+	if err != nil {
+		if errors.Is(err, outbound.ErrResourceTooLarge) {
+			err = errors.New("媒体服务控制响应过大")
+		}
+		return "", "", 0, err
+	}
+	return res.Path, res.MimeType, res.Size, nil
+}
+
+func isRedirectStatus(code int) bool {
+	return code == http.StatusMovedPermanently || code == http.StatusFound || code == http.StatusSeeOther || code == http.StatusTemporaryRedirect || code == http.StatusPermanentRedirect
+}
 
 func (c *MediaClient) Result(ctx context.Context, task MediaTask, legacy bool) (map[string]any, error) {
 	if task.MediaType != "image" {
@@ -123,8 +257,11 @@ func (c *MediaClient) Result(ctx context.Context, task MediaTask, legacy bool) (
 				return nil, errors.New("历史图片结果编码无效")
 			}
 			mime := strings.TrimSpace(strings.Split(http.DetectContentType(data), ";")[0])
+			if isSVGImageBytes(data) {
+				mime = "image/svg+xml"
+			}
 			switch mime {
-			case "image/png", "image/jpeg", "image/webp", "image/gif":
+			case "image/png", "image/jpeg", "image/webp", "image/gif", "image/svg+xml":
 			default:
 				return nil, errors.New("历史图片结果不是可识别的图片")
 			}
@@ -165,11 +302,84 @@ func (c *MediaClient) Result(ctx context.Context, task MediaTask, legacy bool) (
 	return result, nil
 }
 
-// Videos, speech and upscale return one owned storage URL. Local delivery owns
-// downloading it; control-plane queries never proxy the media bytes.
+// Videos, speech and upscale return owned storage URLs (including multi-stem
+// audio outputs and translated video + companion dubbed audio). Local delivery
+// owns downloading them; control-plane queries never proxy the media bytes.
 func (c *MediaClient) singleMediaResult(ctx context.Context, task MediaTask) (map[string]any, error) {
+	if task.TaskID != "" {
+		c.LastTaskID = task.TaskID
+	}
 	if task.MediaType != "video" && task.MediaType != "audio" && task.MediaType != "upscale" {
 		return nil, errors.New("媒体任务类型不受支持")
+	}
+	if len(task.Outputs) == 0 {
+		return nil, errors.New("媒体任务未返回可保存的结果")
+	}
+	buildItem := func(output MediaOutput) (map[string]any, error) {
+		if err := c.validURLContext(ctx, output.URL); err != nil {
+			return nil, err
+		}
+		item := map[string]any{"url": output.URL}
+		for key, value := range output.Metadata {
+			if key != "url" && key != "dataUrl" && key != "resourceId" && key != "storageKey" {
+				item[key] = value
+			}
+		}
+		resolvedMime := strings.TrimSpace(output.Mime)
+		if resolvedMime == "" {
+			for _, key := range []string{"mimeType", "mime_type", "mime", "content_type"} {
+				if raw, ok := output.Metadata[key].(string); ok && strings.TrimSpace(raw) != "" {
+					resolvedMime = strings.TrimSpace(raw)
+					break
+				}
+			}
+		}
+		if resolvedMime != "" {
+			item["mimeType"] = resolvedMime
+		}
+		return item, nil
+	}
+	attachMetaAndUsage := func(result map[string]any) (map[string]any, error) {
+		if len(task.Metadata) > 0 {
+			result["metadata"] = task.Metadata
+		}
+		if len(task.Usage) > 0 && string(task.Usage) != "null" {
+			var usage any
+			if err := json.Unmarshal(task.Usage, &usage); err != nil {
+				return nil, err
+			}
+			result["usage"] = usage
+		}
+		return result, nil
+	}
+	// Multi-stem audio (e.g. stem-separation) returns >=1 audio outputs with stem metadata.
+	if task.MediaType == "audio" && (len(task.Outputs) > 1 || (len(task.Outputs) == 1 && task.Outputs[0].Metadata["stem_type"] != nil)) {
+		items := make([]map[string]any, 0, len(task.Outputs))
+		for _, output := range task.Outputs {
+			if output.Kind != "audio" {
+				return nil, errors.New("媒体结果类型不匹配")
+			}
+			item, err := buildItem(output)
+			if err != nil {
+				return nil, err
+			}
+			items = append(items, item)
+		}
+		result := map[string]any{"mode": "audio", "audio": items[0], "audios": items}
+		return attachMetaAndUsage(result)
+	}
+	// Video translation returns primary video plus optional companion dubbed audio.
+	if task.MediaType == "video" && len(task.Outputs) == 2 && task.Outputs[0].Kind == "video" && task.Outputs[1].Kind == "audio" {
+		videoItem, err := buildItem(task.Outputs[0])
+		if err != nil {
+			return nil, err
+		}
+		audioItem, err := buildItem(task.Outputs[1])
+		if err != nil {
+			return nil, err
+		}
+		result := map[string]any{"mode": "video", "video": videoItem, "audio": audioItem}
+		return attachMetaAndUsage(result)
 	}
 	if len(task.Outputs) != 1 {
 		return nil, errors.New("媒体任务未返回唯一可保存的结果")
@@ -185,14 +395,9 @@ func (c *MediaClient) singleMediaResult(ctx context.Context, task MediaTask) (ma
 	} else if output.Kind != task.MediaType {
 		return nil, errors.New("媒体结果类型不匹配")
 	}
-	if err := c.validURLContext(ctx, output.URL); err != nil {
+	item, err := buildItem(output)
+	if err != nil {
 		return nil, err
-	}
-	item := map[string]any{"url": output.URL}
-	for key, value := range output.Metadata {
-		if key != "url" && key != "dataUrl" && key != "resourceId" && key != "storageKey" {
-			item[key] = value
-		}
 	}
 	result := map[string]any{"mode": output.Kind}
 	if output.Kind == "image" {
@@ -200,15 +405,22 @@ func (c *MediaClient) singleMediaResult(ctx context.Context, task MediaTask) (ma
 	} else {
 		result[output.Kind] = item
 	}
-	if len(task.Metadata) > 0 {
-		result["metadata"] = task.Metadata
+	return attachMetaAndUsage(result)
+}
+
+func isSVGImageBytes(data []byte) bool {
+	trimmed := bytes.TrimSpace(bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF}))
+	if len(trimmed) < 4 {
+		return false
 	}
-	if len(task.Usage) > 0 && string(task.Usage) != "null" {
-		var usage any
-		if err := json.Unmarshal(task.Usage, &usage); err != nil {
-			return nil, err
-		}
-		result["usage"] = usage
+	headLen := len(trimmed)
+	if headLen > 1024 {
+		headLen = 1024
 	}
-	return result, nil
+	head := strings.ToLower(string(trimmed[:headLen]))
+	if strings.Contains(head, "<!doctype html") || strings.Contains(head, "<html") {
+		return false
+	}
+	return strings.HasPrefix(head, "<svg") ||
+		((strings.HasPrefix(head, "<?xml") || strings.HasPrefix(head, "<!doctype svg") || strings.HasPrefix(head, "<!--")) && strings.Contains(head, "<svg"))
 }

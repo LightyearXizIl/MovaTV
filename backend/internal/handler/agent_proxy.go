@@ -1,42 +1,68 @@
 package handler
 
 import (
-	"bufio"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
-	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 
 	"infinite-canvas/backend/internal/agentops"
 	"infinite-canvas/backend/internal/app"
 	"infinite-canvas/backend/internal/assistantruntime"
-	"infinite-canvas/backend/internal/assistantturns"
 	"infinite-canvas/backend/internal/operations"
 	"infinite-canvas/backend/internal/skills"
 	httptransport "infinite-canvas/backend/internal/transport/http"
 )
 
+type agentProxyService interface {
+	workspaceOwners
+	ownerCredentialDirs
+	assistantSettingsService
+	assistantOutputsService
+	assistantRuntimeRouteService
+	assistantContinuationService
+	assistantContinuationIntentService
+	assistantSkillScriptService
+	assistantReferenceService
+	ConfirmAssistantProduction(userID, turnID string, input app.AssistantProductionConfirmation) (any, error)
+	ListGenerationOrders(userID, canvasID string) ([]operations.GenerationOrder, error)
+	ApproveGenerationOrder(userID, proposalID, approvedBy string) (any, error)
+	ValidateAssistantAttachments(userID, canvasID string, items []app.AssistantAttachment) error
+	ValidateAgentSkills(userID string, pins []skills.Pin) ([]skills.Pin, error)
+}
+
 // agentProxyMaxBody 限制转发体积；解析失败或超限都按真实失败返回。
 const agentProxyMaxBody = 64 << 10
+
+// agentProductionConfirmMaxBody 放宽整片制作确认请求体上限，支持任意大批量生成方案。
+const agentProductionConfirmMaxBody = 8 << 20
 
 // hostStartGrace 是宿主从拉起到健康的宽限期：这段时间里状态是「正在启动」而不是「不可达」。
 const hostStartGrace = 20 * time.Second
 
 // agentHostClient 不跟随重定向：避免宿主凭据被转发到其他地址。
-func agentHostClient(timeout time.Duration) *http.Client {
-	return &http.Client{Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
-	}}
+func agentHostClient(host *assistantruntime.Host, timeout time.Duration) *http.Client {
+	return host.HTTPClient(timeout)
+}
+
+// assistantHostOpsURL 用请求自身的 Host 推导操作层基址：桌面形态监听随机端口，猜端口会指向别处。
+func assistantHostOpsURL(c *gin.Context) string {
+	return "http://" + c.Request.Host + "/api"
+}
+
+func assistantLaunchToken(c *gin.Context) string {
+	return strings.TrimSpace(c.GetHeader(httptransport.LaunchTokenHeader))
 }
 
 // assistantChatHeaderTimeout 只限制等宿主开始回应的时间：此前宿主要读取附件并确认回合归属。
@@ -44,19 +70,11 @@ const assistantChatHeaderTimeout = 10 * time.Minute
 
 // assistantChatClient 不设整体超时：http.Client.Timeout 也会截断响应体，而 NDJSON 流要持续到
 // 官方回合结束（含模型自动重试与退避）。浏览器离开不取消上游，宿主进程结束时连接随之关闭。
-func assistantChatClient(headerTimeout time.Duration) *http.Client {
-	client := agentHostClient(0)
-	client.Transport = http.DefaultTransport
-	if transport, ok := http.DefaultTransport.(*http.Transport); ok {
-		clone := transport.Clone()
-		clone.ResponseHeaderTimeout = headerTimeout
-		client.Transport = clone
-	}
-	// 自定义 RoundTripper 可能承担审计或测试拦截，保留其行为与超时策略。
-	return client
+func assistantChatClient(host *assistantruntime.Host, headerTimeout time.Duration) *http.Client {
+	return host.StreamHTTPClient(headerTimeout)
 }
 
-// newTurnID 是一轮对话的稳定标识：按轮撤销与历史都用它对齐。
+// newTurnID 是一轮对话的稳定标识：按轮撤销与历史都以此为准。
 func newTurnID() string {
 	buf := make([]byte, 12)
 	if _, err := rand.Read(buf); err != nil {
@@ -65,11 +83,39 @@ func newTurnID() string {
 	return hex.EncodeToString(buf)
 }
 
+// assistantSessionIDPattern 覆盖 durable:<uuid> 与旧会话标识；归属由宿主按画布目录核对。
+var assistantSessionIDPattern = regexp.MustCompile(`^[A-Za-z0-9_:-]{1,128}$`)
+
+// readAssistantBody 读取并解析小型 JSON 请求体，返回原文与解析结果（原文用于原样转给宿主）。
+func readAssistantBody[T any](c *gin.Context, shape T) ([]byte, T, bool) {
+	return readAssistantBodyLimit(c, shape, agentProxyMaxBody)
+}
+
+func readAssistantBodyLimit[T any](c *gin.Context, shape T, maxBytes int64) ([]byte, T, bool) {
+	body, err := io.ReadAll(io.LimitReader(c.Request.Body, maxBytes+1))
+	if err != nil {
+		fail(c, http.StatusBadRequest, app.BadAuthRequest("请求体读取失败"))
+		return nil, shape, false
+	}
+	if int64(len(body)) > maxBytes {
+		fail(c, http.StatusRequestEntityTooLarge, app.BadAuthRequest("请求体超过限制"))
+		return nil, shape, false
+	}
+	if len(strings.TrimSpace(string(body))) == 0 {
+		body = []byte("{}")
+	}
+	if err := json.Unmarshal(body, &shape); err != nil {
+		fail(c, http.StatusBadRequest, app.BadAuthRequest("请求体不是合法 JSON"))
+		return nil, shape, false
+	}
+	return body, shape, true
+}
+
 // RegisterAgentProxyRoutes 让浏览器通过同源后端使用内置创作助手：
 // 页面只发业务消息，宿主凭据由后端注入；宿主不可用时返回明确状态而不是空回复。
-func RegisterAgentProxyRoutes(r gin.IRouter, svc *app.Service, clients *agentops.ClientRegistry, ui *uiSessionStore, host *assistantruntime.Host) {
-	client := assistantChatClient(assistantChatHeaderTimeout)
-	registerAssistantRuntimeRoutes(r, svc)
+func RegisterAgentProxyRoutes(r gin.IRouter, svc agentProxyService, clients *agentops.ClientRegistry, ui *uiSessionStore, host *assistantruntime.Host) {
+	client := assistantChatClient(host, assistantChatHeaderTimeout)
+	registerAssistantRuntimeRoutes(r, svc, host)
 
 	guard := func(c *gin.Context, requireWrite bool) bool {
 		// 与 /agent-ops 完全相同的来源校验：Host/RemoteAddr/Origin 都必须是本机且同源。
@@ -83,7 +129,7 @@ func RegisterAgentProxyRoutes(r gin.IRouter, svc *app.Service, clients *agentops
 			return false
 		}
 		c.Set("agentUserId", user.ID)
-		// 身份层：必须是内置 UI 会话或已登记客户端；CSRF 层只是附加约束。
+		// 身份校验：必须是内置 UI 会话或已登记客户端；CSRF 只是附加约束。
 		readOnly, identity, authed, reason := resolveAgentCapability(c, svc, clients, ui, user.ID)
 		if !authed {
 			c.JSON(http.StatusForbidden, gin.H{"code": http.StatusForbidden, "reason": "unauthenticated", "msg": reason})
@@ -100,10 +146,11 @@ func RegisterAgentProxyRoutes(r gin.IRouter, svc *app.Service, clients *agentops
 
 	// 助手行为设置改变脚本确认方式，写入必须与助手入口共用同一套身份与只读校验。
 	RegisterAssistantSettingsRoutes(r, svc, guard)
+	// 内置助手直连的外部 MCP 服务配置（经 @earendil-works/pi-mcp 接入）。
+	RegisterAssistantMCPRoutes(r, svc, host, guard)
 
-	// hostOpsURL 用请求自身的 Host 推导操作层基址：桌面形态监听随机端口，猜端口会指向别处。
-	hostOpsURL := func(c *gin.Context) string { return "http://" + c.Request.Host + "/api" }
-	launchToken := func(c *gin.Context) string { return strings.TrimSpace(c.GetHeader(httptransport.LaunchTokenHeader)) }
+	hostOpsURL := assistantHostOpsURL
+	launchToken := assistantLaunchToken
 
 	unavailable := func(c *gin.Context, reason string) {
 		ok(c, gin.H{"available": false, "reason": reason})
@@ -120,15 +167,25 @@ func RegisterAgentProxyRoutes(r gin.IRouter, svc *app.Service, clients *agentops
 			return
 		}
 		modelInfo := gin.H{"id": provider.Model, "channelId": provider.ChannelID, "channelName": provider.ChannelName}
-		health := host.Probe(c.Request.Context())
 		state := host.State()
+		if state.Starting {
+			ok(c, gin.H{"available": false, "reason": "host_starting", "model": modelInfo})
+			return
+		}
+		health := host.Probe(c.Request.Context())
+		state = host.State()
 		if health.OK {
-			if state.Fingerprint != "" && state.Fingerprint != provider.Fingerprint() {
+			providerChanged := state.Fingerprint != "" && state.Fingerprint != provider.Fingerprint()
+			if providerChanged || host.NeedsRestart(provider) {
 				if health.Busy {
-					ok(c, gin.H{"available": false, "reason": "host_busy", "model": gin.H{"id": health.Model}})
+					if providerChanged {
+						ok(c, gin.H{"available": false, "reason": "host_busy", "model": gin.H{"id": health.Model}})
+						return
+					}
+					ok(c, gin.H{"available": true, "model": modelInfo})
 					return
 				}
-				if err := host.Restart(provider, hostOpsURL(c), launchToken(c)); err != nil {
+				if err := host.RestartAsync(provider, hostOpsURL(c), launchToken(c)); err != nil {
 					unavailable(c, "host_start_failed")
 					return
 				}
@@ -136,6 +193,10 @@ func RegisterAgentProxyRoutes(r gin.IRouter, svc *app.Service, clients *agentops
 				return
 			}
 			ok(c, gin.H{"available": true, "model": modelInfo})
+			return
+		}
+		if state.Starting {
+			ok(c, gin.H{"available": false, "reason": "host_starting", "model": modelInfo})
 			return
 		}
 		if state.Running {
@@ -148,7 +209,7 @@ func RegisterAgentProxyRoutes(r gin.IRouter, svc *app.Service, clients *agentops
 			ok(c, gin.H{"available": false, "reason": "host_unreachable", "model": modelInfo})
 			return
 		}
-		launched, err := host.Ensure(provider, hostOpsURL(c), launchToken(c), true)
+		launched, err := host.EnsureAsync(provider, hostOpsURL(c), launchToken(c))
 		if err != nil {
 			ok(c, gin.H{"available": false, "reason": "host_start_failed", "model": modelInfo})
 			return
@@ -190,8 +251,8 @@ func RegisterAgentProxyRoutes(r gin.IRouter, svc *app.Service, clients *agentops
 		ok(c, gin.H{"restarted": true})
 	})
 
-	// hostJSON 把一次 JSON 请求转给宿主并原样回传业务结果；宿主凭据只在这里注入。
-	hostJSON := func(c *gin.Context, method, path string, body []byte) {
+	// hostJSONWithTimeout 把一次 JSON 请求转给宿主并原样回传业务结果；宿主凭据只在这里注入。
+	hostJSONWithTimeout := func(c *gin.Context, method, path string, body []byte, timeout time.Duration) {
 		if host == nil {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"code": http.StatusServiceUnavailable, "reason": "host_unreachable",
 				"msg": "内置创作助手宿主未运行"})
@@ -208,8 +269,14 @@ func RegisterAgentProxyRoutes(r gin.IRouter, svc *app.Service, clients *agentops
 			return
 		}
 		upstream.Header.Set("Content-Type", "application/json")
-		resp, err := agentHostClient(30 * time.Second).Do(upstream)
+		resp, err := agentHostClient(host, timeout).Do(upstream)
 		if err != nil {
+			var netErr net.Error
+			if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+				c.JSON(http.StatusGatewayTimeout, gin.H{"code": http.StatusGatewayTimeout, "reason": "host_timeout",
+					"msg": "内置创作助手处理超时"})
+				return
+			}
 			c.JSON(http.StatusServiceUnavailable, gin.H{"code": http.StatusServiceUnavailable, "reason": "host_unreachable",
 				"msg": "内置创作助手宿主未运行"})
 			return
@@ -277,12 +344,31 @@ func RegisterAgentProxyRoutes(r gin.IRouter, svc *app.Service, clients *agentops
 					}
 					labelAssistantSkills(active, pins, installed)
 				}
+				historyCanvasID := strings.TrimSpace(c.Query("canvasId"))
+				historySessionID, _ := history["sessionId"].(string)
+				if historySessionID == "" {
+					historySessionID = strings.TrimSpace(c.Query("sessionId"))
+				}
+				if db := svc.Database(); db != nil && historyCanvasID != "" {
+					if mandate, mErr := operations.FindActiveMandateInTx(db, c.GetString("agentUserId"), historyCanvasID, historySessionID, time.Now().UTC()); mErr == nil && mandate != nil {
+						history["activeMandate"] = operations.ProjectProductionMandate(*mandate)
+					}
+					if approvals, aErr := operations.ListPendingToolApprovalsInTx(db, c.GetString("agentUserId"), historyCanvasID, historySessionID); aErr == nil && len(approvals) > 0 {
+						history["pendingApprovals"] = approvals
+						if active, ok := history["active"].(map[string]any); ok {
+							active["pendingApprovals"] = approvals
+						}
+					}
+				}
 			}
 		}
 		ok(c, decoded)
 	}
+	hostJSON := func(c *gin.Context, method, path string, body []byte) {
+		hostJSONWithTimeout(c, method, path, body, 30*time.Second)
+	}
 
-	// requireOwnedCanvas 先验证 scope：只能操作当前用户确实拥有的画布，再转发给宿主。
+	// requireOwnedCanvas 先验证范围：只能操作当前用户确实拥有的画布，再转发给宿主。
 	requireOwnedCanvas := func(c *gin.Context, canvasID string) (json.RawMessage, bool) {
 		if strings.TrimSpace(canvasID) == "" {
 			fail(c, http.StatusBadRequest, app.BadAuthRequest("canvasId 必填"))
@@ -299,6 +385,7 @@ func RegisterAgentProxyRoutes(r gin.IRouter, svc *app.Service, clients *agentops
 	registerAssistantSkillContextRoutes(r, svc, guard, hostJSON)
 	registerAssistantContinuationRoutes(r, svc, guard)
 	registerAssistantSkillScriptRoutes(r, svc, host, guard, requireOwnedCanvas)
+	registerAssistantMandateRoutes(r, svc, host, guard, requireOwnedCanvas)
 	r.GET("/assistant/sessions", func(c *gin.Context) {
 		if !guard(c, false) {
 			return
@@ -349,6 +436,31 @@ func RegisterAgentProxyRoutes(r gin.IRouter, svc *app.Service, clients *agentops
 		hostJSON(c, http.MethodPost, "/sessions/activate", body)
 	})
 
+	r.POST("/assistant/sessions/fork", func(c *gin.Context) {
+		if !guard(c, true) {
+			return
+		}
+		body, payload, valid := readAssistantBody(c, struct {
+			CanvasID  string `json:"canvasId"`
+			SessionID string `json:"sessionId"`
+			TurnID    string `json:"turnId"`
+		}{})
+		if !valid {
+			return
+		}
+		if _, allowed := requireOwnedCanvas(c, payload.CanvasID); !allowed {
+			return
+		}
+		if !assistantSessionIDPattern.MatchString(strings.TrimSpace(payload.SessionID)) || strings.TrimSpace(payload.TurnID) == "" {
+			fail(c, http.StatusBadRequest, app.BadAuthRequest("请指定要分叉的会话和轮次"))
+			return
+		}
+		if !stopAssistantContinuationsForIntent(c, svc, host, payload.CanvasID, "") {
+			return
+		}
+		hostJSON(c, http.MethodPost, "/sessions/fork", body)
+	})
+
 	r.DELETE("/assistant/sessions/:sessionId", func(c *gin.Context) {
 		if !guard(c, true) {
 			return
@@ -376,8 +488,111 @@ func RegisterAgentProxyRoutes(r gin.IRouter, svc *app.Service, clients *agentops
 		}
 		_ = operations.RevokeSessionScriptAllows(svc.Database(), c.GetString("agentUserId"), canvasID, sessionID)
 		svc.SkillsDomain().CancelScriptRuns(canvasID, sessionID, "")
+		if host != nil && host.TaskWaits() != nil {
+			host.TaskWaits().Cancel(canvasID, sessionID, 0)
+		}
 		body, _ := json.Marshal(map[string]string{"canvasId": canvasID, "sessionId": sessionID})
 		hostJSON(c, http.MethodDelete, "/sessions", body)
+	})
+
+	r.GET("/assistant/active-summary", func(c *gin.Context) {
+		if !guard(c, false) {
+			return
+		}
+		userID := c.GetString("agentUserId")
+		type activeSessionSummary struct {
+			CanvasID             string         `json:"canvasId"`
+			SessionID            string         `json:"sessionId,omitempty"`
+			TurnID               string         `json:"turnId,omitempty"`
+			Busy                 bool           `json:"busy"`
+			Phase                string         `json:"phase"`
+			Lifecycle            map[string]any `json:"lifecycle,omitempty"`
+			ParkedCount          int            `json:"parkedCount,omitempty"`
+			PendingApprovalCount int            `json:"pendingApprovalCount,omitempty"`
+		}
+		sessions := make([]activeSessionSummary, 0)
+		approvals := make([]operations.ToolApprovalRecord, 0)
+		canvasSvc := svc.CanvasService()
+		if canvasSvc == nil {
+			ok(c, gin.H{
+				"sessions":         sessions,
+				"pendingApprovals": approvals,
+			})
+			return
+		}
+		ownedCache := map[string]bool{}
+		isOwnedCanvas := func(cid string) bool {
+			if allowed, seen := ownedCache[cid]; seen {
+				return allowed
+			}
+			_, ownErr := canvasSvc.UserCanvasProject(userID, cid)
+			owned := ownErr == nil
+			ownedCache[cid] = owned
+			return owned
+		}
+		byCanvas := map[string]int{}
+		hostReachable := true
+		if host != nil && host.State().Running {
+			hostReachable = false
+			if upstream, err := host.NewChildRequest(c.Request.Context(), http.MethodGet, "/active-summary", nil); err == nil {
+				if resp, err := agentHostClient(host, 2*time.Second).Do(upstream); err == nil {
+					defer resp.Body.Close()
+					if resp.StatusCode/100 == 2 {
+						var decoded struct {
+							Sessions []activeSessionSummary `json:"sessions"`
+						}
+						if payload, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20)); readErr == nil && json.Unmarshal(payload, &decoded) == nil {
+							hostReachable = true
+							for _, item := range decoded.Sessions {
+								cid := strings.TrimSpace(item.CanvasID)
+								if cid == "" || !item.Busy || !isOwnedCanvas(cid) {
+									continue
+								}
+								item.CanvasID = cid
+								byCanvas[cid] = len(sessions)
+								sessions = append(sessions, item)
+							}
+						}
+					}
+				}
+			}
+		}
+		if db := svc.Database(); db != nil {
+			if list, err := operations.ListPendingToolApprovalsInTx(db, userID, "", ""); err == nil && len(list) > 0 {
+				counts := map[string]int{}
+				for _, ap := range list {
+					cid := strings.TrimSpace(ap.CanvasID)
+					if cid != "" && !isOwnedCanvas(cid) {
+						continue
+					}
+					approvals = append(approvals, ap)
+					if cid == "" {
+						continue
+					}
+					counts[cid]++
+					if idx, exists := byCanvas[cid]; exists {
+						sessions[idx].PendingApprovalCount = counts[cid]
+						sessions[idx].Phase = "approval"
+						sessions[idx].Busy = true
+					} else {
+						byCanvas[cid] = len(sessions)
+						sessions = append(sessions, activeSessionSummary{
+							CanvasID:             cid,
+							SessionID:            ap.SessionID,
+							TurnID:               ap.TurnID,
+							Busy:                 true,
+							Phase:                "approval",
+							PendingApprovalCount: counts[cid],
+						})
+					}
+				}
+			}
+		}
+		ok(c, gin.H{
+			"sessions":         sessions,
+			"pendingApprovals": approvals,
+			"hostReachable":    hostReachable,
+		})
 	})
 
 	r.GET("/assistant/history", func(c *gin.Context) {
@@ -395,557 +610,60 @@ func RegisterAgentProxyRoutes(r gin.IRouter, svc *app.Service, clients *agentops
 		hostJSON(c, http.MethodGet, query, nil)
 	})
 
-	r.POST("/assistant/turns/:turnId/undo", func(c *gin.Context) {
-		if !guard(c, true) {
-			return
-		}
-		_, payload, valid := readAssistantBody(c, struct {
-			CanvasID string `json:"canvasId"`
-		}{})
-		if !valid {
-			return
-		}
-		if _, allowed := requireOwnedCanvas(c, payload.CanvasID); !allowed {
-			return
-		}
-		revision, err := svc.AssistantTurns().Undo(c.GetString("agentUserId"), payload.CanvasID, c.Param("turnId"))
-		if err != nil {
-			var turnErr *app.AssistantTurnError
-			if errors.As(err, &turnErr) {
-				status := http.StatusConflict
-				if turnErr.Reason == app.AssistantTurnReasonNotFound {
-					status = http.StatusNotFound
-				}
-				c.JSON(status, gin.H{"code": status, "reason": turnErr.Reason, "msg": turnErr.Error()})
-				return
-			}
-			failService(c, err)
-			return
-		}
-		svc.SkillsDomain().CancelScriptRuns(payload.CanvasID, "", c.Param("turnId"))
-		ok(c, gin.H{"revision": revision})
-	})
-
-	// 生成建议在画布既有生成链路执行；开始前先由这里确认所属的一轮还有效，
-	// 已撤销的一轮不能再开始付费生成。
-	r.POST("/assistant/turns/:turnId/proposals/:proposalId/run", func(c *gin.Context) {
-		if !guard(c, true) {
-			return
-		}
-		_, payload, valid := readAssistantBody(c, struct {
-			CanvasID string `json:"canvasId"`
-		}{})
-		if !valid {
-			return
-		}
-		if !assistantProposalIDPattern.MatchString(c.Param("proposalId")) {
-			fail(c, http.StatusBadRequest, app.BadAuthRequest("生成建议标识无效"))
-			return
-		}
-		if _, allowed := requireOwnedCanvas(c, payload.CanvasID); !allowed {
-			return
-		}
-		if err := svc.AssistantTurns().CheckProposalRunnable(c.GetString("agentUserId"), payload.CanvasID, c.Param("turnId")); err != nil {
-			var turnErr *app.AssistantTurnError
-			if errors.As(err, &turnErr) {
-				status := http.StatusConflict
-				if turnErr.Reason == app.AssistantTurnReasonNotFound {
-					status = http.StatusNotFound
-				}
-				c.JSON(status, gin.H{"code": status, "reason": turnErr.Reason, "msg": turnErr.Error()})
-				return
-			}
-			failService(c, err)
-			return
-		}
-		ok(c, gin.H{"runnable": true})
-	})
-
-	r.POST("/assistant/turns/:turnId/proposals/:proposalId/production", func(c *gin.Context) {
-		if strings.TrimSpace(c.GetHeader("X-Beeftv-Client")) != "" || isAssistantHostRequest(c, svc) {
-			c.JSON(http.StatusForbidden, gin.H{
-				"code":   http.StatusForbidden,
-				"reason": "agent_token_cannot_approve",
-				"msg":    "Agent 自身的凭据不能批准生成单，请使用工作区 owner 凭据或在 BeefTV 界面确认",
-			})
-			return
-		}
-		if !guard(c, true) {
-			return
-		}
-		_, payload, valid := readAssistantBody(c, app.AssistantProductionConfirmation{})
-		if !valid {
-			return
-		}
-		if _, allowed := requireOwnedCanvas(c, payload.CanvasID); !allowed {
-			return
-		}
-		if !assistantProposalIDPattern.MatchString(c.Param("proposalId")) {
-			fail(c, http.StatusBadRequest, app.BadAuthRequest("生成建议标识无效"))
-			return
-		}
-		payload.ProposalID = c.Param("proposalId")
-		result, err := svc.ConfirmAssistantProduction(c.GetString("agentUserId"), c.Param("turnId"), payload)
-		if err != nil {
-			failAssistantProposal(c, err)
-			return
-		}
-		ok(c, result)
-	})
-
-	r.GET("/assistant/generation-orders", func(c *gin.Context) {
-		if !guard(c, false) {
-			return
-		}
-		canvasID := strings.TrimSpace(c.Query("canvasId"))
-		if canvasID != "" {
-			if _, allowed := requireOwnedCanvas(c, canvasID); !allowed {
-				return
-			}
-		}
-		orders, err := svc.ListGenerationOrders(c.GetString("agentUserId"), canvasID)
-		if err != nil {
-			failAssistantProposal(c, err)
-			return
-		}
-		ok(c, gin.H{"orders": orders})
-	})
-
-	r.POST("/assistant/generation-orders/:proposalId/approve", func(c *gin.Context) {
-		if strings.TrimSpace(c.GetHeader("X-Beeftv-Client")) != "" || isAssistantHostRequest(c, svc) {
-			c.JSON(http.StatusForbidden, gin.H{
-				"code":   http.StatusForbidden,
-				"reason": "agent_token_cannot_approve",
-				"msg":    "Agent 自身的凭据不能批准生成单，请使用工作区 owner 凭据或在 BeefTV 界面确认",
-			})
-			return
-		}
-		if !guard(c, true) {
-			return
-		}
-		if !assistantProposalIDPattern.MatchString(c.Param("proposalId")) {
-			fail(c, http.StatusBadRequest, app.BadAuthRequest("生成单标识无效"))
-			return
-		}
-		result, err := svc.ApproveGenerationOrder(c.GetString("agentUserId"), c.Param("proposalId"), "ui")
-		if err != nil {
-			failAssistantProposal(c, err)
-			return
-		}
-		ok(c, result)
-	})
-
-	r.POST("/assistant/chat", func(c *gin.Context) {
-		// Only failures before BeginAssistantTurn prove no business turn was admitted.
-		c.Header("X-Beeftv-Turn-Admission", "rejected")
-		if !guard(c, true) {
-			return
-		}
-		if host == nil || host.Endpoint() == "" {
-			c.JSON(http.StatusServiceUnavailable, gin.H{"code": http.StatusServiceUnavailable, "reason": "host_unreachable",
-				"msg": "内置创作助手宿主未运行"})
-			return
-		}
-		body, err := io.ReadAll(io.LimitReader(c.Request.Body, agentProxyMaxBody+1))
-		if err != nil {
-			fail(c, http.StatusBadRequest, app.BadAuthRequest("请求体读取失败"))
-			return
-		}
-		if int64(len(body)) > agentProxyMaxBody {
-			fail(c, http.StatusRequestEntityTooLarge, app.BadAuthRequest("请求体超过限制"))
-			return
-		}
-		var payload struct {
-			PermissionMode  string                    `json:"permissionMode"`
-			CanvasID        string                    `json:"canvasId"`
-			Message         string                    `json:"message"`
-			SelectedNodeIDs []string                  `json:"selectedNodeIds"`
-			SessionID       string                    `json:"sessionId"`
-			RequestID       *string                   `json:"requestId"`
-			References      []assistantReference      `json:"references"`
-			Attachments     []app.AssistantAttachment `json:"attachments"`
-			Skills          []skills.Pin              `json:"skills"`
-		}
-		if err := json.Unmarshal(body, &payload); err != nil || strings.TrimSpace(payload.CanvasID) == "" || (strings.TrimSpace(payload.Message) == "" && len(payload.Attachments) == 0) {
-			fail(c, http.StatusBadRequest, app.BadAuthRequest("canvasId 与 message 必填"))
-			return
-		}
-		// requestId 只是这次发送的停止与重发键，由宿主按会话去重；回合身份与授权仍由下面生成的 turnId 决定。
-		if payload.RequestID != nil && !assistantRequestIDPattern.MatchString(*payload.RequestID) {
-			fail(c, http.StatusBadRequest, app.BadAuthRequest("requestId 无效"))
-			return
-		}
-		canvasRaw, allowed := requireOwnedCanvas(c, payload.CanvasID)
-		if !allowed {
-			return
-		}
-		// Automatic continuation turns are started only by the backend worker.
-		// A client-supplied continuationId is never read here.
-		if !stopAssistantContinuationsForIntent(c, svc, host, payload.CanvasID, payload.SessionID) {
-			return
-		}
-		if !assistantturns.ValidMode(payload.PermissionMode) {
-			fail(c, http.StatusBadRequest, app.BadAuthRequest("助手权限无效"))
-			return
-		}
-		if err := svc.ValidateAssistantAttachments(c.GetString("agentUserId"), payload.CanvasID, payload.Attachments); err != nil {
-			fail(c, http.StatusBadRequest, app.BadAuthRequest(err.Error()))
-			return
-		}
-		for _, attachment := range payload.Attachments {
-			if attachment.AssetID != "" {
-				payload.References = append(payload.References, assistantReference{Kind: "asset", ID: attachment.AssetID})
-			}
-		}
-		// 额外素材/画布引用必须由界面明确请求：这里校验归属，校验不过就整轮拒绝，
-		// 不把「模型说可以读」当成授权。
-		references, refErr := normalizeAssistantReferences(svc, c.GetString("agentUserId"), payload.References)
-		if refErr != nil {
-			fail(c, http.StatusBadRequest, app.BadAuthRequest(refErr.Error()))
-			return
-		}
-		// 选中对象必须真的属于该画布，否则拒绝（不能借选中绕过 scope）。
-		if len(payload.SelectedNodeIDs) > 0 {
-			var canvasDoc struct {
-				Nodes []struct {
-					ID string `json:"id"`
-				} `json:"nodes"`
-			}
-			if err := json.Unmarshal(canvasRaw, &canvasDoc); err != nil {
-				fail(c, http.StatusInternalServerError, app.BadAuthRequest("画布内容无法解析"))
-				return
-			}
-			owned := make(map[string]bool, len(canvasDoc.Nodes))
-			for _, node := range canvasDoc.Nodes {
-				owned[node.ID] = true
-			}
-			for _, id := range payload.SelectedNodeIDs {
-				if !owned[id] {
-					fail(c, http.StatusBadRequest, app.BadAuthRequest("选中的对象不属于当前画布: "+id))
-					return
-				}
-			}
-		}
-		// 轮前快照在转发之前就落盘：宿主没有画布持久化通道，这个前提只能由后端建立，
-		// 否则撤销会拿不到「这轮开始之前」的文档。范围也只在这里验证并持久化：
-		// 之后的操作入口按这条记录读授权，宿主与模型都无法自报。
-		turnID := newTurnID()
-		pins, pinErr := svc.ValidateAgentSkills(c.GetString("agentUserId"), payload.Skills)
-		if pinErr != nil {
-			failService(c, pinErr)
-			return
-		}
-		input := assistantTurnInput(payload.SelectedNodeIDs, references)
-		input.PermissionMode = assistantturns.Mode(payload.PermissionMode)
-		input.SkillPins = pins
-		c.Header("X-Beeftv-Turn-Admission", "unknown")
-		revisionBefore, snapshotErr := svc.BeginAssistantTurn(c.GetString("agentUserId"), payload.CanvasID, turnID, input)
-		if snapshotErr != nil {
-			// No request has reached the host, even if saving the turn snapshot
-			// failed ambiguously. There can be no model or operation to recover.
-			c.Header("X-Beeftv-Turn-Admission", "rejected")
-			failService(c, snapshotErr)
-			return
-		}
-		c.Header("X-Beeftv-Turn-Admission", "admitted")
-		// 回合状态由自己的回执结算，和浏览器流是两件事：无论下面走哪条返回路径
-		// （宿主不可达、宿主拒绝、浏览器中途断开、正常结束），都已经落地的操作都要可追溯。
-		settle := false
-		defer func() {
-			if settle {
-				settleAssistantTurn(turnID, svc)
-			}
-		}()
-		forwarded, err := withTurnEnvelope(body, turnID, revisionBefore, references)
-		if err == nil {
-			var trusted map[string]any
-			_ = json.Unmarshal(forwarded, &trusted)
-			trusted["permissionMode"] = input.PermissionMode
-			// Display identity comes only from the backend worker's claimed receipt;
-			// never forward a client key ignored by struct decoding.
-			delete(trusted, "continuationId")
-			forwarded, err = json.Marshal(trusted)
-		}
-		if err != nil {
-			settle = true
-			fail(c, http.StatusBadRequest, app.BadAuthRequest("请求体不是合法 JSON"))
-			return
-		}
-		// 上游请求与浏览器连接解耦：用户中途关页面/点停止不能让已经落地的写入丢掉回合归属。
-		upstream, err := host.NewChildRequest(context.WithoutCancel(c.Request.Context()), http.MethodPost, "/chat",
-			strings.NewReader(string(forwarded)))
-		if err != nil {
-			settle = true
-			c.JSON(http.StatusServiceUnavailable, gin.H{"code": http.StatusServiceUnavailable, "reason": "host_unreachable",
-				"msg": "内置创作助手宿主未运行"})
-			return
-		}
-		upstream.Header.Set("Content-Type", "application/json")
-		resp, err := client.Do(upstream)
-		if err != nil {
-			c.JSON(http.StatusServiceUnavailable, gin.H{"code": http.StatusServiceUnavailable, "reason": "host_unreachable",
-				"msg": "内置创作助手宿主未运行"})
-			return
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode/100 != 2 {
-			settle = true
-			// 宿主拒绝这次对话时没有流可转：按统一失败信封回，reason 保持宿主给的机器可读原因。
-			payload, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
-			var rejection struct {
-				Reason string `json:"reason"`
-			}
-			_ = json.Unmarshal(payload, &rejection)
-			reason := strings.TrimSpace(rejection.Reason)
-			// The host can prove it rejected the body before reading a turn or
-			// executing any operation. Preserve uncertainty for other failures.
-			if resp.StatusCode == http.StatusRequestEntityTooLarge && reason == "body_too_large" {
-				c.Header("X-Beeftv-Turn-Admission", "rejected")
-			}
-			if reason == "" {
-				reason = "host_unreachable"
-			}
-			c.JSON(resp.StatusCode, gin.H{"code": resp.StatusCode, "reason": reason, "msg": "内置创作助手宿主拒绝了这次对话"})
-			return
-		}
-		c.Status(resp.StatusCode)
-		c.Header("Content-Type", resp.Header.Get("Content-Type"))
-		c.Writer.WriteHeaderNow()
-		// 按行转发 NDJSON：写不回浏览器只停止转发，不停止读取与回合结算。
-		reader := bufio.NewReaderSize(resp.Body, 32<<10)
-		clientGone := false
-		for {
-			line, readErr := reader.ReadBytes('\n')
-			// EOF is an observer failure, not proof that the durable task ended.
-			// A matching terminal receipt or the host-only completion endpoint settles.
-			if assistantTerminalLine(line, turnID) {
-				settle = true
-			}
-			line = assistantOutputsLine(line, svc, c.GetString("agentUserId"), payload.CanvasID, turnID)
-			if len(line) > 0 && !clientGone {
-				if _, writeErr := c.Writer.Write(line); writeErr != nil {
-					clientGone = true
-				} else {
-					c.Writer.Flush()
-				}
-			}
-			if readErr != nil {
-				return
-			}
-		}
-	})
-
-	r.POST("/assistant/cancel", func(c *gin.Context) {
-		if !guard(c, true) {
-			return
-		}
-		_, payload, valid := readAssistantBody(c, struct {
-			CanvasID  string  `json:"canvasId"`
-			SessionID *string `json:"sessionId"`
-			RequestID *string `json:"requestId"`
-		}{})
-		if !valid {
-			return
-		}
-		if _, allowed := requireOwnedCanvas(c, payload.CanvasID); !allowed {
-			return
-		}
-		// 停止指向一次具体发送：会话与请求标识必须成对且格式有效，宿主再核对会话属于这块画布。
-		// 只转发校验过的字段；不带这两个字段的旧调用仍按画布停止当前回合。
-		target := map[string]string{"canvasId": payload.CanvasID}
-		cancelSession := ""
-		if payload.SessionID != nil {
-			cancelSession = *payload.SessionID
-		}
-		if payload.SessionID != nil || payload.RequestID != nil {
-			if payload.SessionID == nil || payload.RequestID == nil ||
-				!assistantSessionIDPattern.MatchString(*payload.SessionID) || !assistantRequestIDPattern.MatchString(*payload.RequestID) {
-				fail(c, http.StatusBadRequest, app.BadAuthRequest("sessionId 与 requestId 无效"))
-				return
-			}
-			target["sessionId"] = *payload.SessionID
-			target["requestId"] = *payload.RequestID
-		}
-		svc.SkillsDomain().CancelScriptRuns(payload.CanvasID, cancelSession, "")
-		if err := svc.AssistantTurns().CancelContinuations(c.GetString("agentUserId"), payload.CanvasID, cancelSession, false); err != nil {
-			failService(c, err)
-			return
-		}
-		body, err := json.Marshal(target)
-		if err != nil {
-			fail(c, http.StatusBadRequest, app.BadAuthRequest("请求体不是合法 JSON"))
-			return
-		}
-		hostJSON(c, http.MethodPost, "/cancel", body)
-	})
-
-	r.POST("/assistant/steer", func(c *gin.Context) {
+	r.POST("/assistant/compact", func(c *gin.Context) {
 		if !guard(c, true) {
 			return
 		}
 		body, payload, valid := readAssistantBody(c, struct {
-			CanvasID    string                    `json:"canvasId"`
-			SessionID   string                    `json:"sessionId"`
-			Message     string                    `json:"message"`
-			Attachments []app.AssistantAttachment `json:"attachments"`
-			References  []assistantReference      `json:"references"`
-			RequestID   string                    `json:"requestId"`
-			Skills      []skills.Pin              `json:"skills"`
+			CanvasID     string `json:"canvasId"`
+			SessionID    string `json:"sessionId"`
+			Instructions string `json:"instructions"`
 		}{})
 		if !valid {
-			return
-		}
-		var fields map[string]json.RawMessage
-		if json.Unmarshal(body, &fields) != nil {
-			return
-		}
-		for key := range fields {
-			if key != "canvasId" && key != "sessionId" && key != "message" && key != "attachments" && key != "references" && key != "requestId" && key != "skills" {
-				fail(c, http.StatusBadRequest, app.BadAuthRequest("补充消息包含不支持的信息"))
-				return
-			}
-		}
-		if strings.TrimSpace(payload.SessionID) == "" || (strings.TrimSpace(payload.Message) == "" && len(payload.Attachments) == 0) || len(payload.Message) > 20000 {
-			fail(c, http.StatusBadRequest, app.BadAuthRequest("sessionId 与 message 必填，补充消息不能超过 20000 字节"))
 			return
 		}
 		if _, allowed := requireOwnedCanvas(c, payload.CanvasID); !allowed {
 			return
 		}
-		if err := svc.ValidateAssistantAttachments(c.GetString("agentUserId"), payload.CanvasID, payload.Attachments); err != nil {
-			fail(c, http.StatusBadRequest, app.BadAuthRequest(err.Error()))
+		if strings.TrimSpace(payload.SessionID) != "" && !assistantSessionIDPattern.MatchString(strings.TrimSpace(payload.SessionID)) {
+			fail(c, http.StatusBadRequest, app.BadAuthRequest("sessionId 无效"))
 			return
 		}
-		for _, a := range payload.Attachments {
-			if a.AssetID != "" {
-				payload.References = append(payload.References, assistantReference{Kind: "asset", ID: a.AssetID})
-			}
-		}
-		refs, err := normalizeAssistantReferences(svc, c.GetString("agentUserId"), payload.References)
-		if err != nil {
-			fail(c, http.StatusBadRequest, app.BadAuthRequest(err.Error()))
+		if utf8.RuneCountInString(payload.Instructions) > 4000 {
+			fail(c, http.StatusBadRequest, app.BadAuthRequest("压缩说明过长"))
 			return
 		}
-		pins, pinErr := svc.ValidateAgentSkills(c.GetString("agentUserId"), payload.Skills)
-		if pinErr != nil {
-			failService(c, pinErr)
-			return
-		}
-		if len(refs) > 0 || len(pins) > 0 {
-			if missingAssistantHost(c, host) {
-				return
-			}
-			query := url.Values{"canvasId": {payload.CanvasID}, "sessionId": {payload.SessionID}}
-			request, err := host.NewChildRequest(c.Request.Context(), http.MethodGet, "/active?"+query.Encode(), nil)
-			if err != nil {
-				fail(c, http.StatusServiceUnavailable, app.BadAuthRequest("助手尚未就绪"))
-				return
-			}
-			response, err := agentHostClient(30 * time.Second).Do(request)
-			if err != nil {
-				fail(c, http.StatusServiceUnavailable, app.BadAuthRequest("无法确认正在执行的任务"))
-				return
-			}
-			var active struct {
-				SessionID string `json:"sessionId"`
-				TurnID    string `json:"turnId"`
-				Busy      bool   `json:"busy"`
-			}
-			decodeErr := json.NewDecoder(io.LimitReader(response.Body, 8192)).Decode(&active)
-			response.Body.Close()
-			if response.StatusCode != 200 || decodeErr != nil || active.SessionID != payload.SessionID || !active.Busy || active.TurnID == "" {
-				fail(c, http.StatusConflict, app.BadAuthRequest("这一轮已经结束，请发送新消息"))
-				return
-			}
-			input := assistantTurnInput(nil, refs)
-			input.SkillPins = pins
-			if err := svc.AssistantTurns().Extend(c.GetString("agentUserId"), payload.CanvasID, active.TurnID, input); err != nil {
-				failService(c, err)
-				return
-			}
-		}
-		hostJSON(c, http.MethodPost, "/steer", body)
+		// 宿主单次模型流超时 180s，代理宽限到 210s（浏览器 240s），避免代理抢先超时误报宿主不可达。
+		hostJSONWithTimeout(c, http.MethodPost, "/compact", body, 210*time.Second)
 	})
-}
 
-var assistantProposalIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,80}$`)
-
-// assistantRequestIDPattern 是浏览器为每次发送生成的请求标识；不含冒号，不会与补充消息的内部键混淆。
-var assistantRequestIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
-
-// assistantSessionIDPattern 覆盖 durable:<uuid> 与旧会话标识；归属由宿主按画布目录核对。
-var assistantSessionIDPattern = regexp.MustCompile(`^[A-Za-z0-9_:-]{1,128}$`)
-
-func assistantTerminalLine(line []byte, turnID string) bool {
-	var event struct {
-		Type   string `json:"type"`
-		TurnID string `json:"turnId"`
-	}
-	return json.Unmarshal(line, &event) == nil && event.Type == "turn_end" && event.TurnID == turnID
-}
-
-// readAssistantBody 读取并解析小型 JSON 请求体，返回原文与解析结果（原文用于原样转给宿主）。
-func readAssistantBody[T any](c *gin.Context, shape T) ([]byte, T, bool) {
-	body, err := io.ReadAll(io.LimitReader(c.Request.Body, agentProxyMaxBody+1))
-	if err != nil {
-		fail(c, http.StatusBadRequest, app.BadAuthRequest("请求体读取失败"))
-		return nil, shape, false
-	}
-	if int64(len(body)) > agentProxyMaxBody {
-		fail(c, http.StatusRequestEntityTooLarge, app.BadAuthRequest("请求体超过限制"))
-		return nil, shape, false
-	}
-	if len(strings.TrimSpace(string(body))) == 0 {
-		body = []byte("{}")
-	}
-	if err := json.Unmarshal(body, &shape); err != nil {
-		fail(c, http.StatusBadRequest, app.BadAuthRequest("请求体不是合法 JSON"))
-		return nil, shape, false
-	}
-	return body, shape, true
-}
-
-// withTurnEnvelope 把后端决定的轮次标识、轮前版本与已校验的额外引用补进转发体：
-// 这三个值必须由后端生成/校验，宿主不能自报轮次身份，模型也不能自授引用。
-func withTurnEnvelope(body []byte, turnID string, revisionBefore int64, references []assistantReference) ([]byte, error) {
-	var payload map[string]any
-	if err := json.Unmarshal(body, &payload); err != nil {
-		return nil, err
-	}
-	payload["turnId"] = turnID
-	payload["revisionBefore"] = revisionBefore
-	if len(references) > 0 {
-		payload["references"] = references
-	} else {
-		delete(payload, "references")
-	}
-	return json.Marshal(payload)
-}
-
-// settleAssistantTurn 结算一轮对话：回合状态完全由后端自己的操作回执重建，
-// 因此不依赖浏览器是否还连着、也不依赖宿主最后一条消息是否读到。
-func settleAssistantTurn(turnID string, svc *app.Service) {
-	if err := svc.FinalizeAssistantTurn(turnID); err != nil {
-		log.Printf("assistant_turn_settle_failed turn=%q error_type=%T", turnID, err)
-	}
-}
-
-// failAssistantProposal 投影确认生成方案时的失败：回合不存在或已变化（404/409）、
-// 方案已变化、已撤销或参数无效（操作层 409/412/400）都不是服务内部错误。
-func failAssistantProposal(c *gin.Context, err error) {
-	var turnErr *app.AssistantTurnError
-	if errors.As(err, &turnErr) {
-		status := http.StatusConflict
-		if turnErr.Reason == app.AssistantTurnReasonNotFound {
-			status = http.StatusNotFound
+	r.POST("/assistant/session-config", func(c *gin.Context) {
+		if !guard(c, true) {
+			return
 		}
-		c.JSON(status, gin.H{"code": status, "reason": turnErr.Reason, "msg": turnErr.Error()})
-		return
-	}
-	var opErr *agentops.Error
-	if errors.As(err, &opErr) {
-		failAgentOps(c, err)
-		return
-	}
-	failService(c, err)
+		body, payload, valid := readAssistantBody(c, struct {
+			CanvasID      string `json:"canvasId"`
+			SessionID     string `json:"sessionId"`
+			ThinkingLevel string `json:"thinkingLevel"`
+		}{})
+		if !valid {
+			return
+		}
+		if _, allowed := requireOwnedCanvas(c, payload.CanvasID); !allowed {
+			return
+		}
+		if strings.TrimSpace(payload.SessionID) != "" && !assistantSessionIDPattern.MatchString(strings.TrimSpace(payload.SessionID)) {
+			fail(c, http.StatusBadRequest, app.BadAuthRequest("sessionId 无效"))
+			return
+		}
+		switch strings.TrimSpace(payload.ThinkingLevel) {
+		case "off", "minimal", "low", "medium", "high":
+		default:
+			fail(c, http.StatusBadRequest, app.BadAuthRequest("thinkingLevel 无效"))
+			return
+		}
+		hostJSON(c, http.MethodPost, "/session-config", body)
+	})
+
+	registerAgentProxyTurnRoutes(r, svc, host, client, guard, hostJSON, requireOwnedCanvas, hostOpsURL, launchToken)
 }

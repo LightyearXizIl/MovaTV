@@ -24,8 +24,8 @@ export async function hydrateNodeGenerationContext(
 ) {
     if (mode === "video") {
         const [referenceVideos, referenceAudios] = await Promise.all([
-            Promise.all(context.referenceVideos.map(resolveReferenceMediaDuration)),
-            Promise.all(context.referenceAudios.map(resolveReferenceMediaDuration)),
+            Promise.all(context.referenceVideos.map((video) => (video.providerAsset ? video : resolveReferenceMediaDuration(video)))),
+            Promise.all(context.referenceAudios.map((audio) => (audio.providerAsset ? audio : resolveReferenceMediaDuration(audio)))),
         ]);
         context = { ...context, referenceVideos, referenceAudios };
     }
@@ -35,7 +35,7 @@ export async function hydrateNodeGenerationContext(
             if (image.source?.kind === "colorgrade") return resolveCanvasColorGradeReference(image);
             // Backend task preparation consumes these references directly. Reading
             // their preview blob here would make submission wait for the UI cache.
-            if (resourceIdFromStorageKey(image.storageKey) || /^https?:\/\//i.test(image.url || image.dataUrl)) return image;
+            if (image.providerAsset || resourceIdFromStorageKey(image.storageKey) || /^https?:\/\//i.test(image.url || image.dataUrl)) return image;
             const { imageToDataUrl } = await import("@/services/image-storage");
             return { ...image, dataUrl: await imageToDataUrl(image) };
         }),
@@ -111,7 +111,7 @@ export async function hydrateNodeGenerationContext(
         });
     }
     const maxAudios = referenceLimits?.maxAudios ?? 3;
-    if (context.referenceAudios.length + voiceSamples.length > maxAudios) throw new Error(`当前模型参考音频容量不足：已连接 ${context.referenceAudios.length} 个音频，角色声音样本还需要 ${voiceSamples.length} 个名额`);
+    if (voiceSamples.length > 0 && context.referenceAudios.length + voiceSamples.length > maxAudios) throw new Error(`当前模型参考音频容量不足：已连接 ${context.referenceAudios.length} 个音频，角色声音样本还需要 ${voiceSamples.length} 个名额`);
     const characterVoiceAudios = await Promise.all(voiceSamples.map(async (voice) => {
         const resource = await getResource(voice.sampleResourceId!);
         const extension = audioFileExtension(resource.mimeType, resource.objectKey);
@@ -153,17 +153,17 @@ export async function hydrateNodeGenerationContext(
     };
 }
 
-export function usesOmniVideoMentionOrder(config: AiConfig | undefined, operation?: string): boolean {
+function supportsOmniVideoReferences(config: AiConfig | undefined, operation?: string): boolean {
     if (!config) return false;
     const videoCapability = modelCapabilityConfigFor(config, config.model).video;
     return operation === "reference_to_video"
         && Boolean(videoCapability?.operations.includes("reference_to_video") && ((videoCapability.references.maxVideos ?? 0) > 0 || (videoCapability.references.maxAudios ?? 0) > 0));
 }
 
-/** Resolve bound references after model selection; only omni video reference arrays use mention order. */
+/** Resolve bound references against the connected shelf order so @图片N always matches the shelf. */
 export function compileNodeGenerationReferences<T extends NodeGenerationContext>(context: T, config: AiConfig, operation?: string): T {
-    const omniVideoReferences = usesOmniVideoMentionOrder(config, operation);
-    const compiled = compileBoundMediaReferences(context, omniVideoReferences);
+    const omniVideoReferences = supportsOmniVideoReferences(config, operation);
+    const compiled = compileBoundMediaReferences(context);
     return omniVideoReferences && context.characterReferenceBindings?.length
         ? { ...compiled, prompt: `${renderCharacterReferenceBindings(context.characterReferenceBindings, compiled)}\n\n${compiled.prompt}` }
         : compiled;

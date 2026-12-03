@@ -19,6 +19,7 @@ import (
 	"infinite-canvas/backend/internal/kernel"
 	"infinite-canvas/backend/internal/localapp"
 	"infinite-canvas/backend/internal/model"
+	"infinite-canvas/backend/internal/operations"
 	localplayback "infinite-canvas/backend/internal/playback"
 	"infinite-canvas/backend/internal/prompts"
 
@@ -39,17 +40,17 @@ type userDataWorkflows interface {
 	localapp.AssetPort
 }
 
-func RegisterUserDataRoutes(r *gin.RouterGroup, owners workspaceOwners, canvasData *canvas.Service, promptsDomain *prompts.Service, library *asset.Library, resources *asset.Service, playbackRuntime *localplayback.Service, usage userDataUsage, canvasWrites canvasLibraryWrites, workflows userDataWorkflows) {
-	registerUserDataRoutes(r, owners, canvasData, promptsDomain, library, resources, playbackRuntime, usage, canvasWrites, workflows)
-}
-
 // RegisterDesktopUserDataRoutes keeps hosted object-storage controls out of
 // the native app while retaining local resource and workspace CRUD.
-func RegisterDesktopUserDataRoutes(r *gin.RouterGroup, owners workspaceOwners, canvasData *canvas.Service, promptsDomain *prompts.Service, library *asset.Library, resources *asset.Service, playbackRuntime *localplayback.Service, usage userDataUsage, canvasWrites canvasLibraryWrites, workflows userDataWorkflows) {
-	registerUserDataRoutes(r, owners, canvasData, promptsDomain, library, resources, playbackRuntime, usage, canvasWrites, workflows)
+func RegisterDesktopUserDataRoutes(r *gin.RouterGroup, owners workspaceOwners, canvasData *canvas.Service, promptsDomain *prompts.Service, library *asset.Library, resources *asset.Service, playbackRuntime *localplayback.Service, usage userDataUsage, canvasWrites canvasLibraryWrites, workflows userDataWorkflows, uiBridges ...*operations.CanvasUIBridge) {
+	var uiBridge *operations.CanvasUIBridge
+	if len(uiBridges) > 0 {
+		uiBridge = uiBridges[0]
+	}
+	registerUserDataRoutes(r, owners, canvasData, promptsDomain, library, resources, playbackRuntime, usage, canvasWrites, workflows, uiBridge)
 }
 
-func registerUserDataRoutes(r *gin.RouterGroup, owners workspaceOwners, canvasData *canvas.Service, promptDomain *prompts.Service, library *asset.Library, resources *asset.Service, playback *localplayback.Service, usage userDataUsage, canvasWrites canvasLibraryWrites, workflows userDataWorkflows) {
+func registerUserDataRoutes(r *gin.RouterGroup, owners workspaceOwners, canvasData *canvas.Service, promptDomain *prompts.Service, library *asset.Library, resources *asset.Service, playback *localplayback.Service, usage userDataUsage, canvasWrites canvasLibraryWrites, workflows userDataWorkflows, uiBridge *operations.CanvasUIBridge) {
 	registerCanvasLibraryRoutes(r, owners, canvasData, canvasWrites)
 	registerCanvasWorkflowRoutes(r, workflows)
 	r.POST("/assets/batch", func(c *gin.Context) {
@@ -167,6 +168,9 @@ func registerUserDataRoutes(r *gin.RouterGroup, owners workspaceOwners, canvasDa
 			failService(c, err)
 			return
 		}
+		if deps, hasDeps := runtimeDependencies(c); hasDeps && deps.WorkspaceSettings != nil {
+			deps.WorkspaceSettings.NotifyExternalChange()
+		}
 		ok(c, gin.H{"canvasDocumentMB": limitMB})
 	})
 	r.DELETE("/resources/playback-cache", func(c *gin.Context) {
@@ -189,7 +193,7 @@ func registerUserDataRoutes(r *gin.RouterGroup, owners workspaceOwners, canvasDa
 			return
 		}
 		policy, available := loadRuntimePolicy(c, usage)
-		if !available || !enforceRateLimit(c, "resources-upload:"+user.ID, policy.Request.ResourceUploadPerMinute, time.Minute) {
+		if !available || !enforcePolicyRateLimit(c, policy, "resources-upload:"+user.ID, policy.Request.ResourceUploadPerMinute, time.Minute) {
 			return
 		}
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, (policy.Resource.ResourceUploadMB<<20)+(1<<20))
@@ -255,6 +259,8 @@ func registerUserDataRoutes(r *gin.RouterGroup, owners workspaceOwners, canvasDa
 		}
 		ok(c, gin.H{"resource": resource})
 	})
+	registerResourceDeriveRoutes(r, owners, resources, usage)
+	registerResourceAssetRoutes(r, owners, resources, playback)
 	r.GET("/resources/:id/file", func(c *gin.Context) {
 		user, err := currentUser(c, owners)
 		if err != nil {
@@ -369,7 +375,7 @@ func registerUserDataRoutes(r *gin.RouterGroup, owners workspaceOwners, canvasDa
 				Kind: c.Query("kind"), Category: c.Query("category"), FolderID: folderID,
 				Uncategorized: queryFlag(c, "uncategorized"), Status: c.Query("status"), Query: c.Query("q"),
 				Favorite: queryFlag(c, "favorite"), Recent: queryFlag(c, "recent"), Project: c.Query("project"),
-				Generated: queryFlag(c, "generated"),
+				Generated: queryFlag(c, "generated"), Personal: queryFlag(c, "personal"),
 			})
 			if pageErr != nil {
 				failService(c, pageErr)
@@ -463,19 +469,6 @@ func registerUserDataRoutes(r *gin.RouterGroup, owners workspaceOwners, canvasDa
 		}
 		ok(c, gin.H{"assetIds": req.AssetIDs, "folderId": req.FolderID})
 	})
-	r.GET("/user-data/snapshot", func(c *gin.Context) {
-		user, err := currentUser(c, owners)
-		if err != nil {
-			failService(c, err)
-			return
-		}
-		snapshot, err := canvasData.UserDataSnapshot(user.ID)
-		if err != nil {
-			failService(c, err)
-			return
-		}
-		ok(c, snapshot)
-	})
 	r.GET("/assets/:id", func(c *gin.Context) {
 		user, err := currentUser(c, owners)
 		if err != nil {
@@ -496,7 +489,7 @@ func registerUserDataRoutes(r *gin.RouterGroup, owners workspaceOwners, canvasDa
 			return
 		}
 		policy, available := loadRuntimePolicy(c, usage)
-		if !available || !enforceRateLimit(c, "assets-write:"+user.ID, policy.Request.AssetWritePerMinute, time.Minute) {
+		if !available || !enforcePolicyRateLimit(c, policy, "assets-write:"+user.ID, policy.Request.AssetWritePerMinute, time.Minute) {
 			return
 		}
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 5<<20)
@@ -573,55 +566,7 @@ func registerUserDataRoutes(r *gin.RouterGroup, owners workspaceOwners, canvasDa
 		}
 		ok(c, gin.H{"project": project})
 	})
-	r.GET("/canvas-projects/:id/events", func(c *gin.Context) {
-		user, err := currentUser(c, owners)
-		if err != nil {
-			failService(c, err)
-			return
-		}
-		project, err := canvasData.UserCanvasProject(user.ID, c.Param("id"))
-		if err != nil {
-			failService(c, err)
-			return
-		}
-		var initial struct {
-			Revision int64 `json:"revision"`
-		}
-		_ = json.Unmarshal(project, &initial)
-		c.Header("Content-Type", "text/event-stream")
-		c.Header("Cache-Control", "no-cache")
-		c.Header("Connection", "keep-alive")
-		c.Header("X-Accel-Buffering", "no")
-		flusher, ok := c.Writer.(http.Flusher)
-		if !ok {
-			return
-		}
-		_, _ = fmt.Fprintf(c.Writer, "event: ready\ndata: {\"revision\":%d}\n\n", initial.Revision)
-		flusher.Flush()
-		last := initial.Revision
-		ticker := time.NewTicker(250 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-c.Request.Context().Done():
-				return
-			case <-ticker.C:
-				latest, readErr := canvasData.UserCanvasProject(user.ID, c.Param("id"))
-				if readErr != nil {
-					return
-				}
-				var state struct {
-					Revision int64 `json:"revision"`
-				}
-				if json.Unmarshal(latest, &state) != nil || state.Revision <= last {
-					continue
-				}
-				last = state.Revision
-				_, _ = fmt.Fprintf(c.Writer, "event: canvas.updated\ndata: {\"revision\":%d}\n\n", last)
-				flusher.Flush()
-			}
-		}
-	})
+	r.GET("/canvas-projects/:id/events", canvasEventsSSEHandler(owners, canvasData, uiBridge))
 	r.GET("/canvas-projects/:id/history", func(c *gin.Context) {
 		user, err := currentUser(c, owners)
 		if err != nil {
@@ -655,7 +600,7 @@ func registerUserDataRoutes(r *gin.RouterGroup, owners workspaceOwners, canvasDa
 			return
 		}
 		policy, available := loadRuntimePolicy(c, usage)
-		if !available || !enforceRateLimit(c, "canvas-write:"+user.ID, policy.Request.CanvasWritePerMinute, time.Minute) {
+		if !available || !enforcePolicyRateLimit(c, policy, "canvas-write:"+user.ID, policy.Request.CanvasWritePerMinute, time.Minute) {
 			return
 		}
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 1024)
@@ -681,12 +626,13 @@ func registerUserDataRoutes(r *gin.RouterGroup, owners workspaceOwners, canvasDa
 			return
 		}
 		policy, available := loadRuntimePolicy(c, usage)
-		if !available || !enforceRateLimit(c, "canvas-write:"+user.ID, policy.Request.CanvasWritePerMinute, time.Minute) {
+		if !available || !enforcePolicyRateLimit(c, policy, "canvas-write:"+user.ID, policy.Request.CanvasWritePerMinute, time.Minute) {
 			return
 		}
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, canvasData.RequestMaxBodyBytes())
 		var req struct {
-			Project json.RawMessage `json:"project"`
+			Project        json.RawMessage `json:"project"`
+			RestoreDeleted bool            `json:"restoreDeleted"`
 		}
 		if err := c.ShouldBindJSON(&req); err != nil {
 			fail(c, http.StatusBadRequest, err)
@@ -709,7 +655,12 @@ func registerUserDataRoutes(r *gin.RouterGroup, owners workspaceOwners, canvasDa
 		if audit.Revision != nil {
 			baseRevision = *audit.Revision
 		}
-		project, err := canvasData.UpsertUserCanvasProject(user.ID, req.Project)
+		var project canvas.UserDataSummary
+		if req.RestoreDeleted {
+			project, err = canvasData.RestoreDeletedUserCanvasProject(user.ID, req.Project)
+		} else {
+			project, err = canvasData.UpsertUserCanvasProject(user.ID, req.Project)
+		}
 		defer func() {
 			nodesBefore, nodesAfter := -1, len(audit.Nodes)
 			if project.SaveAudit != nil {
@@ -739,7 +690,7 @@ func registerUserDataRoutes(r *gin.RouterGroup, owners workspaceOwners, canvasDa
 }
 
 func hasUserAssetPageFilters(c *gin.Context) bool {
-	for _, key := range []string{"pageSize", "kind", "category", "folderId", "uncategorized", "status", "q", "favorite", "recent", "project", "generated"} {
+	for _, key := range []string{"pageSize", "kind", "category", "folderId", "uncategorized", "status", "q", "favorite", "recent", "project", "generated", "personal"} {
 		if _, present := c.GetQuery(key); present {
 			return true
 		}
