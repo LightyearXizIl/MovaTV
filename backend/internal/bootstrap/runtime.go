@@ -18,9 +18,11 @@ import (
 	"time"
 
 	"infinite-canvas/backend/internal/app"
+	"infinite-canvas/backend/internal/asset"
 	"infinite-canvas/backend/internal/assistantruntime"
 	"infinite-canvas/backend/internal/beeftv"
 	"infinite-canvas/backend/internal/buildinfo"
+	"infinite-canvas/backend/internal/cloudsync"
 	"infinite-canvas/backend/internal/conversation"
 	"infinite-canvas/backend/internal/database"
 	"infinite-canvas/backend/internal/depthcapture"
@@ -37,6 +39,7 @@ import (
 	"infinite-canvas/backend/internal/repository"
 	"infinite-canvas/backend/internal/runtimeinfo"
 	"infinite-canvas/backend/internal/supporttrace"
+	"infinite-canvas/backend/internal/transcription"
 	httptransport "infinite-canvas/backend/internal/transport/http"
 	"infinite-canvas/backend/internal/workspace"
 	"infinite-canvas/backend/internal/workspacesettings"
@@ -51,6 +54,7 @@ type Runtime struct {
 	workspaceLock        *os.File
 	cfg                  Config
 	db                   *gorm.DB
+	readDB               *gorm.DB
 	repo                 *repository.Repository
 	service              *app.Service
 	localApp             *localapp.App
@@ -74,10 +78,13 @@ type Runtime struct {
 	serveErr             chan error
 	started              atomic.Bool
 	closed               atomic.Bool
-	safeModeRequested    atomic.Bool
-	closeOnce            sync.Once
-	backgroundDone       chan struct{}
-	closeErr             error
+	safeModeRequested      atomic.Bool
+	closeOnce              sync.Once
+	closedCh               chan struct{}
+	workspaceBootstrapOnce sync.Once
+	workspaceBootstrapDone chan struct{}
+	backgroundDone         chan struct{}
+	closeErr               error
 }
 
 func Open(_ context.Context, raw Config) (result *Runtime, openErr error) {
@@ -121,11 +128,18 @@ func Open(_ context.Context, raw Config) (result *Runtime, openErr error) {
 		}()
 	}
 	reportPhase("database", "正在打开本地数据库")
-	db, err := database.Open(database.Config{Driver: cfg.DatabaseDriver, DSN: cfg.DatabaseURL, DataDir: cfg.DataDir})
+	dbCfg := database.Config{Driver: cfg.DatabaseDriver, DSN: cfg.DatabaseURL, DataDir: cfg.DataDir}
+	db, err := database.Open(dbCfg)
 	if err != nil {
 		return nil, err
 	}
+	var readDB *gorm.DB
 	cleanupDB := func() {
+		if readDB != nil {
+			if readSQL, sqlErr := readDB.DB(); sqlErr == nil {
+				_ = readSQL.Close()
+			}
+		}
 		if sqlDB, sqlErr := db.DB(); sqlErr == nil {
 			_ = sqlDB.Close()
 		}
@@ -144,12 +158,25 @@ func Open(_ context.Context, raw Config) (result *Runtime, openErr error) {
 		cleanupDB()
 		return nil, err
 	}
+	if compactReport, compactErr := operations.CompactAgentOpRecordsOnStartup(db); compactErr != nil {
+		log.Printf("compact_agent_op_records_failed err=%v", compactErr)
+	} else if compactReport.RowsCompacted > 0 || compactReport.RowsPruned > 0 || compactReport.RanFullVacuum || compactReport.RanIncremental {
+		log.Printf("compact_agent_op_records compacted=%d pruned=%d freedBytes=%d autoVacuum=%d fullVacuum=%v incremental=%v",
+			compactReport.RowsCompacted, compactReport.RowsPruned, compactReport.BytesFreedEstimate,
+			compactReport.AutoVacuumMode, compactReport.RanFullVacuum, compactReport.RanIncremental)
+	}
+	if ro, roErr := database.OpenReadOnly(db); roErr != nil {
+		log.Printf("打开只读数据库连接池失败，继续使用单连接读取: %v", roErr)
+	} else {
+		readDB = ro
+	}
 	if err := operations.ReconcileOrphanedMandateReservations(db); err != nil {
 		log.Printf("reconcile_orphaned_mandate_reservations_failed err=%v", err)
 	}
 
 	reportPhase("services", "正在加载本地工作区服务")
 	repo := repository.New(db)
+	repo.SetReadDB(readDB)
 	repo.SetSingleProcess(cfg.Profile == ProfileDesktop)
 	if cfg.Profile == ProfileDesktop {
 		if err := repo.PauseDepthCapturesAfterRestart(context.Background()); err != nil {
@@ -173,13 +200,19 @@ func Open(_ context.Context, raw Config) (result *Runtime, openErr error) {
 		return nil, configErr
 	}
 	beefTVConnection, beefTVErr := beeftv.New(beeftv.Options{
-		DataDir: cfg.DataDir, Provider: providerConfig, ClientVersion: buildinfo.Current().Version,
+		DataDir:             cfg.DataDir,
+		Provider:            providerConfig,
+		ClientVersion:       buildinfo.Current().Version,
+		OpenCheckoutWindow:  cfg.OpenCheckoutWindow,
+		CloseCheckoutWindow: cfg.CloseCheckoutWindow,
 	})
 	if beefTVErr != nil {
 		cleanupService()
 		return nil, beefTVErr
 	}
 	svc.SetBeefTV(beefTVConnection)
+	cloudSyncSvc := cloudsync.NewService(db, asset.NewFileStore(cfg.DataDir), svc.CanvasService(), cloudsync.NewBeefTVCredentialProvider(beefTVConnection), "")
+	cloudSyncSvc.SetTempDir(cloudsync.DefaultTempDir(cfg.DataDir))
 	allowedLocalMountRoots := cfg.LocalMountAllowedRoots
 	if len(allowedLocalMountRoots) == 0 && cfg.Profile != ProfileDesktop {
 		allowedLocalMountRoots = localmount.ParseAllowedRoots(os.Getenv("CANVAS_LOCAL_MOUNT_ROOTS"))
@@ -262,6 +295,8 @@ func Open(_ context.Context, raw Config) (result *Runtime, openErr error) {
 		_ = agentconnect.RetryStaleOneClickCredentials(agentops.NewClientRegistry(svc.DataDir()), svc.DataDir())
 	}
 	workspaceSettingsSvc := workspacesettings.NewService(svc.DataDir())
+	transcription.SetLocalWhisperBaseURLProvider(workspaceSettingsSvc.LocalWhisperBaseURL)
+	svc.SetLocalWorkerConcurrencyProvider(workspaceSettingsSvc.TaskWorkerConcurrency)
 	assistantHostOpts := assistantruntime.OptionsFromService(svc)
 	assistantHostOpts.OnLifecycle = func(ev assistantruntime.LifecycleEvent) {
 		if traces := svc.SupportTrace(); traces != nil && ev.Reason != "" {
@@ -284,7 +319,11 @@ func Open(_ context.Context, raw Config) (result *Runtime, openErr error) {
 	})
 	svc.SetAssistantContinuationSubmitter(canvasHandler.AssistantContinuationSubmitter(svc, assistantHost))
 	api := router.Group("/api")
-	status := newSystemStatus(db, svc, true)
+	statusDB := readDB
+	if statusDB == nil {
+		statusDB = db
+	}
+	status := newSystemStatus(statusDB, svc, true)
 	registerSystemStatusRoutes(api, status)
 	var opsRegistry *agentops.Registry
 	canvasHandler.RegisterDesktopCanvasAPIWithDependencies(api, svc, canvasHandler.RuntimeDependencies{
@@ -295,8 +334,10 @@ func Open(_ context.Context, raw Config) (result *Runtime, openErr error) {
 		Tasks:              localRoot.Tasks,
 		Generation:         localRoot.Generation,
 		BeefTV:             beefTVConnection,
+		CloudSync:          cloudSyncSvc,
 		WorkspaceSettings:  workspaceSettingsSvc,
 		AssistantHost:      assistantHost,
+		ReadDB:             readDB,
 		Conversations:      conversation.New(conversation.NewStore(repo)),
 		TextReplay:         svc.TextReplay(),
 		Appearance:         svc.AppearanceDomain(),
@@ -322,6 +363,25 @@ func Open(_ context.Context, raw Config) (result *Runtime, openErr error) {
 		protected = httptransport.RequireLaunchToken(launchToken)(rootHandler)
 	}
 	clients := agentops.NewClientRegistry(svc.DataDir())
+	rt := &Runtime{
+		workspaceLock:          workspaceLock,
+		cfg:                    cfg,
+		db:                     db,
+		readDB:                 readDB,
+		repo:                   repo,
+		service:                svc,
+		localApp:               localRoot,
+		status:                 status,
+		launchToken:            launchToken,
+		uiBootstrapToken:       uiBootstrapToken,
+		beefTV:                 beefTVConnection,
+		localMounts:            localMountsSvc,
+		workspaceSettings:      workspaceSettingsSvc,
+		assistantHost:          assistantHost,
+		serveErr:               make(chan error, 1),
+		closedCh:               make(chan struct{}),
+		workspaceBootstrapDone: make(chan struct{}),
+	}
 	rootHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/media/") {
 			serveLoopbackMediaTicket(w, r, svc.ResourceService(), svc.PlaybackService(), localMountsSvc)
@@ -396,25 +456,17 @@ func Open(_ context.Context, raw Config) (result *Runtime, openErr error) {
 			_, _ = w.Write([]byte(`{"code":403,"reason":"external_business_forbidden","msg":"该接口不支持外部调用"}`))
 			return
 		}
+		if r.Method == http.MethodGet && (r.URL.Path == "/api/workspace/bootstrap" || r.URL.Path == "/workspace/bootstrap") {
+			rec := &bootstrapStatusWriter{ResponseWriter: w, status: http.StatusOK}
+			protected.ServeHTTP(rec, r)
+			if rec.status >= http.StatusOK && rec.status < http.StatusMultipleChoices {
+				rt.MarkWorkspaceBootstrapped()
+			}
+			return
+		}
 		protected.ServeHTTP(w, r)
 	})
-	rt := &Runtime{
-		workspaceLock:     workspaceLock,
-		cfg:               cfg,
-		db:                db,
-		repo:              repo,
-		service:           svc,
-		localApp:          localRoot,
-		handler:           rootHandler,
-		status:            status,
-		launchToken:       launchToken,
-		uiBootstrapToken:  uiBootstrapToken,
-		beefTV:            beefTVConnection,
-		localMounts:       localMountsSvc,
-		workspaceSettings: workspaceSettingsSvc,
-		assistantHost:     assistantHost,
-		serveErr:          make(chan error, 1),
-	}
+	rt.handler = rootHandler
 	worker := newAutoDownloadWorker(repo, workspaceSettingsSvc, rt.CopyOwnedResourceExclusive)
 	rt.autoDownloadWorker = worker
 	autoDownloadW.Store(worker)
@@ -574,6 +626,67 @@ func (r *Runtime) Ready() bool {
 	return r != nil && r.started.Load() && !r.closed.Load() && r.status.snapshot(context.Background()).Ready
 }
 
+type bootstrapStatusWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *bootstrapStatusWriter) WriteHeader(code int) {
+	w.status = code
+	w.ResponseWriter.WriteHeader(code)
+}
+
+// MarkWorkspaceBootstrapped signals that initial workspace bootstrap succeeded
+// with 2xx and deferred background maintenance (such as crash diagnostics)
+// may safely read SQLite without contending with startup.
+func (r *Runtime) MarkWorkspaceBootstrapped() {
+	if r == nil || r.workspaceBootstrapDone == nil {
+		return
+	}
+	r.workspaceBootstrapOnce.Do(func() {
+		close(r.workspaceBootstrapDone)
+	})
+}
+
+// WaitForWorkspaceBootstrap blocks until an authorized 2xx GET /workspace/bootstrap
+// completes, ctx expires, or the runtime begins closing. Returns true ONLY when
+// workspace bootstrap actually completed while the runtime is still open.
+func (r *Runtime) WaitForWorkspaceBootstrap(ctx context.Context) bool {
+	if r == nil || r.closed.Load() {
+		return false
+	}
+	if r.workspaceBootstrapDone == nil {
+		return true
+	}
+	select {
+	case <-r.workspaceBootstrapDone:
+		return !r.closed.Load()
+	case <-r.closedCh:
+		return false
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// SleepUnlessClosed sleeps for delay and returns true if the runtime stayed open,
+// or returns false immediately if the runtime begins closing first.
+func (r *Runtime) SleepUnlessClosed(delay time.Duration) bool {
+	if r == nil || r.closed.Load() {
+		return false
+	}
+	if delay <= 0 {
+		return true
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-r.closedCh:
+		return false
+	case <-timer.C:
+		return !r.closed.Load()
+	}
+}
+
 func (r *Runtime) BaseURL() string {
 	if r == nil || r.listener == nil {
 		return ""
@@ -650,6 +763,9 @@ func (r *Runtime) Close(ctx context.Context) error {
 	}
 	r.closeOnce.Do(func() {
 		r.closed.Store(true)
+		if r.closedCh != nil {
+			close(r.closedCh)
+		}
 		r.status.beginDrain()
 		var failures []error
 		if err := r.stopAssistantStartup(ctx); err != nil {
@@ -729,6 +845,13 @@ func (r *Runtime) Close(ctx context.Context) error {
 				failures = append(failures, fmt.Errorf("关闭本地目录挂载索引：%w", err))
 			}
 		}
+		if r.readDB != nil {
+			if readSQL, err := r.readDB.DB(); err == nil {
+				if err := readSQL.Close(); err != nil {
+					failures = append(failures, err)
+				}
+			}
+		}
 		if sqlDB, err := r.db.DB(); err == nil {
 			if err := sqlDB.Close(); err != nil {
 				failures = append(failures, err)
@@ -762,8 +885,9 @@ func desktopCORSMiddleware() gin.HandlerFunc {
 			c.Header("Access-Control-Allow-Private-Network", "true")
 		}
 		c.Header("Access-Control-Allow-Headers", "Accept, Authorization, Content-Type, Traceparent, X-Desktop-Token, X-Beeftv-UI-Bootstrap, X-Beeftv-Ui-Session, X-Beeftv-Observer-Mode, X-Canvas-Trace-ID, X-Canvas-Stream-Client, X-Idempotency-Key, X-Canvas-Scene, X-Canvas-Upstream-URL, X-Canvas-Upstream-Format, X-Canvas-Upstream-Base-URL, X-Canvas-Upstream-Headers")
-		c.Header("Access-Control-Expose-Headers", "X-Request-ID, X-Canvas-Trace-ID, X-Diagnostic-Bundle-ID, X-Diagnostic-Schema-Version, X-Canvas-Failure-Category")
+		c.Header("Access-Control-Expose-Headers", "X-Request-ID, X-Canvas-Trace-ID, X-Diagnostic-Bundle-ID, X-Diagnostic-Schema-Version, X-Canvas-Failure-Category, X-Beeftv-Turn-Admission")
 		c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+		c.Header("Access-Control-Max-Age", "600")
 		if c.Request.Method == http.MethodOptions {
 			c.AbortWithStatus(http.StatusNoContent)
 			return

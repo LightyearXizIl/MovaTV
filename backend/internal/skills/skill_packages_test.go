@@ -293,8 +293,8 @@ func TestBuiltinSeedSkillsIncludeLuckyPlusOnePackagesAndAuxiliaryFiles(t *testin
 	if err != nil {
 		t.Fatalf("AddedSkills: %v", err)
 	}
-	if len(addedByDefault) != 16 {
-		t.Fatalf("AddedSkills count = %d, want 16 default-added skills (3 lucky加一 + 13 official BeefTV)", len(addedByDefault))
+	if len(addedByDefault) != 20 {
+		t.Fatalf("AddedSkills count = %d, want 20 default-added skills (3 lucky加一 + 17 official BeefTV)", len(addedByDefault))
 	}
 
 	expected := []struct {
@@ -727,7 +727,40 @@ func TestBuiltinSeedCommercialH3SkillsLoadAndValidateCleanly(t *testing.T) {
 			name:         "爆款视频复刻",
 			tag:          "social",
 			defaultAdded: true,
-			contains:     []string{"detectScenes", "sceneCutsMs", "media.transcribe", "media.review", "canvas.video.extract_frames", "480p", "768p"},
+			contains: []string{
+				"detectScenes",
+				"sceneCutsMs",
+				"canvas.video.split_shots",
+				"media.transcribe",
+				"media.review",
+				"mode=\"audio\"",
+				"canvas.video.extract_frames",
+				"canvas.script.prepare",
+				"asset.entity.upsert",
+				"seedance-2.5",
+				"seedance-clip-writer",
+				"sourceStartMs",
+				"480p",
+				"768p",
+				"路线 A",
+				"路线 B",
+				"路线 C",
+				"replace_element",
+				"保留 / 替换清单",
+				"参考素材职责映射表",
+				"空间三层",
+				"单人空场地摆拍缩水",
+				"no on-screen text",
+				"regenerate",
+				"5 秒",
+				"canvas.video.separate_audio",
+				"NO background music",
+				"happywan",
+				"无声视频",
+				"4 句替换公式",
+				"共享场景卡",
+				"先做一次本地免费 `media.transcribe`",
+			},
 		},
 		{
 			id:           "product-multilingual-ugc",

@@ -1,5 +1,6 @@
 import { useRef, useState } from "react";
-import { Drawer, Modal } from "antd";
+import { Drawer } from "antd";
+import { AppModal } from "@/components/ui/product/app-modal";
 import { ArrowDownUp, Check, Download, FolderPlus, Trash2 } from "lucide-react";
 
 import { AssetMediaPreview } from "@/components/asset-media-preview";
@@ -135,7 +136,7 @@ export function GenerationHistorySurface({
                                 {visibleHistoryAssets.filter((asset) => historyDay(asset.updatedAt) === date).map((asset) => {
                                     const savedToLibrary = isWorkspacePersonalLibraryAsset(asset);
                                     return (
-                                        <article key={asset.id} data-onboarding-task-id={asset.metadata?.taskId} className="generation-history-card" title={asset.title} aria-label={`查看生成结果：${asset.title}`} role="button" tabIndex={0} onClick={() => setPreviewAsset(asset)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); setPreviewAsset(asset); } }}>
+                                        <article key={asset.id} className="generation-history-card" title={asset.title} aria-label={`查看生成结果：${asset.title}`} role="button" tabIndex={0} onClick={() => setPreviewAsset(asset)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); setPreviewAsset(asset); } }}>
                                             <div className="generation-history-thumb">
                                                 <AssetMediaPreview asset={asset} alt={asset.title} className="size-full object-cover" hoverPlayDelayMs={100} fallback={<GenerationHistoryMissingPreview asset={asset} />} />
                                                 <span className="generation-history-badge">AI生成</span>
@@ -176,7 +177,7 @@ export function GenerationHistorySurface({
                     onSelectExternalSource={onSelectExternalSource}
                 />
             </WorkspacePage>
-            <Modal
+            <AppModal
                 className="library-modal library-confirm-modal"
                 title="永久删除生成素材"
                 open={pendingDelete.length > 0}
@@ -190,7 +191,7 @@ export function GenerationHistorySurface({
                 cancelText="取消"
             >
                 {pendingDelete.length === 1 ? `删除「${pendingDelete[0].title}」后将无法恢复。` : `删除已选择的 ${pendingDelete.length} 个素材后将无法恢复。`}仍被画布或任务引用的文件会保留，其余文件将同步清理。
-            </Modal>
+            </AppModal>
             <Drawer className="assets-generation-preview-drawer" open={Boolean(previewAsset)} title={previewAsset?.title || "生成结果预览"} onClose={() => setPreviewAsset(null)} size="default">
                 {previewAsset ? <div className="generation-history-preview space-y-4">{previewAsset.kind === "video" && (previewAsset.data.url || previewAsset.data.storageKey) ? <AssetVideoPreview key={previewAsset.id} storageKey={previewAsset.data.storageKey} url={previewAsset.data.url} title={previewAsset.title} className="generation-history-preview-media" /> : <AssetMediaPreview asset={previewAsset} alt={previewAsset.title} className="generation-history-preview-media" fallback={<GenerationHistoryMissingPreview asset={previewAsset} />} />}<div className="generation-history-preview-meta"><strong>{previewAsset.title}</strong><span>{previewAsset.kind === "video" ? "视频" : previewAsset.kind === "audio" ? "音频" : "图片"} · 本地生成</span><span>来源：{previewAsset.source || "生成任务"}</span>{typeof previewAsset.metadata?.taskId === "string" ? <span>任务 ID：{previewAsset.metadata.taskId}</span> : null}{typeof previewAsset.metadata?.generationEffectKey === "string" ? <span>生成标识：{previewAsset.metadata.generationEffectKey}</span> : null}</div><AssetGenerationPromptSection asset={previewAsset} /></div> : null}
             </Drawer>

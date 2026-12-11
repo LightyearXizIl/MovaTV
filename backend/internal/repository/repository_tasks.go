@@ -32,7 +32,7 @@ func (r *Repository) CleanupDuplicateTaskPayloads() error {
 
 func (r *Repository) Task(id string) (*model.Task, error) {
 	var task model.Task
-	if err := r.db.First(&task, "id = ?", id).Error; err != nil {
+	if err := r.reader().First(&task, "id = ?", id).Error; err != nil {
 		return nil, err
 	}
 	return &task, nil
@@ -40,7 +40,7 @@ func (r *Repository) Task(id string) (*model.Task, error) {
 
 func (r *Repository) TaskForUser(userID string, id string) (*model.Task, error) {
 	var task model.Task
-	if err := r.db.First(&task, "id = ? AND user_id = ?", id, userID).Error; err != nil {
+	if err := r.reader().First(&task, "id = ? AND user_id = ?", id, userID).Error; err != nil {
 		return nil, err
 	}
 	return &task, nil
@@ -48,7 +48,7 @@ func (r *Repository) TaskForUser(userID string, id string) (*model.Task, error) 
 
 func (r *Repository) ActiveTaskCountForUser(userID string) (int64, error) {
 	var count int64
-	err := r.db.Model(&model.Task{}).Where("user_id = ? AND status IN ?", userID, []model.TaskStatus{model.TaskStatusQueued, model.TaskStatusRunning}).Count(&count).Error
+	err := r.reader().Model(&model.Task{}).Where("user_id = ? AND status IN ?", userID, []model.TaskStatus{model.TaskStatusQueued, model.TaskStatusRunning}).Count(&count).Error
 	return count, err
 }
 
@@ -57,7 +57,7 @@ func (r *Repository) ActiveTaskCountForProjectIDs(userID string, projectIDs []st
 		return 0, nil
 	}
 	var count int64
-	err := r.db.Model(&model.Task{}).
+	err := r.reader().Model(&model.Task{}).
 		Where("user_id = ? AND project_id IN ? AND status IN ?", userID, projectIDs, []model.TaskStatus{model.TaskStatusQueued, model.TaskStatusRunning}).
 		Count(&count).Error
 	return count, err
@@ -150,6 +150,32 @@ func (r *Repository) UpdateTaskProviderState(id string, providerRequestID string
 		updates["provider_request_id"] = strings.TrimSpace(providerRequestID)
 	}
 	return r.db.Model(&model.Task{}).Where("id = ?", id).Updates(updates).Error
+}
+
+// CreateManagedBusyRetryAttempt 在单事务内校验当前运行租约与轮次，清空前次未扣费失败留下的
+// provider/settlement 字段后再写入新的 RouteAttempt，避免取消或租约易主后写脏状态，也避免新尝试误续查旧任务。
+func (r *Repository) CreateManagedBusyRetryAttempt(taskID string, owner string, routeRun int, attempt *model.RouteAttempt) error {
+	return r.db.Transaction(func(tx *gorm.DB) error {
+		result := r.taskLeaseWriter(tx.Model(&model.Task{}), owner).
+			Where("id = ? AND status = ? AND route_run = ?", taskID, model.TaskStatusRunning, routeRun).
+			Updates(map[string]any{
+				"provider_request_id":     "",
+				"image_job_id":            "",
+				"poll_stage":              "",
+				"next_poll_at":            nil,
+				"beef_billing_state":      nil,
+				"beef_usage_state":        nil,
+				"beef_reconcile_deadline": nil,
+				"updated_at":              time.Now(),
+			})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return ErrTaskStateConflict
+		}
+		return tx.Create(attempt).Error
+	})
 }
 
 func (r *Repository) DeferRunningTaskForProviderPoll(id string, owner string, stage string, delay time.Duration, diagnostics ...*model.TaskFailureDiagnostics) error {

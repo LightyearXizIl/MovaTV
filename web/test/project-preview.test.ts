@@ -17,15 +17,17 @@ const node = (id: string, type: CanvasNodeType, metadata: CanvasNodeData["metada
 });
 
 describe("project library covers", () => {
-    test("finds media beyond the fourth node and inside another canvas of the same project", () => {
+    test("finds media beyond the fourth node on the project canvas without bleeding across legacy sibling canvases", () => {
         const rootNodes = Array.from({ length: 5 }, (_, index) => node(`text-${index}`, CanvasNodeType.Text));
+        const rootImage = node("root-image", CanvasNodeType.Image, { content: "https://example.com/root.png" });
         const childImage = node("child-image", CanvasNodeType.Image, { content: "https://example.com/image.png" });
         const projects = [
-            { id: "root", workspaceProjectId: "root", createdAt: "2026-01-01", updatedAt: "2026-01-01", nodes: rootNodes },
+            { id: "root", workspaceProjectId: "root", createdAt: "2026-01-01", updatedAt: "2026-01-01", nodes: [...rootNodes, rootImage] },
             { id: "child", workspaceProjectId: "root", createdAt: "2026-01-02", updatedAt: "2026-01-02", nodes: [childImage] },
         ];
         expect(typeof workspaceProject.previewNodesForWorkspaceProject).toBe("function");
-        expect(workspaceProject.previewNodesForWorkspaceProject(projects, "root")).toEqual([childImage]);
+        expect(workspaceProject.previewNodesForWorkspaceProject(projects, "root")).toEqual([rootImage]);
+        expect(workspaceProject.previewNodesForWorkspaceProject(projects, "child")).toEqual([childImage]);
     });
 
     test("uses a persisted image key even when its transient URL is absent", () => {
@@ -52,12 +54,5 @@ describe("project library covers", () => {
         const css = readStyleSheet("../src/styles/workspace-product.css");
         expect(component).not.toContain('<span className="canvas-project-empty-image" aria-hidden="true" />');
         expect(css).not.toContain(".canvas-project-empty-image { width: 64px; height: 48px;");
-    });
-
-    test("home recents use the same complete project preview as the library", () => {
-        const home = readFileSync(new URL("../src/pages/home/index.tsx", import.meta.url), "utf8");
-        const dashboard = readFileSync(new URL("../src/pages/home/home-dashboard.tsx", import.meta.url), "utf8");
-        expect(home).toContain("previewNodesForWorkspaceProject(localProjects, project.id)");
-        expect(dashboard).toContain("<ProjectPreview project={{ id: project.id, nodes: project.previewNodes }}");
     });
 });

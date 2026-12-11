@@ -12,6 +12,7 @@ import (
 
 	"infinite-canvas/backend/internal/beeftv"
 	"infinite-canvas/backend/internal/generation"
+	"infinite-canvas/backend/internal/protocol"
 )
 
 func TestNoAvailableChannelIsNotUserRateLimiting(t *testing.T) {
@@ -656,5 +657,108 @@ func TestClassifyManagedMediaTaskErrorRefinesSanitizedMessage(t *testing.T) {
 	fallbackFailure := generation.ClassifyError(fallbackErr)
 	if fallbackFailure.Category != generation.CategoryModerationOutput || fallbackFailure.Uncertain || fallbackFailure.TaskID != "med_fallback_123456" {
 		t.Fatalf("non-pending unknown category fallback misclassified as uncertain: %+v", fallbackFailure)
+	}
+}
+
+func TestConsumedInputGuardPreservesMessageThroughClassifyError(t *testing.T) {
+	meta := protocol.Metadata{
+		ID:         "seedance-videos-compatible",
+		Name:       "Seedance Compatible /videos",
+		Categories: []protocol.Capability{protocol.CapabilityVideo},
+		ConsumedInputs: &protocol.ConsumedInputs{
+			Images:     true,
+			MultiImage: true,
+			Draft:      true,
+		},
+	}
+	err := protocol.ValidateConsumedRequestInputs(meta, protocol.GenerationRequest{
+		Capability: protocol.CapabilityVideo,
+		Images: []protocol.MediaReference{
+			{URL: "https://example.com/1.png", Role: "first_frame"},
+			{URL: "https://example.com/2.png", Role: "last_frame"},
+		},
+		Extra: map[string]any{"explicitEndFrame": true},
+	})
+	if err == nil {
+		t.Fatal("expected last_frame validation error")
+	}
+	failure := generation.ClassifyError(generation.RequestPreparationError{Cause: err})
+	if failure.Category != generation.CategoryInvalidParams {
+		t.Fatalf("category = %s, want %s (%+v)", failure.Category, generation.CategoryInvalidParams, failure)
+	}
+	if !strings.Contains(failure.Reason, "尾帧") || !strings.Contains(failure.UserMessage(), "尾帧") {
+		t.Fatalf("ClassifyError swallowed consumed-input error message: %+v", failure)
+	}
+
+	// Disconnected videoEndFrameNodeId with no matching image must not trigger explicitEndFrame.
+	req := generation.ProtocolRequestFromInput(generation.Input{
+		Mode:     "video",
+		Prompt:   "text only",
+		Config:   generation.Config{Model: "seedance-2.5", InterfaceType: "seedance-videos-compatible"},
+		Metadata: map[string]interface{}{"videoEndFrameNodeId": "deleted-node-id"},
+	})
+	if _, has := req.Extra["explicitEndFrame"]; has {
+		t.Fatalf("stale disconnected videoEndFrameNodeId must not set explicitEndFrame: %+v", req.Extra)
+	}
+	if err := protocol.ValidateConsumedRequestInputs(meta, req); err != nil {
+		t.Fatalf("text-only request with stale frame node ID should pass: %v", err)
+	}
+}
+
+func TestReferenceUpload429PreservesUnsentCategoryWithRateLimitCopy(t *testing.T) {
+	throttled := &generation.ReferenceUploadError{
+		Meta:       generation.ReferenceUploadMeta{Kind: "image", Index: 1, Stage: "create", Attempt: 4},
+		HTTPStatus: http.StatusTooManyRequests,
+		RequestID:  "req_429_burst",
+		Cause: &beeftv.MediaHTTPError{
+			StatusCode: http.StatusTooManyRequests,
+			TaskError:  beeftv.MediaTaskError{Code: "throttled", Message: "too many requests"},
+			RequestID:  "req_429_burst",
+		},
+	}
+	failure := generation.ClassifyError(throttled)
+	if failure.Category != generation.CategoryReferenceUploadFailed {
+		t.Fatalf("category = %s, want %s", failure.Category, generation.CategoryReferenceUploadFailed)
+	}
+	if failure.ProviderCode != "reference_upload_rate_limited" {
+		t.Fatalf("providerCode = %s, want reference_upload_rate_limited", failure.ProviderCode)
+	}
+	if !strings.Contains(failure.Reason, "过于频繁") || !strings.Contains(failure.Reason, "尚未开始生成") {
+		t.Fatalf("unexpected 429 reason: %+v", failure)
+	}
+	if strings.Contains(failure.Action, "对象存储") {
+		t.Fatalf("429 action must not blame object storage: %+v", failure)
+	}
+
+	guardErr := &generation.ReferenceUploadError{
+		Meta:       generation.ReferenceUploadMeta{Kind: "image", Index: 1, Stage: "create", Attempt: 1},
+		HTTPStatus: http.StatusTooManyRequests,
+		Code:       "upload_without_usage_limit",
+		Detail:     "近期上传参考素材较多但未发起生成任务",
+		RequestID:  "req_429_guard",
+		Cause: generation.HTTPError{
+			StatusCode: http.StatusTooManyRequests,
+			Body:       `{"error":{"code":"upload_without_usage_limit","message":"近期上传参考素材较多但未发起生成任务"}}`,
+			RequestID:  "req_429_guard",
+		},
+	}
+	guardFailure := generation.ClassifyError(guardErr)
+	if guardFailure.Category != generation.CategoryReferenceUploadFailed {
+		t.Fatalf("guard category = %s, want %s", guardFailure.Category, generation.CategoryReferenceUploadFailed)
+	}
+	if !strings.Contains(guardFailure.Reason, "未发起生成任务") {
+		t.Fatalf("guard reason should surface server quota-guard guidance: %+v", guardFailure)
+	}
+	if strings.Count(guardFailure.UserMessage(), "请先使用已上传素材") != 1 {
+		t.Fatalf("guard message must not duplicate guidance sentence: %s", guardFailure.UserMessage())
+	}
+
+	// User cancellation during reference upload must still classify as CategoryCancelled.
+	canceled := &generation.ReferenceUploadError{
+		Meta:  generation.ReferenceUploadMeta{Kind: "image", Index: 1, Stage: "put", Attempt: 1},
+		Cause: context.Canceled,
+	}
+	if got := generation.ClassifyError(canceled); got.Category != generation.CategoryCancelled {
+		t.Fatalf("canceled reference upload category = %s, want %s", got.Category, generation.CategoryCancelled)
 	}
 }

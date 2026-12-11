@@ -31,6 +31,15 @@ type AssistantScope struct {
 	ProjectReference func(kind, id string) error // Go-only DB resolver, never model supplied.
 }
 
+// IDSet builds a string lookup map for scope allowlists.
+func IDSet(ids []string) map[string]bool {
+	m := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		m[id] = true
+	}
+	return m
+}
+
 // Visible uses the same operation policy published to the official Pi host.
 func (s *AssistantScope) Visible(op *operations.Op) bool {
 	if s == nil {
@@ -100,7 +109,7 @@ func (s *AssistantScope) Allows(op *operations.Op, params json.RawMessage) error
 			return nil
 		}
 		return denied("只能读取当前画布所属项目的创作设定集")
-	case "skill.catalog", "skill.market.search", "skill.market.get", "skill.market.file":
+	case "skill.catalog", "skill.market.search", "skill.market.get", "skill.market.file", "media.compile_facts":
 		return nil
 	case "web.search", "web.fetch",
 		"workspace.channel.list", "workspace.channel.probe", "workspace.channel.upsert",
@@ -148,16 +157,20 @@ func (s *AssistantScope) Allows(op *operations.Op, params json.RawMessage) error
 			return nil
 		}
 		return denied("这个素材与当前画布无关，也没有被本次对话引用")
-	case "media.overview", "media.inspect", "media.check", "media.review", "media.transcribe":
+	case "media.overview", "media.inspect", "media.check", "media.review", "media.analyze_facts", "media.transcribe":
 		if args.CanvasID != s.CanvasID {
 			return denied("只能检查当前画布关联的媒体")
 		}
 		nodeID := strings.TrimSpace(args.NodeID)
 		assetID := strings.TrimSpace(args.AssetID)
+		resourceID := strings.TrimSpace(args.ResourceID)
 		if nodeID != "" && assetID == "" {
 			return nil
 		}
 		if assetID != "" && nodeID == "" && (s.AssetIDs[assetID] || s.projectReferenceAllowed("asset", assetID)) {
+			return nil
+		}
+		if nodeID == "" && assetID == "" && resourceID != "" && s.ResourceIDs[resourceID] {
 			return nil
 		}
 		return denied("这个媒体未关联到当前画布或本次对话")

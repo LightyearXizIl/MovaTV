@@ -87,6 +87,7 @@ export type DesktopRuntimeBinding = {
     ChooseAutoDownloadDirectory?: () => Promise<DesktopAutoDownloadSettings>;
     ResetAutoDownloadDirectory?: () => Promise<DesktopAutoDownloadSettings>;
     OpenAutoDownloadDirectory?: () => Promise<void>;
+    OpenAssistantPersonalizationDirectory?: () => Promise<void>;
     SaveAutoDownloadedMedia?: (fileName: string, resourceID: string, projectName: string) => Promise<DesktopAutoDownloadSaveResult>;
     SaveOwnedArtifact?: (fileName: string, data: string) => Promise<boolean>;
     SaveOwnedArchive?: (fileName: string, entries: Array<{ name: string; resourceId?: string; data?: string }>) => Promise<boolean>;
@@ -101,6 +102,8 @@ export type DesktopRuntimeBinding = {
     OpenBeefTVX?: () => Promise<void>;
     OpenBeefTVWebsite?: () => Promise<void>;
     OpenBeefTVGitHub?: () => Promise<void>;
+    OpenWorkspaceWindow?: (targetPath: string, title: string, theme: string) => Promise<{ status: "opened" | "focused" | "current"; windowId?: string; canvasId?: string }>;
+    SyncMainWindowState?: (canvasId: string, title: string, theme: string) => Promise<boolean>;
 };
 
 export type DesktopStorageUsage = { dataDir: string; usedBytes: number; freeBytes: number; previousDir?: string; previousBytes?: number };

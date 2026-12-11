@@ -28,8 +28,6 @@
 | `duration` | integer | 否 | `duration/seconds` | 时长秒数。 |
 | `aspectRatio` | string | 否 | `ratio/aspect_ratio/size` | 画幅比例或尺寸。 |
 | `resolution` | string | 否 | `resolution` | 分辨率档位。 |
-| `generateAudio` | boolean | 否 | `generate_audio` | 是否生成音频。 |
-| `watermark` | boolean | 否 | `watermark` | 水印开关。 |
 | `providerOptions` | object | 否 | `provider-specific fields` | 插件命名空间内的厂商扩展字段。 |
 
 ## 上游请求模板逐字段清单
@@ -46,7 +44,7 @@
 | `create.body.mode` | `{"$if":{"condition":{"$or":[{"$gt":[{"$len":{"$filter":{"from":{"$sortByOrder":{"$ref":"request.images"}},"as":"media","where":{"$in":[{"$ref":"media.role"},["reference_image","subject_reference","style_reference"]]}}}},0]},{"$gt":[{"$len":{"$ref":"request.videos"}},0]},{"$gt":[{"$len":{"$ref":"request.audios"}},0]}]},"then":"reference","else":{"$if":{"condition":{"$gt":[{"$len":{"$ref":"request.images"}},0]},"then":"keyframe","else":"text"}}}}` |
 | `create.body.seconds` | `{"$toString":{"$ref":"request.duration"}}` |
 | `create.body.size` | `{"$upper":{"$coalesce":[{"$ref":"request.resolution"},"720P"]}}` |
-| `create.body.aspect_ratio` | `{"$coalesce":[{"$ref":"request.aspectRatio"},"16:9"]}` |
+| `create.body.aspect_ratio` | `{"$if":{"condition":{"$and":[{"$not":{"$or":[{"$gt":[{"$len":{"$filter":{"from":{"$sortByOrder":{"$ref":"request.images"}},"as":"media","where":{"$in":[{"$ref":"media.role"},["reference_image","subject_reference","style_reference"]]}}}},0]},{"$gt":[{"$len":{"$ref":"request.videos"}},0]},{"$gt":[{"$len":{"$ref":"request.audios"}},0]}]}},{"$gt":[{"$len":{"$ref":"request.images"}},0]}]},"then":null,"else":{"$coalesce":[{"$ref":"request.aspectRatio"},"16:9"]}}}` |
 | `create.body.n` | `{"$coalesce":[{"$ref":"request.output.count"},1]}` |
 | `create.body.first_frame` | `{"$if":{"condition":{"$not":{"$or":[{"$gt":[{"$len":{"$filter":{"from":{"$sortByOrder":{"$ref":"request.images"}},"as":"media","where":{"$in":[{"$ref":"media.role"},["reference_image","subject_reference","style_reference"]]}}}},0]},{"$gt":[{"$len":{"$ref":"request.videos"}},0]},{"$gt":[{"$len":{"$ref":"request.audios"}},0]}]}},"then":{"$omitEmpty":{"$coalesce":[{"$first":{"$map":{"from":{"$filter":{"from":{"$sortByOrder":{"$ref":"request.images"}},"as":"media","where":{"$in":[{"$ref":"media.role"},["first_frame"]]}}},"as":"media","in":{"$ref":"media.value"}}}},{"$first":{"$map":{"from":{"$sortByOrder":{"$ref":"request.images"}},"as":"media","in":{"$ref":"media.value"}}}}]}},"else":null}}` |
 | `create.body.last_frame` | `{"$if":{"condition":{"$not":{"$or":[{"$gt":[{"$len":{"$filter":{"from":{"$sortByOrder":{"$ref":"request.images"}},"as":"media","where":{"$in":[{"$ref":"media.role"},["reference_image","subject_reference","style_reference"]]}}}},0]},{"$gt":[{"$len":{"$ref":"request.videos"}},0]},{"$gt":[{"$len":{"$ref":"request.audios"}},0]}]}},"then":{"$omitEmpty":{"$first":{"$map":{"from":{"$filter":{"from":{"$sortByOrder":{"$ref":"request.images"}},"as":"media","where":{"$in":[{"$ref":"media.role"},["last_frame"]]}}},"as":"media","in":{"$ref":"media.value"}}}}},"else":null}}` |
@@ -194,20 +192,6 @@
             "required": false,
             "mapping": "resolution",
             "description": "分辨率档位。"
-          },
-          {
-            "name": "generateAudio",
-            "type": "boolean",
-            "required": false,
-            "mapping": "generate_audio",
-            "description": "是否生成音频。"
-          },
-          {
-            "name": "watermark",
-            "type": "boolean",
-            "required": false,
-            "mapping": "watermark",
-            "description": "水印开关。"
           },
           {
             "name": "providerOptions",
@@ -578,12 +562,86 @@
               }
             },
             "aspect_ratio": {
-              "$coalesce": [
-                {
-                  "$ref": "request.aspectRatio"
+              "$if": {
+                "condition": {
+                  "$and": [
+                    {
+                      "$not": {
+                        "$or": [
+                          {
+                            "$gt": [
+                              {
+                                "$len": {
+                                  "$filter": {
+                                    "from": {
+                                      "$sortByOrder": {
+                                        "$ref": "request.images"
+                                      }
+                                    },
+                                    "as": "media",
+                                    "where": {
+                                      "$in": [
+                                        {
+                                          "$ref": "media.role"
+                                        },
+                                        [
+                                          "reference_image",
+                                          "subject_reference",
+                                          "style_reference"
+                                        ]
+                                      ]
+                                    }
+                                  }
+                                }
+                              },
+                              0
+                            ]
+                          },
+                          {
+                            "$gt": [
+                              {
+                                "$len": {
+                                  "$ref": "request.videos"
+                                }
+                              },
+                              0
+                            ]
+                          },
+                          {
+                            "$gt": [
+                              {
+                                "$len": {
+                                  "$ref": "request.audios"
+                                }
+                              },
+                              0
+                            ]
+                          }
+                        ]
+                      }
+                    },
+                    {
+                      "$gt": [
+                        {
+                          "$len": {
+                            "$ref": "request.images"
+                          }
+                        },
+                        0
+                      ]
+                    }
+                  ]
                 },
-                "16:9"
-              ]
+                "then": null,
+                "else": {
+                  "$coalesce": [
+                    {
+                      "$ref": "request.aspectRatio"
+                    },
+                    "16:9"
+                  ]
+                }
+              }
             },
             "n": {
               "$coalesce": [

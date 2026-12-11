@@ -6,6 +6,22 @@ import type { PortraitTextureSettings } from "@/lib/canvas/canvas-portrait-textu
 import type { StyleExecutionPlan } from "@/lib/canvas/style-profile";
 import type { CameraControlOptions } from "@/lib/canvas/camera-prompt-library";
 import type { SrtEntry, SubtitleHighlight, SubtitleStyle } from "@/types/timeline";
+import type { CompileFactsResult, FactOutputMode, MediaFactIR } from "@/services/api/operations";
+
+export type CanvasVideoReversePromptState = {
+    sourceNodeId: string;
+    reviewModel?: string;
+    chunksAnalyzed?: number;
+    factIR: MediaFactIR;
+    outputMode: FactOutputMode;
+    targetModel: string;
+    targetFamily?: string;
+    includeNegative: boolean;
+    includeAudio: boolean;
+    separateLocks: boolean;
+    replacementSubject?: string;
+    compiled?: CompileFactsResult;
+};
 
 export type MediaConversionNodeState = {
     schemaVersion: 1;
@@ -128,6 +144,13 @@ export type StoryboardAssetBinding = {
     nodeId: string;
     role: StoryboardAssetRole;
     priority: number;
+};
+
+export type BoundEntityVersionSnapshot = {
+    assetId: string;
+    title?: string;
+    version: number;
+    versionLabel?: string;
 };
 
 export type StoryboardCharacterReference = {
@@ -344,6 +367,7 @@ export type CanvasNodeMetadata = {
     watermark?: string;
     draft?: string;
     videoWebSearch?: string;
+    videoScenePreset?: string;
     audioVoice?: string;
     audioFormat?: string;
     audioSampleRate?: string;
@@ -352,6 +376,12 @@ export type CanvasNodeMetadata = {
     audioPitch?: string;
     audioVolume?: string;
     audioInstructions?: string;
+    audioMode?: "dubbing" | "stem_separation" | "video_translation";
+    videoTranslationTargetLanguage?: string;
+    videoTranslationDialogueEnhancement?: string;
+    videoTranslationAuxMode?: "none" | "glossaries" | "subtitle";
+    videoTranslationGlossaries?: Array<{ source: string; target: string }>;
+    videoTranslationSubtitleText?: string;
     references?: string[];
     naturalWidth?: number;
     naturalHeight?: number;
@@ -396,6 +426,12 @@ export type CanvasNodeMetadata = {
     referenceSetId?: string;
     referenceAssetNodeIds?: string[];
     assetBindings?: StoryboardAssetBinding[];
+    entityCategory?: "character" | "environment" | "prop";
+    entityRepresentationCount?: number;
+    entityVersion?: number;
+    entityLocked?: boolean;
+    entityProjectExclusive?: boolean;
+    boundEntityVersions?: BoundEntityVersionSnapshot[];
     characterName?: string;
     characterPrompt?: string;
     characterAliases?: string[];
@@ -482,6 +518,8 @@ export type CanvasNodeMetadata = {
     videoMiddleFrameTime?: number;
     videoH3Options?: import("@/lib/model-capabilities").VideoGenerationControls;
     videoReferenceOrder?: string[];
+    /** 连入当前视频节点的参考视频中，标记为「仅引用声音」的源节点 ID（生成时自动提取音轨、不传原画面人脸）。 */
+    videoAudioOnlyNodeIds?: string[];
     videoFrameSourceNodeId?: string;
     videoFrameTimeMs?: number;
     /** Traceability for media operations created from an existing video node. */
@@ -533,6 +571,8 @@ export type CanvasNodeMetadata = {
     versionPrimary?: boolean;
     copiedFromNodeId?: string;
     generationResultPlacement?: "replace-node" | "new-version";
+    /** 标注等画布中间产物仅随画布保存，不自动入素材库/项目资产（手动点击保存到素材库时再入库）。 */
+    skipAutoAssetLibrary?: boolean;
     directorSceneId?: string;
     directorShotId?: string;
     directorPreviewNodeId?: string;
@@ -586,7 +626,7 @@ export type CanvasNodeMetadata = {
         projectId?: string;
     };
     drawingId?: string;
-    drawingEngine?: "excalidraw";
+    drawingEngine?: "sketch" | "excalidraw";
     drawingRevision?: number;
     drawingUpdatedAt?: string;
     drawingPreviewStorageKey?: string;
@@ -632,6 +672,8 @@ export type CanvasNodeMetadata = {
     artCritique?: ArtCritiqueNodeState;
     /** 摄像机控制选项，启用后生成时自动追加摄影机/镜头/焦距/光圈提示词。 */
     cameraControl?: CameraControlOptions;
+    /** 视频反推提示词结构化事实 IR 与编译参数缓存，支持零重看、零成本即时切换输出形态与目标模型。 */
+    videoReversePrompt?: CanvasVideoReversePromptState;
     /** 全景节点配置：投影方式、生成方式和比例兜底开关。 */
     panoramaConfig?: {
         projection: "spherical" | "cylindrical";

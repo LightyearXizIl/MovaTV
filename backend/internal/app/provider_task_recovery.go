@@ -2,7 +2,6 @@ package app
 
 import (
 	"context"
-	"errors"
 	"strings"
 	"time"
 
@@ -62,21 +61,23 @@ func (s *Service) queryFailedVideoTask(ctx context.Context, task *model.Task, cl
 				if qErr != nil {
 					return nil, projection.Status, nil, qErr
 				}
-				if projection.BillingState != nil {
-					t.BeefBillingState = projection.BillingState
-				}
-				if projection.UsageState != nil {
-					t.BeefUsageState = projection.UsageState
-				}
-				if projection.ReconcileDeadline != nil {
-					value := time.Unix(*projection.ReconcileDeadline, 0).UTC().Format(time.RFC3339)
-					t.BeefReconcileDeadline = &value
+				if mq.OfficialManaged {
+					if projection.BillingState != nil {
+						t.BeefBillingState = projection.BillingState
+					}
+					if projection.UsageState != nil {
+						t.BeefUsageState = projection.UsageState
+					}
+					if projection.ReconcileDeadline != nil {
+						value := time.Unix(*projection.ReconcileDeadline, 0).UTC().Format(time.RFC3339)
+						t.BeefReconcileDeadline = &value
+					}
 				}
 				var res map[string]interface{}
 				if projection.Status == "completed" {
 					res, qErr = mq.Client.Result(queryCtx, projection, false)
 				} else if projection.Status == "failed" {
-					qErr = errors.New("原媒体任务未成功，请核对原任务结算")
+					qErr = &beeftv.MediaTaskError{Code: "media_generation_failed", Category: "async_failed", Message: "原媒体任务未成功，请核对原任务结算", UserMessage: "原媒体任务未成功，请核对原任务结算"}
 					if projection.Error != nil {
 						qErr = projection.Error
 					}

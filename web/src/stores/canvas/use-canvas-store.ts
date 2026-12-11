@@ -60,6 +60,7 @@ type CanvasStore = {
     importProject: (project: Partial<CanvasProject>, workspaceProjectId?: string) => string;
     openProject: (id: string) => CanvasProject | null;
     renameProject: (id: string, title: string) => void;
+    setProjectsArchived: (ids: readonly string[], archivedAt?: string | null) => void;
     deleteProjects: (ids: string[]) => void;
     restoreProject: (project: CanvasProject) => void;
     replaceProjects: (projects: CanvasProject[]) => void;
@@ -227,8 +228,31 @@ export const useCanvasStore = create<CanvasStore>()(
             renameProject: (id, title) => set((state) => {
                 const current = state.projects.find((project) => project.id === id);
                 const nextTitle = title.trim() || current?.title;
-                if (!current || current.title === nextTitle) return state;
-                return { projects: state.projects.map((project) => project === current ? { ...project, title: nextTitle!, updatedAt: new Date().toISOString() } : project) };
+                if (!current || (current.title === nextTitle && !current.canvasTitle)) return state;
+                return {
+                    projects: state.projects.map((project) => (
+                        project === current
+                            ? { ...project, title: nextTitle!, canvasTitle: undefined, updatedAt: new Date().toISOString() }
+                            : project
+                    )),
+                };
+            }),
+            setProjectsArchived: (ids, archivedAt) => set((state) => {
+                const targetIds = new Set(ids.filter(Boolean));
+                if (targetIds.size === 0) return state;
+                const nextArchivedAt = typeof archivedAt === "string" && archivedAt.trim() ? archivedAt.trim() : undefined;
+                let changed = false;
+                const projects = state.projects.map((project) => {
+                    if (!targetIds.has(project.id)) return project;
+                    if ((project.archivedAt || undefined) === nextArchivedAt) return project;
+                    changed = true;
+                    if (nextArchivedAt) {
+                        return { ...project, archivedAt: nextArchivedAt };
+                    }
+                    const { archivedAt: _removed, ...rest } = project;
+                    return rest;
+                });
+                return changed ? { projects } : state;
             }),
             deleteProjects: (ids) =>
                 set((state) => {

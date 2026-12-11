@@ -85,6 +85,12 @@ func TestMediaScopeAndReferenceCannotBeWidened(t *testing.T) {
 	if _, err := runMedia(ctx, "media.overview", json.RawMessage(`{"canvasId":"canvas","nodeId":"node","path":"/etc/passwd"}`)); err == nil {
 		t.Fatal("accepted model filesystem path")
 	}
+	if id, err := resolveMediaResource(ctx, mediaArgs{CanvasID: "canvas", ResourceID: "resource"}); err != nil || id != "resource" {
+		t.Fatalf("expected direct owned resourceId to resolve, got id=%q err=%v", id, err)
+	}
+	if _, err := resolveMediaResource(ctx, mediaArgs{CanvasID: "foreign", ResourceID: "resource"}); err == nil {
+		t.Fatal("accepted resourceId with foreign canvas")
+	}
 }
 
 func TestMediaResourceLocatorsUseStrictOwnedReferences(t *testing.T) {
@@ -529,6 +535,18 @@ func TestMediaDiscoveryExplainsEvidenceAndInspectionModes(t *testing.T) {
 			}
 			continue
 		}
+		if descriptor.ID == "media.analyze_facts" {
+			if descriptor.Replay != "unsafe" || len(schema.Properties["outputMode"].Enum) != 5 {
+				t.Fatal("media.analyze_facts discovery contract mismatch")
+			}
+			continue
+		}
+		if descriptor.ID == "media.compile_facts" {
+			if descriptor.Replay != "safe" || !slices.Contains(schema.Required, "factIR") {
+				t.Fatal("media.compile_facts discovery contract mismatch")
+			}
+			continue
+		}
 		if slices.Contains(schema.Required, "expectedVersion") != (descriptor.ID != "media.overview") {
 			t.Fatalf("%s discovery does not match the required media version", descriptor.ID)
 		}
@@ -570,8 +588,8 @@ func TestMediaDiscoveryExplainsEvidenceAndInspectionModes(t *testing.T) {
 			}
 		}
 	}
-	if len(seen) != 5 {
-		t.Fatal("incomplete media discovery")
+	if len(seen) != 7 {
+		t.Fatalf("incomplete media discovery: got %d", len(seen))
 	}
 }
 
@@ -809,5 +827,85 @@ func TestMediaCheckOptionValidationAndSceneParserBounds(t *testing.T) {
 	want := []int64{2000, 2750}
 	if !slices.Equal(got, want) {
 		t.Fatalf("parseMediaSceneCuts = %v, want %v", got, want)
+	}
+
+	freezeLog := strings.Join([]string{
+		"[Parsed_freezedetect_1 @ 0x1] lavfi.freezedetect.freeze_start: 0.3",
+		"[Parsed_freezedetect_1 @ 0x1] lavfi.freezedetect.freeze_end: 2.5",
+		"[Parsed_freezedetect_1 @ 0x1] lavfi.freezedetect.freeze_start: 5.0",
+	}, "\n")
+	freezes := parseMediaFreeze(freezeLog, 1000, 8000)
+	if len(freezes) != 2 || freezes[0] != (MediaInterval{1300, 3500}) || freezes[1] != (MediaInterval{6000, 8000}) {
+		t.Fatalf("parseMediaFreeze = %+v, want [{1300 3500} {6000 8000}]", freezes)
+	}
+
+	loudLog := "Summary:\n  Integrated loudness:\n    I:         -23.6 LUFS\n  True peak:\n    Peak:       -8.4 dBFS\n"
+	lufs, peak := parseMediaLoudness(loudLog)
+	if lufs == nil || *lufs != -23.6 || peak == nil || *peak != -8.4 {
+		t.Fatalf("parseMediaLoudness = (%v, %v), want (-23.6, -8.4)", lufs, peak)
+	}
+}
+
+func TestMediaCheckDetectsFreezeAndIntegratedLoudness(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg required")
+	}
+	output := filepath.Join(t.TempDir(), "static-av.mp4")
+	cmd := exec.Command("ffmpeg", "-v", "error", "-y",
+		"-f", "lavfi", "-i", "color=c=navy:s=160x90:r=10:d=3",
+		"-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+		"-c:v", "libx264", "-c:a", "aac", output)
+	if raw, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("fixture: %v %s", err, raw)
+	}
+	data, err := os.ReadFile(output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := &mediaDomain{owner: "owner", data: data, mimeType: "video/mp4"}
+	overview, err := mediaTestCall(t, d, "media.overview", mediaArgs{CanvasID: "canvas", NodeID: "node"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checked, err := mediaTestCall(t, d, "media.check", mediaArgs{
+		CanvasID:        "canvas",
+		NodeID:          "node",
+		ExpectedVersion: overview.Source.Version,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(checked.FreezeIntervals) == 0 || (checked.FreezeIntervals[0].EndMs-checked.FreezeIntervals[0].StartMs) < 1500 {
+		t.Fatalf("expected freeze interval on static 3s video, got %+v", checked.FreezeIntervals)
+	}
+	if checked.LoudnessLUFS == nil || *checked.LoudnessLUFS > -12 || *checked.LoudnessLUFS < -30 {
+		val := 0.0
+		if checked.LoudnessLUFS != nil {
+			val = *checked.LoudnessLUFS
+		}
+		t.Fatalf("expected finite integrated loudness LUFS near -22, got ptr=%v val=%.2f", checked.LoudnessLUFS, val)
+	}
+	if checked.TruePeakDBFS == nil {
+		t.Fatalf("expected truePeakDbfs populated")
+	}
+
+	// Verify media.overview with evidence.checks=true also preserves freezeIntervals & loudness fields.
+	startMs := int64(0)
+	endMs := int64(3000)
+	bundled, err := mediaTestCall(t, d, "media.overview", mediaArgs{
+		CanvasID: "canvas",
+		NodeID:   "node",
+		Evidence: &mediaEvidenceRequest{
+			StartMs: &startMs,
+			EndMs:   &endMs,
+			Modes:   []string{"frames"},
+			Checks:  true,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bundled.FreezeIntervals) == 0 || bundled.LoudnessLUFS == nil || bundled.TruePeakDBFS == nil {
+		t.Fatalf("expected media.overview(evidence.checks=true) to preserve freezeIntervals & loudness, got freezes=%+v lufs=%v peak=%v", bundled.FreezeIntervals, bundled.LoudnessLUFS, bundled.TruePeakDBFS)
 	}
 }

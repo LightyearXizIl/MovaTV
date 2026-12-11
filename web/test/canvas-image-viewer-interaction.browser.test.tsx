@@ -222,6 +222,13 @@ beforeAll(async () => {
                         msg: "ok",
                     });
                 }
+                if (reqResId === "res-legacy-4k") {
+                    return Response.json({
+                        code: 0,
+                        data: { resource: { id: reqResId, status: "ready", width: 4096, height: 2048, size: 8388608, mimeType: "image/png" } },
+                        msg: "ok",
+                    });
+                }
                 return Response.json({
                     code: 0,
                     data: { resource: { id: reqResId, status: "ready", width: 1600, height: 900, size: 65536, mimeType: "image/png" } },
@@ -245,7 +252,11 @@ afterAll(async () => {
 });
 
 test("viewer keyboard navigation does not steal ArrowLeft from compare slider and aligns mismatched aspect-ratio clips", async () => {
-    await new Promise((r) => setTimeout(r, 300));
+    await page.waitForFunction(() => {
+        const history = window.__viewerHarness?.getNode().metadata?.imageHistory;
+        const filmstrip = document.querySelectorAll("[data-testid^='canvas-image-filmstrip-item-']");
+        return filmstrip.length === 4 && history?.some((entry) => entry.id === "task-v0:0");
+    }, undefined, { timeout: 5000 });
     const settled = await page.evaluate(() => ({
         filmstripCount: document.querySelectorAll("[data-testid^='canvas-image-filmstrip-item-']").length,
         persistedIds: (window.__viewerHarness?.getNode().metadata?.imageHistory || []).map((entry) => entry.id),
@@ -690,4 +701,24 @@ test("resolves standalone protected /api/resources URLs without a node, enforces
         page.getByRole("button", { name: "下载视频" }).click(),
     ]);
     expect(videoDownload.suggestedFilename()).toBe("镜头1.v2.mov");
-}, 20000);
+
+    // (8) Legacy 2048-capped 4K node self-heals pixel dimensions from backend resource metadata AND export menu survives WebKit null-relatedTarget blur with inline feedback.
+    await page.evaluate(() => window.__viewerHarness!.loadLegacy2048Capped4KNode());
+    await page.waitForSelector("[data-testid='canvas-image-viewer-modal']", { timeout: 5000 });
+    await page.waitForFunction(() => {
+        const text = document.querySelector("[data-testid='canvas-image-info-sidebar']")?.textContent || "";
+        return text.includes("4096 × 2048 px");
+    }, undefined, { timeout: 5000 });
+    const triggerBtn = page.getByRole("button", { name: "下载与复制图片" });
+    await triggerBtn.click();
+    // Simulate WebKit/WKWebView blur (relatedTarget === null) on trigger before click completes on menu button.
+    await triggerBtn.evaluate((el) => el.dispatchEvent(new FocusEvent("blur", { bubbles: true, relatedTarget: null })));
+    const downloadMenuItem = page.getByTestId("canvas-image-download");
+    await downloadMenuItem.waitFor({ state: "visible", timeout: 2000 });
+    const [legacyDownload] = await Promise.all([
+        page.waitForEvent("download"),
+        downloadMenuItem.click(),
+    ]);
+    expect(legacyDownload.suggestedFilename()).toBe("旧版4K图.svg");
+    await page.waitForSelector("[data-testid='media-export-feedback']", { timeout: 3000 });
+}, 25000);

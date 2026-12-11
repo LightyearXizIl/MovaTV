@@ -1,6 +1,7 @@
 package workspacesettings
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -10,6 +11,7 @@ import (
 
 func boolPtr(v bool) *bool       { return &v }
 func stringPtr(v string) *string { return &v }
+func intPtr(v int) *int          { return &v }
 
 func TestServiceDefaultsPatchReloadAndBroadcast(t *testing.T) {
 	dataDir := t.TempDir()
@@ -26,7 +28,7 @@ func TestServiceDefaultsPatchReloadAndBroadcast(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Get() err = %v", err)
 	}
-	if initial.Revision != 0 || initial.Preferences.Theme != "dark" || initial.Preferences.VideoDefaultAudio != "model" || initial.Preferences.AutoDownloadEnabled || initial.Preferences.TaskCompletionSoundPreset != "chime" {
+	if initial.Revision != 0 || initial.Preferences.Theme != "dark" || initial.Preferences.VideoDefaultAudio != "model" || initial.Preferences.AutoDownloadEnabled || initial.Preferences.TaskCompletionSoundPreset != "chime" || initial.Preferences.TaskCompletionSoundVolume != DefaultTaskCompletionSoundVolume {
 		t.Fatalf("unexpected initial snapshot: %+v", initial)
 	}
 	wantDefault := filepath.Join(downloadsDir, DefaultAutoDownloadSubdirName)
@@ -38,6 +40,7 @@ func TestServiceDefaultsPatchReloadAndBroadcast(t *testing.T) {
 		Theme:                     stringPtr("light"),
 		TaskCompletionSound:       boolPtr(true),
 		TaskCompletionSoundPreset: stringPtr("bell"),
+		TaskCompletionSoundVolume: intPtr(45),
 		VideoDefaultAudio:         stringPtr("on"),
 		AutoDownloadEnabled:       boolPtr(true),
 		AutoDownloadCustomDir:     stringPtr(customDir),
@@ -47,17 +50,21 @@ func TestServiceDefaultsPatchReloadAndBroadcast(t *testing.T) {
 		CanvasWheelBehavior:       stringPtr("zoom"),
 		CanvasAgentFollow:         boolPtr(false),
 		CanvasMediaPerformance:    stringPtr("performance"),
-		ImageReversePrompt:        stringPtr("custom image reverse"),
-		VideoReversePrompt:        stringPtr("custom video reverse"),
 	})
 	if err != nil {
 		t.Fatalf("Update() err = %v", err)
 	}
-	if updated.Revision != 1 || updated.Preferences.Theme != "light" || updated.Preferences.TaskCompletionSoundPreset != "bell" || updated.Preferences.VideoDefaultAudio != "on" || !updated.Preferences.AutoDownloadEnabled || updated.AutoDownload.Directory != customDir {
+	if updated.Revision != 1 || updated.Preferences.Theme != "light" || updated.Preferences.TaskCompletionSoundPreset != "bell" || updated.Preferences.TaskCompletionSoundVolume != 45 || updated.Preferences.VideoDefaultAudio != "on" || !updated.Preferences.AutoDownloadEnabled || updated.AutoDownload.Directory != customDir {
 		t.Fatalf("unexpected updated snapshot: %+v", updated)
 	}
 	if _, err := svc.Update(Patch{TaskCompletionSoundPreset: stringPtr("invalid-tone")}); err == nil {
 		t.Fatal("expected invalid taskCompletionSoundPreset to fail validation")
+	}
+	if _, err := svc.Update(Patch{TaskCompletionSoundVolume: intPtr(-1)}); err == nil {
+		t.Fatal("expected negative taskCompletionSoundVolume to fail validation")
+	}
+	if _, err := svc.Update(Patch{TaskCompletionSoundVolume: intPtr(101)}); err == nil {
+		t.Fatal("expected >100 taskCompletionSoundVolume to fail validation")
 	}
 
 	select {
@@ -90,6 +97,21 @@ func TestServiceDefaultsPatchReloadAndBroadcast(t *testing.T) {
 	}
 	if _, statErr := os.Stat(filepath.Join(dataDir, AutoDownloadConfigFileName)); !os.IsNotExist(statErr) {
 		t.Fatalf("expected legacy auto-download.json removed, statErr=%v", statErr)
+	}
+
+	// Explicit 0 volume must persist as 0 across reload, while legacy JSON missing the field defaults to 80.
+	if muted, err := reloadedSvc.Update(Patch{TaskCompletionSoundVolume: intPtr(0)}); err != nil || muted.Preferences.TaskCompletionSoundVolume != 0 {
+		t.Fatalf("expected explicit 0 volume to persist, got snap=%+v err=%v", muted, err)
+	}
+	if afterMute, err := NewService(dataDir).Get(); err != nil || afterMute.Preferences.TaskCompletionSoundVolume != 0 {
+		t.Fatalf("expected reloaded explicit 0 volume to stay 0, got snap=%+v err=%v", afterMute, err)
+	}
+	legacyDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(legacyDir, PreferencesFileName), []byte(`{"revision":2,"preferences":{"theme":"light","taskCompletionSound":true,"taskCompletionSoundPreset":"glass"}}`), 0o600); err != nil {
+		t.Fatalf("write legacy prefs err = %v", err)
+	}
+	if legacySnap, err := NewService(legacyDir).Get(); err != nil || legacySnap.Preferences.TaskCompletionSoundVolume != DefaultTaskCompletionSoundVolume {
+		t.Fatalf("expected legacy file missing taskCompletionSoundVolume to default to %d, got snap=%+v err=%v", DefaultTaskCompletionSoundVolume, legacySnap, err)
 	}
 }
 
@@ -227,5 +249,67 @@ func TestServiceRejectsInvalidEnumValues(t *testing.T) {
 	}
 	if _, err := svc.Update(Patch{CanvasMediaPerformance: stringPtr("ultra")}); err == nil {
 		t.Fatal("expected invalid canvasMediaPerformance error")
+	}
+	if _, err := svc.Update(Patch{LocalWhisperBaseURL: stringPtr("https://public.example.com")}); err == nil {
+		t.Fatal("expected public localWhisperBaseUrl to be rejected")
+	}
+	if _, err := svc.Update(Patch{LocalWhisperBaseURL: stringPtr("http://169.254.169.254")}); err == nil {
+		t.Fatal("expected link-local metadata localWhisperBaseUrl to be rejected")
+	}
+	updated, err := svc.Update(Patch{LocalWhisperBaseURL: stringPtr("http://127.0.0.1:8178/")})
+	if err != nil {
+		t.Fatalf("valid localWhisperBaseUrl failed: %v", err)
+	}
+	if updated.Preferences.LocalWhisperBaseURL != "http://127.0.0.1:8178" || svc.LocalWhisperBaseURL() != "http://127.0.0.1:8178" {
+		t.Fatalf("unexpected persisted localWhisperBaseUrl: %q", updated.Preferences.LocalWhisperBaseURL)
+	}
+	if !(FullUpdate{LocalWhisperBaseURL: stringPtr("http://127.0.0.1:8178")}).RequiresApproval() {
+		t.Fatal("non-empty localWhisperBaseUrl update should require approval")
+	}
+	if (FullUpdate{LocalWhisperBaseURL: stringPtr("")}).RequiresApproval() {
+		t.Fatal("clearing localWhisperBaseUrl should not require approval")
+	}
+}
+
+func TestServiceIgnoresLegacyReversePromptFieldsOnDisk(t *testing.T) {
+	dataDir := t.TempDir()
+	raw := `{"revision":2,"preferences":{"theme":"light","taskCompletionSound":true,"taskCompletionSoundPreset":"glass","taskCompletionSoundVolume":70,"videoDefaultAudio":"on","canvasShowConnections":true,"canvasWheelBehavior":"zoom","canvasAgentFollow":true,"canvasMediaPerformance":"auto","imageReversePrompt":"legacy image","videoReversePrompt":"legacy video"}}`
+	if err := os.WriteFile(filepath.Join(dataDir, PreferencesFileName), []byte(raw), 0o600); err != nil {
+		t.Fatalf("write legacy prefs: %v", err)
+	}
+	svc := NewService(dataDir)
+	snap, err := svc.Get()
+	if err != nil {
+		t.Fatalf("Get() with legacy fields err = %v", err)
+	}
+	if snap.Revision != 2 || snap.Preferences.Theme != "light" || snap.Preferences.VideoDefaultAudio != "on" || snap.Preferences.TaskWorkerConcurrency != DefaultTaskWorkerConcurrency {
+		t.Fatalf("unexpected snapshot loaded from legacy prefs: %+v", snap)
+	}
+}
+
+func TestServiceTaskWorkerConcurrencyValidationAndPersistence(t *testing.T) {
+	dataDir := t.TempDir()
+	svc := NewService(dataDir)
+	if got := svc.TaskWorkerConcurrency(); got != DefaultTaskWorkerConcurrency {
+		t.Fatalf("default TaskWorkerConcurrency = %d, want %d", got, DefaultTaskWorkerConcurrency)
+	}
+	for _, invalid := range []int{-5, 0, 101, 999} {
+		v := invalid
+		if _, err := svc.Update(Patch{TaskWorkerConcurrency: &v}); !errors.Is(err, ErrValidation) {
+			t.Fatalf("expected ErrValidation for %d, got %v", invalid, err)
+		}
+	}
+	v50 := 50
+	snap, err := svc.Update(Patch{TaskWorkerConcurrency: &v50})
+	if err != nil {
+		t.Fatalf("update TaskWorkerConcurrency=50 failed: %v", err)
+	}
+	if snap.Preferences.TaskWorkerConcurrency != 50 || svc.TaskWorkerConcurrency() != 50 {
+		t.Fatalf("persisted TaskWorkerConcurrency = %d / %d, want 50", snap.Preferences.TaskWorkerConcurrency, svc.TaskWorkerConcurrency())
+	}
+	// Reloading from disk keeps persisted value.
+	reloaded := NewService(dataDir)
+	if got := reloaded.TaskWorkerConcurrency(); got != 50 {
+		t.Fatalf("reloaded TaskWorkerConcurrency = %d, want 50", got)
 	}
 }

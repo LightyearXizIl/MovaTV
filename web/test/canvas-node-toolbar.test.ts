@@ -663,8 +663,8 @@ describe("canvas node toolbar model", () => {
         expect(settingsCalls).toEqual(["replace:video", "resize:video", "lock:video", "info:video"]);
         expect(wide.videoPostProductionTools.map((tool) => [tool.id, tool.label])).toEqual([["subtitles", "字幕"], ["timeline", "剪辑"]]);
         expect(wide.inlineKeyframeTools.map((t) => t.id)).toEqual(["keyframe-current", "keyframe-first", "keyframe-last"]);
-        expect(wide.videoProcessingTools.slice(0, 4).map((tool) => tool.label)).toEqual([
-            "视频裁剪", "画面裁切", "音视频分离", "视频去字幕",
+        expect(wide.videoProcessingTools.slice(0, 7).map((tool) => tool.label)).toEqual([
+            "视频裁剪", "画面裁切", "音视频分离", "视频配音", "视频翻译", "声音分离", "视频去字幕",
         ]);
 
         // Exact boundary check: requiredWidth - 1 folds, requiredWidth stays inline.
@@ -718,5 +718,39 @@ describe("canvas node toolbar model", () => {
 
         compact.videoProcessingTools.find((t) => t.id === "keyframe-last")?.onClick();
         expect(presets).toEqual(["last"]);
+    });
+
+    test("video processing menu exposes splitVideoShots when handler is wired", async () => {
+        const { resolveVideoToolbarSections } = await import("../src/components/canvas/canvas-video-toolbar-tools");
+        const node: CanvasNodeData = { id: "video-split", type: CanvasNodeType.Video, title: "视频", position: { x: 0, y: 0 }, width: 320, height: 568, metadata: { storageKey: "resource:vid-split" } };
+        const ctx = createNodeContext(node);
+        let splitTargetId = "";
+        ctx.handlers = {
+            onNodeSplitVideoShots: (target) => { splitTargetId = target.id; },
+            onNodeExtractAudioFromVideo: () => {},
+        } as ToolbarHandlers;
+        const registryToolbarTools = resolveToolbarTools("node-hover", ctx, null).map((tool) => {
+            const placement = resolveNodeToolbarPlacement(tool, ctx);
+            const label = tool.displayLabel || tool.label;
+            return {
+                id: tool.id,
+                label: typeof label === "function" ? label(ctx) : label,
+                icon: null,
+                group: placement.group,
+                order: placement.order,
+                onClick: () => tool.run(ctx),
+            };
+        });
+        const sections = resolveVideoToolbarSections({
+            containerWidth: 1080,
+            registryToolbarTools,
+            canDraftToFinal: false,
+            onExtractVideoFrames: () => {},
+        });
+        expect(sections.videoProcessingTools.slice(0, 4).map((tool) => tool.label)).toEqual([
+            "视频裁剪", "自动拆镜", "画面裁切", "音视频分离",
+        ]);
+        sections.videoProcessingTools.find((tool) => tool.id === "splitVideoShots")?.onClick();
+        expect(splitTargetId).toBe("video-split");
     });
 });

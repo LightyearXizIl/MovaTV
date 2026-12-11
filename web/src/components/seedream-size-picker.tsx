@@ -1,9 +1,10 @@
 import { useState } from "react";
 import { seedreamResolutionTiers, seedreamSizePresets } from "@/lib/seedream-image";
 import type { ImageCapabilityConfig } from "@/lib/model-capabilities";
-import { validateDeclaredImageSize } from "@/services/api/image-validation";
+import { declaredImagePixelLimits, validateDeclaredImageSize } from "@/services/api/image-validation";
 import { ImageCustomDimensionsControl } from "./image-declared-controls";
 import { ImageRatioGrid } from "./image-ratio-grid";
+import { AutomaticImageSizeSetting } from "./image-size-picker";
 
 // A named tier lets the provider choose the aspect ratio. An explicit ratio
 // uses pixel dimensions; layer decomposition only accepts a tier or "auto".
@@ -33,7 +34,7 @@ export function SeedreamSizePicker({ profile, size, layers, onChange }: {
             if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) {
                 throw new Error("请输入正整数像素宽高");
             }
-            validateDeclaredImageSize(width, height);
+            validateDeclaredImageSize(width, height, declaredImagePixelLimits(profile));
             setError("");
             onChange(`${width}x${height}`);
         } catch (reason) {
@@ -65,7 +66,7 @@ export function SeedreamSizePicker({ profile, size, layers, onChange }: {
                     </button>
                 )}
             </div>
-            {!layers && profile.size.allowCustom && (
+            {!layers && profile.size.allowCustom ? (
                 <>
                     <div className="image-size-header">
                         <div className="image-size-label">宽高比</div>
@@ -99,7 +100,7 @@ export function SeedreamSizePicker({ profile, size, layers, onChange }: {
                         onApply={applyCustomPixels}
                     />
                 </>
-            )}
+            ) : <AutomaticImageSizeSetting label="宽高比" value={layers ? "跟随原图" : "自适应"} />}
         </div>
     );
 }

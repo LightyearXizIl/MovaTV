@@ -9,14 +9,16 @@ description: 通过 BeefTV MCP 将 Codex、Claude Code、Claude Desktop、Antigr
 
 ## 1. 在桌面版接入 Claude Code、Codex 和 Antigravity
 
-1. 打开 BeefTV 桌面版并保持运行，点击左侧边栏的 **「BeefTV MCP」**。
+1. 打开 BeefTV 桌面版并保持运行，按 **`⌘,` / `Ctrl+,`**（或点击侧栏底部 **「设置」**）打开统一设置中心，进入 **「外部工具 (MCP)」**。
+
+![BeefTV 统一设置中心：外部工具 (MCP) 接入与付费护栏](/images/settings-mcp.png)
 2. 确认本机已经安装对应 Agent 的 **命令行**，并且能在终端直接运行 `claude`、`codex` 或 `agy`。在对应客户端点 **「连接」→「接入」**。BeefTV 会调用它们自己的命令行写入用户级配置，并把官方 BeefTV 画布使用说明放进对应的技能目录；页面显示 **「已接入」**。连接凭据保存在 BeefTV 自己的数据目录里，只有当前用户能读，不会出现在启动命令里。
 3. 打开或重新打开对应的 Agent，就能读取和修改当前画布。
 4. 需要停止接入时点 **「管理」→「桌面接入」→「断开」**。BeefTV 会先停止自己对它的访问，再尝试移除对方里的 BeefTV 条目；如果对方条目没能自动移除，页面会说明可以在对方那边手动删除。
 
 如果页面显示 **「未检测到」**，说明 BeefTV 没有找到可用的 `claude`、`codex` 或 `agy` 命令行。安装对应 Agent 并打开一次，或确认命令行在 PATH 中，再回到这里；也可以在该客户端的侧栏中选择「手动连接」下的「新增连接」，不需要命令行（例如只装了 Antigravity App / IDE 而未装 `agy` 命令行时，可直接复制手动 JSON 合并到 `~/.gemini/config/mcp_config.json`）。
 
-接入时安装的是官方 BeefTV 技能组（`beeftv-canvas`、`beeftv-canvas-guide`、`beeftv-director-styles`、`beeftv-h3-prompt`、`beeftv-climax-first`、`beeftv-media-review`、`beeftv-timeline-deliver`、`beeftv-drama-precheck`、`beeftv-feishu-review`、`beeftv-dcc-handoff`、`beeftv-computer-use` 与 `beeftv-ecosystem`）；画布主说明也可随时通过 `agent_guide` 读取。Claude Code 写入 `~/.claude/skills/beeftv-*`，Codex 写入 `~/.codex/skills/beeftv-*` 和 `~/.agents/skills/beeftv-*`，Antigravity 写入 `~/.gemini/config/skills/beeftv-*`。如果同名技能目录已存在且不是 BeefTV 装的，BeefTV 不会覆盖或删除它；断开时也只移除自己装的那一份。
+接入时安装的是官方 BeefTV 技能组（`beeftv-canvas`、`beeftv-canvas-guide`、`beeftv-director-styles`、`beeftv-h3-prompt`、`beeftv-seed-audio-prompt`、`beeftv-seedream-prompt`、`beeftv-wan3-prompt`、`beeftv-kling3-prompt`、`beeftv-climax-first`、`beeftv-media-review`、`beeftv-timeline-deliver`、`beeftv-drama-precheck`、`beeftv-feishu-review`、`beeftv-dcc-handoff`、`beeftv-computer-use` 与 `beeftv-ecosystem`）；画布主说明也可随时通过 `agent_guide` 读取。Claude Code 写入 `~/.claude/skills/beeftv-*`，Codex 写入 `~/.codex/skills/beeftv-*` 和 `~/.agents/skills/beeftv-*`，Antigravity 写入 `~/.gemini/config/skills/beeftv-*`。如果同名技能目录已存在且不是 BeefTV 装的，BeefTV 不会覆盖或删除它；断开时也只移除自己装的那一份。
 
 凭据文件在 macOS / Linux 上是 BeefTV 数据目录里的 `agent-clients/claude.token`、`agent-clients/codex.token` 或 `agent-clients/antigravity.token`，权限为仅当前用户可读写（0600）。Windows 上同样放在当前用户的数据目录里，权限沿用该用户目录的访问控制，不额外授予其他用户。
 
@@ -91,7 +93,7 @@ beeftv: missing_operation_id: 提交生成会扣费，必须用 --operation-id �
 
 ## 5. 只读连接
 
-在侧栏「BeefTV MCP」页新建的连接默认是 **「全部创作工具」（`read-write`）**，可调用读写工具，每次操作的确认由所连接的外部 Agent 客户端负责。
+在 **「设置 → 外部工具 (MCP)」** 新建的连接默认是 **「全部创作工具」（`read-write`）**，可调用读写工具，每次操作的确认由所连接的外部 Agent 客户端负责；页面下方同时提供 **外部 Agent 付费护栏**（可切换「允许直接生成 / 仅允许提草稿」并设置单次与每日累计金额上限）。
 
 如果希望外部 Agent 只能读取画布、素材和任务，不允许修改工作区或提交生成，可以使用以下两种只读方式：
 

@@ -85,22 +85,56 @@ func ImageRecoveryNeedsPolling(task model.Task) bool {
 	return task.RecoveryOutcome == nil || *task.RecoveryOutcome == "" || imageSettlementNeedsPolling(task)
 }
 
-// 托管任务的「无法取回」会定期向 BeefTV 复查：早期客户端曾只凭本地请求时长下这个结论；
-// 现在本地只在「原 Key 查不到原编号、冻结原请求也已过期」时下（ResolveMissingManagedSubmission），
-// BeefTV 之后能查到这次提交时，复查会按它的结论纠正。
-func (s *Service) ManagedImageNeedsRecheck(task model.Task) bool {
+// 托管任务的「无法取回」在 24 小时内会定期向 BeefTV 复查（早期客户端曾只凭本地请求时长下这个结论；
+// 现在本地只在「原 Key 查不到原编号、冻结原请求也已过期」时下 ResolveMissingManagedSubmission）；
+// 超过 24 小时后停止后台自动复查，避免永久 404 轮询，但仍允许用户手动触发重新检查。
+func (s *Service) managedUnrecoverableImage(task model.Task) (bool, time.Time) {
 	if task.RecoveryOutcome == nil || *task.RecoveryOutcome != localtask.RecoveryUnrecoverable {
-		return false
-	}
-	if ManagedTaskConnection(task) {
-		return true
+		return false, time.Time{}
 	}
 	attempt, err := s.repo.LatestRouteAttempt(task.ID)
-	if err != nil || attempt == nil || attempt.RouteRun != task.RouteRun {
+	var row *model.ImageSubmission
+	if err == nil && attempt != nil && attempt.RouteRun == task.RouteRun {
+		if loaded, loadErr := s.repo.ImageSubmission(attempt.ID, task.ID, task.UserID); loadErr == nil {
+			row = loaded
+		}
+	}
+	managed := ManagedTaskConnection(task)
+	if !managed {
+		if err != nil || attempt == nil || attempt.RouteRun != task.RouteRun {
+			return false, time.Time{}
+		}
+		managed = s.isManagedImageSubmission(task, attempt, row)
+	}
+	if !managed {
+		return false, time.Time{}
+	}
+	return true, managedImageRecheckAnchor(task, attempt, row)
+}
+
+func managedImageRecheckAnchor(task model.Task, attempt *model.RouteAttempt, row *model.ImageSubmission) time.Time {
+	if row != nil && !row.CreatedAt.IsZero() {
+		return row.CreatedAt
+	}
+	if attempt != nil && attempt.RouteRun == task.RouteRun && !attempt.StartedAt.IsZero() {
+		return attempt.StartedAt
+	}
+	return task.CreatedAt
+}
+
+func (s *Service) ManagedImageAllowsRecheck(ctx context.Context, task model.Task) bool {
+	managed, anchor := s.managedUnrecoverableImage(task)
+	if !managed {
 		return false
 	}
-	row, _ := s.repo.ImageSubmission(attempt.ID, task.ID, task.UserID)
-	return s.isManagedImageSubmission(task, attempt, row)
+	if localtask.ManualRecovery(ctx) {
+		return true
+	}
+	return !anchor.IsZero() && time.Since(anchor) < repository.ManagedImageRecheckMaxAge
+}
+
+func (s *Service) ManagedImageNeedsRecheck(task model.Task) bool {
+	return s.ManagedImageAllowsRecheck(context.Background(), task)
 }
 
 func (s *Service) RecoverFailedImage(ctx context.Context, candidate model.Task) error {
@@ -117,7 +151,7 @@ func (s *Service) RecoverFailedImage(ctx context.Context, candidate model.Task) 
 	if err != nil {
 		return err
 	}
-	recheck := s.ManagedImageNeedsRecheck(*task)
+	recheck := s.ManagedImageAllowsRecheck(ctx, *task)
 	if task.LeaseOwner != owner || task.Status != model.TaskStatusFailed || (!localtask.ManualRecovery(ctx) && task.Stage == model.TaskStageRecoveryStopped) || (!ImageRecoveryNeedsPolling(*task) && !recheck) {
 		return nil
 	}
@@ -148,12 +182,19 @@ func (s *Service) RecoverFailedImage(ctx context.Context, candidate model.Task) 
 		}
 	}
 	var settlementErr error
-	// 托管查询刚返回 404 且未补交时，同轮不再紧接着发第二次 /v1/media/tasks 结算查询。
-	if !managedMissing {
+	// 托管查询刚返回 404 或凭据失效（401/403）时，同轮不再紧接着发第二次 /v1/media/tasks 结算查询。
+	if !managedMissing && !beeftv.IsMediaTaskAuthError(recoveryErr) {
 		settlementErr = s.SyncFailedImageBeefSettlement(ctx, task)
 	}
 	if recoveryErr == nil && settlementErr != nil {
 		recoveryErr = settlementErr
+	}
+	if outcome == "" && !errors.Is(recoveryErr, ErrManagedResubmitted) &&
+		task.RecoveryOutcome != nil && *task.RecoveryOutcome == localtask.RecoveryUnrecoverable &&
+		!s.ManagedImageNeedsRecheck(*task) {
+		// 超过 24 小时自动复查期的老任务经手动点击遇到 5xx/超时等瞬态失败时，
+		// 保留原有 unrecoverable 结论且不重新武装后台轮询，仍通过 recoveryErr 告知用户。
+		outcome = localtask.RecoveryUnrecoverable
 	}
 	var conclusion *string
 	var next *time.Time
@@ -170,6 +211,9 @@ func (s *Service) RecoverFailedImage(ctx context.Context, candidate model.Task) 
 				delay = min(15*time.Minute, 30*time.Second*time.Duration(1<<min(row.SendCount, 5)))
 				if (managedMissing || beeftv.IsMediaTaskNotFound(recoveryErr)) && !row.CreatedAt.IsZero() {
 					delay = max(delay, missingMediaRecoveryBackoff(time.Since(row.CreatedAt)))
+				}
+				if beeftv.IsMediaTaskAuthError(recoveryErr) {
+					delay = max(delay, 15*time.Minute)
 				}
 			}
 		}
@@ -251,6 +295,9 @@ func (s *Service) SyncFailedImageBeefSettlement(ctx context.Context, task *model
 			if managed {
 				if queryErr != nil {
 					return queryErr
+				}
+				if !query.OfficialManaged {
+					return nil
 				}
 				if latest, err := s.repo.Task(task.ID); err == nil && latest.BeefBillingState != nil && !latest.MediaSettlementPending() {
 					task.BeefBillingState, task.BeefReconcileDeadline = latest.BeefBillingState, latest.BeefReconcileDeadline

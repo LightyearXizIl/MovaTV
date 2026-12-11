@@ -56,11 +56,11 @@ func ProtocolRequestFromInput(input Input) protocol.GenerationRequest {
 		Quality:       input.Config.Quality,
 		GenerateAudio: ParseBool(input.Config.VideoGenerateAudio, false),
 		Watermark:     ParseBool(input.Config.VideoWatermark, false),
-		Operation:     firstNonEmpty(metadataString(input.Metadata, "videoEditOperation"), metadataString(input.Metadata, "videoOperation")),
+		Operation:     firstNonEmpty(metadataString(input.Metadata, "videoEditOperation"), metadataString(input.Metadata, "videoOperation"), metadataString(input.Metadata, "audioOperation")),
 		Extra: map[string]any{
 			"videoSeconds": input.Config.VideoSeconds,
 			"audioVoice":   strings.TrimSpace(input.Config.AudioVoice),
-			"audioFormat":  defaultString(input.Config.AudioFormat, "mp3"),
+			"audioFormat":  defaultString(firstNonEmpty(input.Config.AudioFormat, metadataString(input.Metadata, "audioFormat")), "mp3"),
 			"audioSpeed":   defaultString(input.Config.AudioSpeed, "1"),
 			"count":        input.Config.Count,
 		},
@@ -101,6 +101,26 @@ func ProtocolRequestFromInput(input Input) protocol.GenerationRequest {
 		if input.VideoCapability != nil && input.VideoCapability.TaskTypeConstraints {
 			request.Extra["taskTypeConstraints"] = true
 		}
+		if metadataString(input.Metadata, "videoDraftTaskId") == "" && metadataString(input.Metadata, "videoEditOperation") != "reference_to_video" && len(input.ReferenceImages) > 0 {
+			startID := metadataString(input.Metadata, "videoStartFrameNodeId")
+			endID := metadataString(input.Metadata, "videoEndFrameNodeId")
+			middleID := metadataString(input.Metadata, "videoMiddleFrameNodeId")
+			hasStart := startID != "" && mediaSliceContainsID(input.ReferenceImages, startID)
+			hasEnd := endID != "" && mediaSliceContainsID(input.ReferenceImages, endID)
+			hasMiddle := middleID != "" && mediaSliceContainsID(input.ReferenceImages, middleID)
+			if hasStart {
+				request.Extra["explicitStartFrame"] = true
+			}
+			if hasEnd {
+				request.Extra["explicitEndFrame"] = true
+			}
+			if hasMiddle {
+				request.Extra["explicitMiddleFrame"] = true
+			}
+			if !hasStart && !hasEnd && !hasMiddle && modelcatalog.IsSeedance25Model(input.Config.Model) && len(input.ReferenceVideos) == 0 && len(input.ReferenceAudios) == 0 && (usesSeedanceTaskOptions(input.Config) || (input.VideoCapability != nil && input.VideoCapability.TaskTypeConstraints)) {
+				request.Extra["inferredFrameRoles"] = true
+			}
+		}
 	}
 	if input.Mode == "image" && input.ImageCapability != nil && input.ImageCapability.SequentialGeneration.Supported {
 		if maxImages := sequentialMaxImagesForInput(input); maxImages > 1 {
@@ -123,7 +143,7 @@ func ProtocolRequestFromInput(input Input) protocol.GenerationRequest {
 	request.Output = protocol.OutputOptions{
 		Count: request.ImageCount, Duration: request.Duration, AspectRatio: request.AspectRatio,
 		Resolution: request.Resolution, Quality: request.Quality, GenerateAudio: request.GenerateAudio,
-		Watermark: request.Watermark, Format: input.Config.AudioFormat,
+		Watermark: request.Watermark, Format: firstNonEmpty(input.Config.AudioFormat, metadataString(input.Metadata, "audioFormat")),
 	}
 	if input.Mode == "image" {
 		imageFormat := resolvedImageOutputFormat(input.ImageCapability, input.Config, false)
@@ -152,6 +172,74 @@ func ProtocolRequestFromInput(input Input) protocol.GenerationRequest {
 	}
 	if instructions := strings.TrimSpace(input.Config.AudioInstructions); instructions != "" {
 		request.Extra["audioInstructions"] = instructions
+	}
+	if sampleRate := firstNonEmpty(strings.TrimSpace(input.Config.AudioSampleRate), metadataString(input.Metadata, "audioSampleRate")); sampleRate != "" {
+		request.Extra["audioSampleRate"] = sampleRate
+	}
+	if pitch := strings.TrimSpace(input.Config.AudioPitch); pitch != "" {
+		request.Extra["audioPitch"] = pitch
+	}
+	if volume := strings.TrimSpace(input.Config.AudioVolume); volume != "" {
+		request.Extra["audioVolume"] = volume
+	}
+	if targetLang := metadataString(input.Metadata, "targetLanguage"); targetLang != "" {
+		request.Extra["targetLanguage"] = targetLang
+	}
+	if enhancement := metadataString(input.Metadata, "dialogueEnhancement"); enhancement != "" {
+		request.Extra["dialogueEnhancement"] = enhancement
+	}
+	if glossaries, exists := input.Metadata["glossaries"]; exists && glossaries != nil {
+		request.Extra["glossaries"] = glossaries
+	}
+	if subtitleText := metadataString(input.Metadata, "subtitleText"); subtitleText != "" {
+		request.Extra["subtitleText"] = subtitleText
+	}
+	if input.Upscale != nil {
+		request.Operation = "upscale"
+		request.Extra["upscaleFactor"] = input.Upscale.Factor
+		if input.Upscale.TargetShortEdge > 0 {
+			request.Extra["targetShortEdge"] = input.Upscale.TargetShortEdge
+		}
+		if format := strings.TrimSpace(input.Upscale.OutputFormat); format != "" {
+			request.Extra["outputFormat"] = format
+			request.Output.Format = format
+		}
+	}
+	if input.SubtitleErase != nil {
+		opts := *input.SubtitleErase
+		request.Operation = smartEraseManagedOperation(&opts, input.Config.Model)
+		if opts.EraseType != "" {
+			request.Extra["eraseType"] = opts.EraseType
+		}
+		if opts.EraseMethod != "" {
+			request.Extra["eraseMethod"] = opts.EraseMethod
+		}
+		if opts.SubtitleModel != "" {
+			request.Extra["subtitleModel"] = opts.SubtitleModel
+		}
+		if opts.WatermarkModel != "" {
+			request.Extra["watermarkModel"] = opts.WatermarkModel
+		}
+		if opts.PrivacyModel != "" {
+			request.Extra["privacyModel"] = opts.PrivacyModel
+		}
+		if len(opts.PrivacyTargets) > 0 {
+			request.Extra["privacyTargets"] = opts.PrivacyTargets
+		}
+		if opts.Region != nil {
+			request.Extra["region"] = opts.Region
+		}
+		request.Extra["ocrExtract"] = opts.OCRExtract
+		if opts.SubtitleLang != "" {
+			request.Extra["subtitleLang"] = opts.SubtitleLang
+		}
+		if opts.SubtitleFormat != "" {
+			request.Extra["subtitleFormat"] = opts.SubtitleFormat
+		}
+		request.Extra["translate"] = opts.Translate
+		if opts.TranslateDstLang != "" {
+			request.Extra["translateDstLang"] = opts.TranslateDstLang
+		}
 	}
 	request.ProviderOptions = make(map[string]map[string]any)
 	if configured, ok := input.Metadata["providerOptions"].(map[string]any); ok {
@@ -304,6 +392,15 @@ func ProtocolMediaReferences(values []Media, kind string) []protocol.MediaRefere
 		}
 	}
 	return result
+}
+
+func mediaSliceContainsID(items []Media, id string) bool {
+	for _, item := range items {
+		if strings.TrimSpace(item.ID) == id {
+			return true
+		}
+	}
+	return false
 }
 
 func ProtocolMediaReference(value Media, kind string, order int) protocol.MediaReference {

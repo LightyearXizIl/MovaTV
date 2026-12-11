@@ -1,7 +1,12 @@
 // 助手面板里所有用户可见文案的唯一来源：机器可读原因、操作名和改动摘要都在这里
 // 翻译成用户语。组件只负责排版，不自己拼文案，避免同一种状态在两处写出两句话。
 import type { AgentLifecycleEvent, AgentToolCall, AssistantGenerationProposal, AssistantScriptProposal, AssistantSkillSelection, AssistantTurnChange, AssistantUndoFailure, GenerationExternalAssetTargetView } from "@/services/api/agent-assistant";
+import { hasCanvasMentionBoundary } from "@/lib/canvas/canvas-mention-boundary";
+import type { CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
 import type { CanvasNodeData } from "@/types/canvas";
+import type { Asset } from "@/stores/use-asset-store";
+import type { AiConfig } from "@/stores/use-config-store";
+import { modelCapabilityConfigFor } from "@/lib/model-capabilities";
 import { authoritativeNodeOutcome } from "@/lib/canvas/canvas-node-failure-state";
 
 export type AssistantStatusAction = "model-settings" | "retry";
@@ -133,6 +138,9 @@ export function assistantActionLabel(tool: string | undefined): string {
         case "business.call":
         case "business_call":
             return "调用工作区接口";
+        case "canvas.video.split_shots":
+        case "canvas_video_split_shots":
+            return "自动拆解视频分镜";
         case "canvas.project.export":
             return "导出工程";
         case "skill.script.run":
@@ -218,6 +226,7 @@ const PROPOSAL_PARAMETER_LABELS: Record<string, string> = {
     videoMiddleFrameTime: "中间帧时间",
     returnLastFrame: "返回尾帧",
     videoWebSearch: "联网搜索",
+    videoScenePreset: "场景增强",
     audioVoice: "音色",
     audioSpeed: "语速",
     audioFormat: "音频格式",
@@ -249,44 +258,116 @@ function formatProposalExternalAssetLabel(item: GenerationExternalAssetTargetVie
     return `外部素材：${sourceName ? `${sourceName} · ` : ""}${title}（${kindLabel}）`;
 }
 
+function formatProposalScenePresetLabel(value: string, targetModel: string, config?: AiConfig): string | null {
+    const normalized = value.trim().toLowerCase();
+    if (!normalized || normalized === "none") return null;
+    if (config && targetModel) {
+        const matched = modelCapabilityConfigFor(config, targetModel).video?.scenePresets?.find((item) => item.id === normalized);
+        if (matched?.label) return matched.label;
+    }
+    return normalized === "auto" ? "智能匹配" : value;
+}
+
+export type FormatAssistantMentionOptions = {
+    nodes?: readonly CanvasNodeData[];
+    references?: readonly CanvasResourceReference[];
+    assets?: readonly Asset[];
+    targetTitlesById?: ReadonlyMap<string, string>;
+    externalAssets?: ReadonlyArray<{ id?: string; title?: string }>;
+};
+
+/** 将原始节点与素材引用占位符格式化为用户可读的标签。 */
+export function formatAssistantMentionText(text: string, options: FormatAssistantMentionOptions = {}): string {
+    if (!text || !text.includes("@[")) return text;
+    const { nodes, references, assets, targetTitlesById, externalAssets } = options;
+    return text.replace(/@\[(node|asset|external):([^\]\s]+)\]/g, (token, kind: string, id: string, offset: number, source: string) => {
+        let label = "";
+        if (kind === "node") {
+            const matchedNode = nodes?.find((item) => item.id === id);
+            const matchedRef = references?.find((item) => item.nodeId === id && !item.assetId && !item.externalAssetId);
+            label = matchedNode?.title?.trim()
+                || targetTitlesById?.get(id)?.trim()
+                || matchedRef?.title?.trim()
+                || matchedRef?.label?.trim()
+                || "画布节点";
+        } else if (kind === "asset") {
+            const matchedRef = references?.find((item) => item.assetId === id);
+            const matchedAsset = assets?.find((item) => item.id === id);
+            label = matchedRef?.title?.trim()
+                || matchedRef?.label?.trim()
+                || matchedAsset?.title?.trim()
+                || "素材";
+        } else if (kind === "external") {
+            const matchedExternal = externalAssets?.find((item) => item.id === id);
+            const matchedRef = references?.find((item) => item.externalAssetId === id);
+            label = matchedExternal?.title?.trim()
+                || matchedRef?.title?.trim()
+                || matchedRef?.label?.trim()
+                || "外部素材";
+        }
+        if (!label) return token;
+        const end = offset + token.length;
+        return hasCanvasMentionBoundary(source, end) ? `@${label}` : `@${label} `;
+    });
+}
+
 function formatProposalTargetLine(
     target: ProposalTargetLike,
     allTargets: readonly ProposalTargetLike[],
     fallbackModel: string,
     awaitingConfirmation: boolean,
+    config?: AiConfig,
+    nodes?: readonly CanvasNodeData[],
+    references?: readonly CanvasResourceReference[],
 ): string {
     const parameters = target.parameters || {};
-    const params = Object.entries(parameters).filter(([key]) => PROPOSAL_PARAMETER_LABELS[key]).map(([key, value]) => {
+    const targetModelKey = target.modelKey || target.model || fallbackModel;
+    const params = Object.entries(parameters).filter(([key]) => PROPOSAL_PARAMETER_LABELS[key]).flatMap(([key, value]) => {
+        if (key === "videoScenePreset") {
+            const label = formatProposalScenePresetLabel(value, targetModelKey, config);
+            return label ? [`${PROPOSAL_PARAMETER_LABELS[key]}：${label}`] : [];
+        }
         const display = key === "seedreamOptimize" ? (value === "standard" ? "标准" : value === "fast" ? "快速" : value)
             : key === "promptExpansionMode" ? ({ balanced: "均衡", quality: "高质量", fast: "快速", disabled: "关闭" }[value] ?? value)
             : key === "damageLevel" ? ({ light: "轻度", medium: "中度", heavy: "重度" }[value] ?? value)
             : key === "videoMiddleFrameTime" ? `${value}s`
             : key === "seedreamWatermark" || key === "returnLastFrame" || key === "videoWebSearch" ? (value === "true" ? "开启" : "关闭")
             : key === "seedreamOutputFormat" ? value.toUpperCase() : value;
-        return `${PROPOSAL_PARAMETER_LABELS[key]}：${display}`;
+        return [`${PROPOSAL_PARAMETER_LABELS[key]}：${display}`];
     }).join(" · ");
+    const targetTitlesById = new Map<string, string>();
+    for (const item of allTargets) {
+        if (item.nodeId && item.title?.trim()) targetTitlesById.set(item.nodeId, item.title.trim());
+    }
     const nodeRefs = (Array.isArray(target.referenceNodeIds) ? target.referenceNodeIds : [])
-        .map((id) => allTargets.find((item) => item.nodeId === id)?.title || "已有参考素材");
+        .map((id) => targetTitlesById.get(id) || nodes?.find((item) => item.id === id)?.title?.trim() || "已有参考素材");
     const externalRefs = (Array.isArray(target.externalAssets) ? target.externalAssets : [])
         .filter((item) => item && (item.id || item.title))
         .map(formatProposalExternalAssetLabel);
     const refs = [...nodeRefs, ...externalRefs];
-    const modelLabel = target.model || target.modelKey?.split("::").pop() || fallbackModel;
+    const modelLabel = target.model || target.modelKey?.split("::").pop() || fallbackModel.split("::").pop() || fallbackModel;
+    const displayPrompt = formatAssistantMentionText(target.prompt, { nodes, references, targetTitlesById, externalAssets: target.externalAssets ?? undefined });
     return [
         `${target.title || target.nodeId} · ${modelLabel} · ${parameters.count || "1"} 个`,
         ...(params ? [params] : []),
         ...(refs.length ? [`参考：${refs.join("、")}`] : []),
         ...(awaitingConfirmation && target.estimate?.text ? [`费用：${target.estimate.text}`] : []),
-        `${target.kind === "audio" ? "台词" : "提示词"}：${target.prompt}`,
+        `${target.kind === "audio" ? "台词" : "提示词"}：${displayPrompt}`,
     ].join("\n");
 }
 
 /** 拆出普通生成单的逐项明细（提示词、模型、参数、参考与报价状态），供卡片折叠展开。 */
-export function assistantOrderTargetLines(proposal: AssistantGenerationProposal, awaitingConfirmation = true): string[] {
+export function assistantOrderTargetLines(
+    proposal: AssistantGenerationProposal,
+    awaitingConfirmation = true,
+    config?: AiConfig,
+    nodes?: readonly CanvasNodeData[],
+    references?: readonly CanvasResourceReference[],
+): string[] {
     if (proposal.production) return [];
     const targets = proposal.targets?.length ? proposal.targets : proposal.order?.targetViews || [];
     if (!targets.length) return [];
-    return targets.map((t) => formatProposalTargetLine(t, targets, proposal.model, awaitingConfirmation));
+    return targets.map((t) => formatProposalTargetLine(t, targets, proposal.modelKey || proposal.model, awaitingConfirmation, config, nodes, references));
 }
 
 /** 区分整片制作（多模态或带后续依赖的视频管线）、单类型分步方案与单步生成，避免单图生成误显「制作整片」。 */
@@ -339,6 +420,9 @@ function formatPresentKindCounts(images: number, videos: number, audio: number):
 export function assistantProductionProposalParts(
     proposal: AssistantGenerationProposal,
     awaitingConfirmation = true,
+    config?: AiConfig,
+    nodes?: readonly CanvasNodeData[],
+    references?: readonly CanvasResourceReference[],
 ): AssistantProductionProposalParts | null {
     const scope = assistantProductionScope(proposal);
     if (!scope || !proposal.production) return null;
@@ -347,7 +431,7 @@ export function assistantProductionProposalParts(
     const videos = targets.filter(t => t.kind === "video");
     const audio = targets.filter(t => t.kind === "audio");
     const priceSummary = awaitingConfirmation ? proposal.production.estimate?.text : "";
-    const targetLines = targets.map((t) => formatProposalTargetLine(t, targets, proposal.model, awaitingConfirmation));
+    const targetLines = targets.map((t) => formatProposalTargetLine(t, targets, proposal.modelKey || proposal.model, awaitingConfirmation, config, nodes, references));
     if (scope === "full-production") {
         const header = `整片制作方案：${images} 张图片、${videos.length} 段视频、${audio.length} 段配音${priceSummary ? `\n${priceSummary}` : ""}`;
         const footer = awaitingConfirmation ? "确认后按此方案生成素材，并自动完成声音、字幕和剪辑（请点击下方按钮确认开始）。素材按所选渠道计费；失败后确认新方案重新生成也会重新计费，新增或修改生成内容时会重新确认。" : "";
@@ -372,9 +456,12 @@ export function assistantProposalText(
     priceLines: string[] = [],
     awaitingConfirmation = true,
     modelDisplayLabel?: string,
+    config?: AiConfig,
+    nodes?: readonly CanvasNodeData[],
+    references?: readonly CanvasResourceReference[],
 ): string {
     const count = proposal.nodeIds?.length ?? 0;
-    const productionParts = assistantProductionProposalParts(proposal, awaitingConfirmation);
+    const productionParts = assistantProductionProposalParts(proposal, awaitingConfirmation, config, nodes, references);
     if (productionParts) {
         return [productionParts.header, ...productionParts.targetLines, ...(productionParts.footer ? [productionParts.footer] : [])].join("\n\n");
     }
@@ -467,6 +554,15 @@ export function assistantProposalProgress(proposal: AssistantGenerationProposal,
         }
     }
     const ready = !unknown && outputs.size > 0 && pending === 0 && retrieving === 0;
+    const phase: "pending" | "unverified" | "done" | "partial_failed" | "failed" = unknown
+        ? "unverified"
+        : pending > 0 || retrieving > 0 || outputs.size === 0
+            ? "pending"
+            : failed > 0 && complete === 0
+                ? "failed"
+                : failed > 0
+                    ? "partial_failed"
+                    : "done";
     const visibleResults = failed ? `${complete} 个结果已就绪，${failed} 个结果因任务失败或取消而未生成。` : `${complete}/${outputs.size} 个可见结果已就绪。`;
     const text = unknown ? batchUnverified ? `${visibleResults} 无法确认这批结果是否完整。可在画布选择已就绪结果发给助手检查。` : "部分生成状态待确认，请查看任务列表。"
         : pending ? `生成中，${complete}/${outputs.size + planned} 个结果已就绪。`
@@ -474,7 +570,7 @@ export function assistantProposalProgress(proposal: AssistantGenerationProposal,
         : failed ? `${complete} 个结果已就绪，${failed} 个结果因任务失败或取消而未生成。`
         : assistantProductionScope(proposal) === "full-production" ? `${complete} 个素材已保存，后续制作与交付进度见助手消息。`
         : proposal.production ? `${complete} 个素材已保存，后续进度见助手消息。` : `${complete} 个结果已就绪，可以请助手检查。`;
-    return { ready, text, nodeIds: [...outputs.keys()] };
+    return { ready, phase, complete, failed, text, nodeIds: [...outputs.keys()] };
 }
 
 export const ASSISTANT_CHECK_RESULTS_PROMPT = "检查这次生成的结果是否符合对应分镜要求，再继续不需要我确认的步骤。先查看已有产物，保留成功结果；如果有失败，说明原因和调整建议，不要重复提交已开始的生成任务。";
@@ -491,16 +587,27 @@ export const ASSISTANT_STARTER_PROMPTS = [
     "检查哪些镜头还缺参考图",
 ];
 
+export const ASSISTANT_ATTACHMENT_LIMIT = 16;
+
 const ASSISTANT_TOOL_ACTIVITY: Record<string, [string, string]> = {
     media_overview: ["正在读取素材概要。", "已读取素材概要"],
     media_inspect: ["正在检查选定素材。", "已读取选定素材"],
     media_check: ["正在检查黑屏、音轨和文件信息。", "已检查媒体文件信息"],
     canvas_get: ["正在读取画布。", "已读取画布"],
     model_catalog: ["正在查看可用模型和报价。", "已读取模型目录"],
+    asset_list: ["正在查看素材库与主体卡。", "已查看素材库"],
+    asset_get: ["正在读取素材详情。", "已读取素材"],
+    asset_entity_upsert: ["正在创建或更新主体卡。", "已更新主体卡"],
+    project_bible_get: ["正在读取项目创作设定集。", "已读取创作设定集"],
+    project_bible_update: ["正在更新项目创作设定集。", "已更新创作设定集"],
+    project_canvas_search: ["正在查找同项目画布。", "已查找同项目画布"],
+    project_media_search: ["正在查找同项目素材。", "已查找同项目素材"],
     canvas_nodes_create: ["正在创建画布节点。", "已创建画布节点"],
+    canvas_nodes_configure: ["正在配置生成参数。", "已配置生成参数"],
     canvas_node_configure: ["正在配置生成参数。", "已配置生成参数"],
     canvas_node_update: ["正在更新画布内容。", "已更新画布内容"],
     canvas_edge_create: ["正在连接参考素材。", "已连接参考素材"],
+    canvas_script_prepare: ["正在编写分镜表与分镜草案。", "已准备好分镜表"],
     canvas_script_rows_append: ["正在编排分镜。", "已编排分镜"],
     canvas_script_row_update: ["正在更新分镜。", "已更新分镜"],
     canvas_timeline_update: ["正在安排剪辑时间线。", "已保存剪辑时间线"],
@@ -592,7 +699,7 @@ function stripDanglingReasoningTag(text: string) {
  * 代码示例里的同名标记保留。未闭合的思考区块隐藏到正文末尾，不猜测答案起点。
  */
 export function assistantVisibleReply(text: string): string {
-    const tokens = /`+|~{3,}|<\/?(?:think|thinking)>/gi;
+    const tokens = /\x60+|~{3,}|<\/?(?:think|thinking)>/gi;
     const reasoning: string[] = [];
     let output = "";
     let index = 0;
@@ -600,7 +707,7 @@ export function assistantVisibleReply(text: string): string {
         if (!reasoning.length) output += text.slice(index, token.index);
         const marker = token[0];
         index = tokens.lastIndex;
-        if (marker[0] === "`" || marker[0] === "~") {
+        if (marker[0] === "\x60" || marker[0] === "~") {
             const delimiters = new RegExp(`${marker[0]}+`, "g");
             delimiters.lastIndex = index;
             let end = delimiters.exec(text);
@@ -647,11 +754,44 @@ function assistantActionTarget(call: AgentToolCall): string | null {
     }
 }
 
+function mediaCallResolvedResourceId(
+    call: AgentToolCall,
+    context?: { nodes?: CanvasNodeData[]; attachments?: ReadonlyArray<{ nodeId?: string; assetId?: string; resourceId?: string }> },
+): string {
+    const args = call.args || {};
+    const direct = String(
+        args.resourceId
+        || call.mediaFacts?.source?.resourceId
+        || call.mediaEvidence?.[0]?.source?.resourceId
+        || "",
+    ).trim();
+    if (direct) return direct;
+    const nodeId = typeof args.nodeId === "string" ? args.nodeId.trim() : "";
+    if (nodeId) {
+        const matchedNode = context?.nodes?.find((node) => node.id === nodeId);
+        const storageKey = matchedNode?.metadata?.storageKey?.trim() || "";
+        if (storageKey.startsWith("resource:")) {
+            return storageKey.slice("resource:".length).trim();
+        }
+        const matchedAttachment = context?.attachments?.find((item) => item.nodeId === nodeId && item.resourceId);
+        if (matchedAttachment?.resourceId) return matchedAttachment.resourceId.trim();
+    }
+    const assetId = typeof args.assetId === "string" ? args.assetId.trim() : "";
+    if (assetId) {
+        const matchedAttachment = context?.attachments?.find((item) => item.assetId === assetId && item.resourceId);
+        if (matchedAttachment?.resourceId) return matchedAttachment.resourceId.trim();
+    }
+    return "";
+}
+
 /**
  * 这一轮里最后仍没做成的事：失败后又重试成功的步骤不再提示，
  * 同类失败合并成一句，避免把助手的中间重试当成错误摆给用户。
  */
-export function assistantUnresolvedFailures(calls: AgentToolCall[] | undefined): string[] {
+export function assistantUnresolvedFailures(
+    calls: AgentToolCall[] | undefined,
+    context?: { nodes?: CanvasNodeData[]; attachments?: ReadonlyArray<{ nodeId?: string; assetId?: string; resourceId?: string }> },
+): string[] {
     const list = calls || [];
     const counts = new Map<string, number>();
     list.forEach((call, index) => {
@@ -661,11 +801,32 @@ export function assistantUnresolvedFailures(calls: AgentToolCall[] | undefined):
         const resolved = list.slice(index + 1).some((later) => {
             if (later.isError || later.tool !== call.tool) return false;
             if (assistantActionTarget(later) === target) return true;
-            // 同一节点的 overview 补齐缺失 resourceId 后成功，属于原步骤的重试。
+            // 有依赖关系的节点首次同批 propose 失败后，改用分步生产方案覆盖原全部节点，属于重试成功。
+            if (call.tool === "canvas.generation.propose") {
+                const beforeIds = Array.isArray(call.args?.nodeIds) ? call.args.nodeIds.map(String).filter(Boolean) : [];
+                if (beforeIds.length === 0) return false;
+                const covered = new Set<string>([
+                    ...(Array.isArray(later.args?.nodeIds) ? later.args.nodeIds.map(String) : []),
+                    ...(Array.isArray(later.args?.productionNodeIds) ? later.args.productionNodeIds.map(String) : []),
+                ]);
+                return beforeIds.every((id) => covered.has(id));
+            }
+            // 同一节点的 overview 补齐缺失 resourceId，或从 resourceId 切到可证实指向同一资源的 nodeId/assetId 后成功，属于原步骤的重试。
             // 不合并不同素材、片段、版本，也不让 overview 代替 inspect。
             if (!['media.overview', 'media_overview'].includes(call.tool)) return false;
             const before = call.args || {};
             const after = later.args || {};
+            if (before.resourceId && !before.nodeId && !before.assetId && Boolean(after.nodeId || after.assetId)) {
+                const resolvedResourceId = mediaCallResolvedResourceId(later, context);
+                if (!resolvedResourceId || resolvedResourceId !== String(before.resourceId).trim()) {
+                    return false;
+                }
+                const keys = new Set([...Object.keys(before), ...Object.keys(after)]);
+                keys.delete('resourceId');
+                keys.delete('nodeId');
+                keys.delete('assetId');
+                return [...keys].every(key => JSON.stringify(before[key]) === JSON.stringify(after[key]));
+            }
             if (before.resourceId || !after.resourceId || (!before.nodeId && !before.assetId)) return false;
             const keys = new Set([...Object.keys(before), ...Object.keys(after)]);
             keys.delete('resourceId');
@@ -684,14 +845,6 @@ export function assistantUnresolvedFailures(calls: AgentToolCall[] | undefined):
     return [...counts.entries()].map(([label, count]) => (count > 1 ? `${label}（${count} 处）` : label));
 }
 
-/** 技能标签只显示名称和版本；名称不可识别时说明已移除，不显示内部标识。 */
-export function assistantSkillLabel(skill: Pick<AssistantSkillSelection, "skillName" | "version">): string {
-    const name = skill.skillName?.trim();
-    if (!name) return "技能：已移除的技能";
-    const version = skill.version?.trim();
-    return version ? `技能：${name} · ${version}` : `技能：${name}`;
-}
-
 export function assistantScriptInterpreterLabel(interpreter: AssistantScriptProposal["interpreter"]): string {
     switch (interpreter) {
         case "python3":
@@ -699,7 +852,7 @@ export function assistantScriptInterpreterLabel(interpreter: AssistantScriptProp
         case "bash":
             return "Bash";
         case "node":
-            return "内置 Node.js";
+            return "Node.js";
         default:
             return String(interpreter || "");
     }

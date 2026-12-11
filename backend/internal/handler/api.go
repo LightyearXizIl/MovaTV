@@ -10,12 +10,14 @@ import (
 	"infinite-canvas/backend/internal/appearance"
 	"infinite-canvas/backend/internal/asset"
 	"infinite-canvas/backend/internal/canvas"
+	"infinite-canvas/backend/internal/cloudsync"
 	"infinite-canvas/backend/internal/diagnostics"
 	"infinite-canvas/backend/internal/operations"
 	localplayback "infinite-canvas/backend/internal/playback"
 	localproject "infinite-canvas/backend/internal/project"
 	"infinite-canvas/backend/internal/prompts"
 	"infinite-canvas/backend/internal/skills"
+	"infinite-canvas/backend/internal/transcription"
 	"infinite-canvas/backend/internal/websearch"
 	"infinite-canvas/backend/internal/workspacesettings"
 
@@ -78,6 +80,12 @@ func registerDesktopCanvasAPI(api *gin.RouterGroup, svc CanvasAPIService, depend
 		dependencies.WorkspaceSettings = workspacesettings.NewService(svc.DataDir())
 	}
 	workspaceSettingsSvc := dependencies.WorkspaceSettings
+	if workspaceSettingsSvc != nil {
+		transcription.SetLocalWhisperBaseURLProvider(workspaceSettingsSvc.LocalWhisperBaseURL)
+		if setter, ok := svc.(interface{ SetLocalWorkerConcurrencyProvider(func() int) }); ok {
+			setter.SetLocalWorkerConcurrencyProvider(workspaceSettingsSvc.TaskWorkerConcurrency)
+		}
+	}
 	api.Use(RuntimeDependenciesMiddleware(dependencies))
 	api.Use(SupportTracingMiddleware(svc))
 	RegisterOpenAPIRoutes(api)
@@ -144,6 +152,17 @@ func registerDesktopCanvasAPI(api *gin.RouterGroup, svc CanvasAPIService, depend
 	RegisterDesktopSkillRoutes(api, svc, skillsDomain)
 	RegisterDesktopUserDataRoutes(api, svc, canvasDomain, promptDomain, assetLibrary, resourceDomain, playbackDomain, svc, svc, svc, uiBridge)
 	RegisterLocalMountRoutes(api, svc, dependencies.LocalMounts, resourceDomain)
+	cloudSyncSvc := dependencies.CloudSync
+	if cloudSyncSvc == nil && svc != nil && svc.Database() != nil && dataDir != "" {
+		cloudSyncSvc = cloudsync.NewService(svc.Database(), asset.NewFileStore(dataDir), canvasDomain, cloudsync.NewBeefTVCredentialProvider(dependencies.BeefTV), "")
+		cloudSyncSvc.SetTempDir(cloudsync.DefaultTempDir(dataDir))
+	}
+	if cloudSyncSvc != nil {
+		cloudSyncSvc.SetOnCanvasChanged(func(userID, canvasID string, revision int64) {
+			uiBridge.PublishRevision(userID, canvasID, revision)
+		})
+	}
+	RegisterCloudSyncRoutes(api, svc, cloudSyncSvc)
 	RegisterCreativeBibleRoutes(api, svc)
 	// 登记表在进程内单实例（避免每请求新建导致并发丢记录）。
 	// 凭据管理属于组合根职责：路由注册不产生文件副作用。
@@ -179,7 +198,7 @@ func registerDesktopCanvasAPI(api *gin.RouterGroup, svc CanvasAPIService, depend
 	RegisterAgentUISessionRoutes(api, svc, uiSessions, dependencies.DesktopTrust)
 	// 外部 Agent 凭据的签发与吊销：只有受信任的桌面界面能进，外部客户端拿不到桌面启动令牌。
 	RegisterAgentClientRoutes(api, svc, clients, dependencies.DesktopTrust)
-	RegisterAgentProxyRoutes(api, svc, clients, uiSessions, dependencies.AssistantHost)
+	RegisterAgentProxyRoutes(api, svc, clients, uiSessions, dependencies.AssistantHost, dependencies.ReadDB)
 	// 宿主生命周期：配置当前文本模型与启动命令，显式启停；未配置时返回明确未就绪。
 	RegisterAgentHostLifecycleRoutes(api, svc, dependencies.AssistantHost)
 	RegisterChunkedUploadRoutes(api, svc, false)

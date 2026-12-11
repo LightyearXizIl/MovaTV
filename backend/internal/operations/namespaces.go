@@ -33,9 +33,9 @@ func DefaultNamespaces() []Namespace {
 		},
 		{
 			Name:         "media",
-			Aliases:      []string{"媒体", "审片", "抽帧", "音画分离", "合规标识", "AI标识", "超分", "去字幕", "去水印", "擦除"},
-			Description:  "抽首尾帧建图节点、音画分离、合规标识角标、超分/智能擦除与媒体审片检测",
-			Instructions: "做高潮镜双向接镜时用 canvas.video.extract_frames(preset=\"first_last\") 一步提取首尾帧图片节点；免费给视频加「AI生成」等合规角标用 canvas.video.add_label；审片先查 media.overview 取 version，再按需选 frames/audio/video 或 media.review；画质超分用 canvas.media.upscale，去字幕/去水印/隐私打码用 canvas.video.smart_erase（可先传 estimateOnly:true 免费估价）。",
+			Aliases:      []string{"媒体", "审片", "拉片", "反推", "抽帧", "拆图", "拆镜", "分镜拆解", "宫格", "音画分离", "合规标识", "AI标识", "超分", "去字幕", "去水印", "擦除"},
+			Description:  "视频结构化事实提取与零复看提示词编译、自动拆镜、抽首尾帧建图节点、宫格拆图、音画分离、合规标识角标、超分/智能擦除与媒体审片检测",
+			Instructions: "爆款拉片/复刻/长剧学风格优先用 media.analyze_facts（本地 FFmpeg 切点锚定 + Omni ≤15s 并发视听解析）一次提取 MediaFactIR，再用免费本地 media.compile_facts 零复看切换 Seedance 2.5/2.0 / HappyWan / Kling 3.0 / Wan 3.0 / H3、结构化分镜表、首帧+视频双词或剥离人物的风格 DNA；拆片先用 canvas.video.split_shots 免费本地拆镜；高潮镜双向接镜用 canvas.video.extract_frames(preset=\"first_last\")；宫格拆图用 canvas.image.split_grid；免费加「AI生成」角标用 canvas.video.add_label；审片先查 media.overview 再按需调 media.review；画质超分用 canvas.media.upscale（480p 试样选中后再用 FlashVSR+ 2× 超分至 1080p 可显著降本），去字幕/去水印/隐私打码用 canvas.video.smart_erase（去水印优先 custom 框选+基础档，可先传 estimateOnly:true 免费估价）。",
 		},
 		{
 			Name:         "timeline",
@@ -45,9 +45,9 @@ func DefaultNamespaces() []Namespace {
 		},
 		{
 			Name:         "library",
-			Aliases:      []string{"素材库", "项目", "角色", "风格", "文件"},
-			Description:  "素材/项目检索、创作设定集与本地文档读写导出",
-			Instructions: "优先复用已有素材与角色设定，通过 asset.list/asset.get 核对后再绑定到参考节点；长文档用 file.read 分页读取，结构化文字产物可用 file.export 保存下载卡。",
+			Aliases:      []string{"素材库", "项目", "角色", "主体卡", "场景卡", "道具卡", "风格", "文件"},
+			Description:  "素材/主体卡管理、项目检索、创作设定集与本地文档读写导出",
+			Instructions: "创建或更新角色/场景/道具设定优先用 asset.entity.upsert（支持直接 placeOnCanvas 放上画布），而非建普通文本节点；已有素材通过 asset.list/asset.get 核对后再绑定到参考节点；长文档用 file.read 分页读取，结构化文字产物可用 file.export 保存下载卡。",
 		},
 		{
 			Name:         "workspace",
@@ -68,7 +68,8 @@ func CategoryForOp(id string) string {
 		strings.HasPrefix(id, "canvas.generation.") || strings.HasPrefix(id, "task."):
 		return "generate"
 	case id == "canvas.video.extract_frames" || id == "canvas.video.separate_audio" ||
-		id == "canvas.video.add_label" ||
+		id == "canvas.video.add_label" || id == "canvas.video.split_shots" ||
+		id == "canvas.image.split_grid" ||
 		id == "canvas.media.upscale" || id == "canvas.video.smart_erase" ||
 		strings.HasPrefix(id, "media."):
 		return "media"
@@ -91,7 +92,7 @@ func CategoryForOp(id string) string {
 // CategoryForBusinessPath 按底层业务 REST 路径归入 7 个能力命名空间之一（唯一分类来源）。
 func CategoryForBusinessPath(p string) string {
 	switch {
-	case strings.HasPrefix(p, "/resources/") && (strings.HasSuffix(p, "/frames") || strings.HasSuffix(p, "/separate-audio")):
+	case p == "/resources/merge" || (strings.HasPrefix(p, "/resources/") && (strings.HasSuffix(p, "/frames") || strings.HasSuffix(p, "/separate-audio") || strings.HasSuffix(p, "/crop") || strings.HasSuffix(p, "/trim"))):
 		return "media"
 	case strings.HasPrefix(p, "/media-upscale") || strings.HasPrefix(p, "/video-subtitle-erase") || strings.HasPrefix(p, "/depth-captures"):
 		return "media"

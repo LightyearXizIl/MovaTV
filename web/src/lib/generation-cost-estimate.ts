@@ -3,6 +3,7 @@ import { canConvertCanvasVideoDraft, resolveCanvasVideoDraftSeconds } from "@/li
 import { isMidjourneyImageModel, resolveMidjourneyEffectiveSize } from "@/lib/midjourney-image";
 import { normalizeImageValue, normalizeVideoValue, type ImageCapabilityConfig, type VideoCapabilityConfig } from "@/lib/model-capabilities";
 import { mergedImageCapabilityConfig } from "@/lib/model-selection";
+import { normalizeVideoGenerationCount } from "@/lib/video-generation-options";
 import { estimateGenerationCost, type CostEstimate, type CostEstimateTarget, type GenerationCostEstimate } from "@/services/api/cost-estimate";
 import type { AiConfig } from "@/stores/use-config-store";
 import { CanvasNodeType, type CanvasBatchRow, type CanvasGenerationMode, type CanvasNodeData } from "@/types/canvas";
@@ -16,6 +17,16 @@ function cleanParameters(parameters: Record<string, string | undefined>): Record
     return Object.fromEntries(
         Object.entries(parameters).filter((entry): entry is [string, string] => typeof entry[1] === "string" && entry[1].trim() !== ""),
     );
+}
+
+export function effectiveEstimateOutputFormat(config: AiConfig): string | undefined {
+    const raw = config.outputFormat?.trim();
+    if (!raw) return undefined;
+    const normalized = raw.toLowerCase();
+    if (config.transparentBackground === "true" && (normalized === "jpeg" || normalized === "jpg" || normalized === "svg")) {
+        return "png";
+    }
+    return normalized;
 }
 
 /**
@@ -33,25 +44,74 @@ export function formatInlineCostEstimate(
     return { label, tooltip };
 }
 
+export type EffectiveAudioCostTarget = {
+    modelKey: string;
+    kind: "audio" | "video";
+    seconds?: number;
+    allowEmptyPrompt?: boolean;
+};
+
+export function mediaToolCostTarget({
+    modelKey,
+    kind,
+    durationMs,
+    text,
+}: {
+    modelKey: string | undefined;
+    kind: "audio" | "video";
+    durationMs?: number;
+    text?: string;
+}): CostEstimateTarget | null {
+    const trimmed = modelKey?.trim() || "";
+    if (!trimmed) return null;
+    const seconds =
+        typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs > 0
+            ? String(Math.round((durationMs / 1000) * 100) / 100)
+            : undefined;
+    const parameters = cleanParameters({ count: "1", seconds });
+    if (kind === "video") {
+        return { modelKey: trimmed, kind: "video", parameters };
+    }
+    const trimmedText = text?.trim();
+    return {
+        modelKey: trimmed,
+        kind: "audio",
+        parameters,
+        ...(trimmedText ? { text: trimmedText } : {}),
+    };
+}
+
 export function canvasNodeCostTarget({
     mode,
     config,
     referenceImages,
     referenceVideos,
     prompt = "",
+    effectiveAudioTarget,
 }: {
     mode: CanvasGenerationMode;
     config: AiConfig;
     referenceImages: number;
     referenceVideos: number;
     prompt?: string;
+    effectiveAudioTarget?: EffectiveAudioCostTarget;
 }): CostEstimateTarget | null {
     const modelKey = config.model.trim();
     if (!modelKey || (mode !== "image" && mode !== "video" && mode !== "audio")) return null;
     if (mode === "audio") {
+        const targetModel = effectiveAudioTarget?.modelKey?.trim() || modelKey;
+        const targetKind = effectiveAudioTarget?.kind ?? "audio";
+        const seconds =
+            typeof effectiveAudioTarget?.seconds === "number" && Number.isFinite(effectiveAudioTarget.seconds) && effectiveAudioTarget.seconds > 0
+                ? String(Math.round(effectiveAudioTarget.seconds * 100) / 100)
+                : undefined;
+        const parameters = cleanParameters({ count: "1", seconds });
+        if (targetKind === "video") {
+            return { modelKey: targetModel, kind: "video", parameters };
+        }
         const text = prompt.trim();
-        if (!text) return null;
-        return { modelKey, kind: "audio", parameters: { count: "1" }, text };
+        if (!text && !effectiveAudioTarget?.allowEmptyPrompt) return null;
+        return { modelKey: targetModel, kind: "audio", parameters, ...(text ? { text } : {}) };
     }
     if (mode === "image") {
         const effectiveSize = isMidjourneyImageModel(modelKey)
@@ -63,6 +123,7 @@ export function canvasNodeCostTarget({
             parameters: cleanParameters({
                 size: effectiveSize,
                 quality: config.quality,
+                outputFormat: effectiveEstimateOutputFormat(config),
                 count: config.count,
                 seedreamMode: config.seedreamMode,
                 seedreamMaxImages: config.seedreamMaxImages,
@@ -76,7 +137,7 @@ export function canvasNodeCostTarget({
         parameters: cleanParameters({
             vquality: config.vquality,
             seconds: config.videoSeconds,
-            count: "1",
+            count: String(normalizeVideoGenerationCount(config.count)),
         }),
         referenceImages: Math.max(0, referenceImages),
         referenceVideos: Math.max(0, referenceVideos),
@@ -156,6 +217,7 @@ export function batchTableCostTargets(
             parameters: cleanParameters({
                 size: generation.size,
                 quality: generation.quality,
+                outputFormat: effectiveEstimateOutputFormat(generation),
                 count: generation.count,
                 seedreamMode: generation.seedreamMode,
                 seedreamMaxImages: generation.seedreamMaxImages,

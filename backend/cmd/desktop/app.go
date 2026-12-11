@@ -72,8 +72,10 @@ type DesktopApp struct {
 	copyEagleMedia          func(baseURL, itemID, destPath string) error
 	emitReloadEvent         func(ctx context.Context, payload map[string]any)
 	subscribeReloadAck      func(ctx context.Context, onAck func()) func()
-	nativeReloadFn          func(ctx context.Context)
-	gracefulReloadWait      time.Duration
+	nativeReloadFn             func(ctx context.Context)
+	gracefulReloadWait         time.Duration
+	crashExportBootstrapWait   time.Duration
+	crashExportPostSettleDelay time.Duration
 }
 
 // Wails reflects every field type reachable from a bound object. Keeping the
@@ -112,15 +114,18 @@ func openDesktopRuntimeWithPhase(ctx context.Context, dataDir string, onPhase fu
 	if listenAddr == "" {
 		listenAddr = "127.0.0.1:0"
 	}
+	openCheckoutWindow, closeCheckoutWindow := desktopCheckoutWindowHooks()
 	runtime, err := bootstrap.Open(ctx, bootstrap.Config{
-		Profile:         bootstrap.ProfileDesktop,
-		DataDir:         dataDir,
-		DatabaseDriver:  "sqlite",
-		ListenAddr:      listenAddr,
-		LaunchToken:     strings.TrimSpace(os.Getenv("CANVAS_DESKTOP_LAUNCH_TOKEN")),
-		AutoMigrate:     true,
-		ShutdownTimeout: 10 * time.Minute,
-		OnBootPhase:     onPhase,
+		Profile:             bootstrap.ProfileDesktop,
+		DataDir:             dataDir,
+		DatabaseDriver:      "sqlite",
+		ListenAddr:          listenAddr,
+		LaunchToken:         strings.TrimSpace(os.Getenv("CANVAS_DESKTOP_LAUNCH_TOKEN")),
+		AutoMigrate:         true,
+		ShutdownTimeout:     10 * time.Minute,
+		OnBootPhase:         onPhase,
+		OpenCheckoutWindow:  openCheckoutWindow,
+		CloseCheckoutWindow: closeCheckoutWindow,
 	})
 	if err != nil {
 		return nil, err
@@ -140,6 +145,7 @@ func openDesktopRuntimeWithPhase(ctx context.Context, dataDir string, onPhase fu
 }
 
 func (a *DesktopApp) stop(ctx context.Context) error {
+	a.closeWorkspaceWindows()
 	a.mu.Lock()
 	runtime := a.runtime()
 	a.batchDirToken = ""
@@ -226,9 +232,11 @@ func (a *DesktopApp) OpenPartnerKeysURL(partnerID string) error {
 	return nil
 }
 
+const mediaSaveProgressEventName = "desktop:media-save-progress"
+
 func (a *DesktopApp) SaveOwnedMedia(fileName string, resourceID string) (bool, error) {
 	return a.saveToChosenPath(fileName, func(path string) error {
-		return a.copyMedia(resourceID, path)
+		return a.copyMediaWithProgress(resourceID, path)
 	})
 }
 
@@ -317,9 +325,18 @@ func mediaSaveDialogOptions(fileName, platform string) wailsruntime.SaveDialogOp
 	return options
 }
 
+func (a *DesktopApp) copyMediaWithProgress(resourceID, destPath string) error {
+	return a.copyMediaInternal(resourceID, destPath, true)
+}
+
 func (a *DesktopApp) copyMedia(resourceID, destPath string) error {
+	return a.copyMediaInternal(resourceID, destPath, false)
+}
+
+func (a *DesktopApp) copyMediaInternal(resourceID, destPath string, emitProgress bool) error {
 	a.mu.RLock()
 	copyFn := a.copyOwnedMedia
+	ctx := a.wailsCtx
 	a.mu.RUnlock()
 	if copyFn != nil {
 		return copyFn(resourceID, destPath)
@@ -328,7 +345,20 @@ func (a *DesktopApp) copyMedia(resourceID, destPath string) error {
 	if runtime == nil {
 		return errors.New("本地后端尚未就绪")
 	}
-	return runtime.CopyOwnedResourceTo(resourceID, destPath)
+	if !emitProgress {
+		return runtime.CopyOwnedResourceTo(resourceID, destPath)
+	}
+	var onProgress func(loaded, total int64)
+	if ctx != nil && ctx.Value("events") != nil {
+		onProgress = func(loaded, total int64) {
+			wailsruntime.EventsEmit(ctx, mediaSaveProgressEventName, map[string]any{
+				"resourceId":  resourceID,
+				"loadedBytes": loaded,
+				"totalBytes":  total,
+			})
+		}
+	}
+	return runtime.CopyOwnedResourceToWithProgress(resourceID, destPath, onProgress)
 }
 
 func (a *DesktopApp) copyMediaExclusive(resourceID, destPath string) error {
@@ -392,7 +422,33 @@ func (a *DesktopApp) revealWindow() {
 	wailsruntime.WindowShow(ctx)
 }
 
+func (a *DesktopApp) setMainWindowTitle(title string) {
+	ctx, err := a.dialogContext()
+	if err != nil || ctx.Value("frontend") == nil {
+		return
+	}
+	wailsruntime.WindowSetTitle(ctx, title)
+}
+
+func (a *DesktopApp) setMainWindowTheme(theme string) {
+	isDark := !strings.EqualFold(strings.TrimSpace(theme), "light")
+	setPlatformMainWindowTheme(isDark)
+	ctx, err := a.dialogContext()
+	if err != nil || ctx.Value("frontend") == nil {
+		return
+	}
+	if isDark {
+		wailsruntime.WindowSetDarkTheme(ctx)
+		wailsruntime.WindowSetBackgroundColour(ctx, 10, 10, 10, 255)
+		return
+	}
+	wailsruntime.WindowSetLightTheme(ctx)
+	wailsruntime.WindowSetBackgroundColour(ctx, 255, 255, 255, 255)
+}
+
 func (a *DesktopApp) shutdown(_ context.Context) {
+	closeDesktopCheckoutWindow()
+	a.closeWorkspaceWindows()
 	a.mu.Lock()
 	a.wailsCtx = nil
 	a.closing = true

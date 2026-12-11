@@ -21,9 +21,20 @@ export type CreativeBibleLocation = {
     referenceAssetId?: string;
 };
 
+export type CreativeBibleProductionPolicy = {
+    primaryVideoModel?: string;
+    draftVideoModel?: string;
+    imageModel?: string;
+    audioModel?: string;
+    auxiliaryNotes?: string;
+    firstHandAnchorsOnly?: boolean;
+    stagingRules?: string;
+};
+
 export type CreativeBible = {
     scopeKind: "project" | "canvas";
     scopeId: string;
+    shared?: boolean;
     title?: string;
     logline?: string;
     visualStyle?: string;
@@ -32,6 +43,10 @@ export type CreativeBible = {
     taboos?: string;
     characters: CreativeBibleCharacter[];
     locations: CreativeBibleLocation[];
+    productionPolicy?: CreativeBibleProductionPolicy;
+    locked?: boolean;
+    lockedAt?: string;
+    lockNote?: string;
     revision: number;
     updatedAt?: string;
 };
@@ -52,6 +67,9 @@ export type CreativeBibleUpdateInput = {
     taboos?: string;
     characters?: CreativeBibleCharacter[];
     locations?: CreativeBibleLocation[];
+    productionPolicy?: CreativeBibleProductionPolicy;
+    locked?: boolean;
+    lockNote?: string;
 };
 
 export async function getProjectCreativeBible(projectId: string, signal?: AbortSignal) {

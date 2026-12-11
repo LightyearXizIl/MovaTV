@@ -2,6 +2,7 @@ import { Button, Popover, Segmented } from "antd";
 import { Captions, Keyboard, Sparkles } from "lucide-react";
 
 import { CanvasCatalogModelPicker } from "@/components/canvas/canvas-catalog-model-picker";
+import { navigateToSettings } from "@/lib/settings-navigation";
 import type { CanvasTheme } from "@/lib/canvas-theme";
 import {
     buildTranscriptionPickerOptions,
@@ -13,6 +14,7 @@ import {
     TIMELINE_SUBTITLE_SCALES,
     resolveTimelineSubtitleStyle,
 } from "@/lib/timeline/timeline-subtitle-presets";
+import type { AutoSubtitleScope } from "./use-timeline-auto-subtitle";
 import type { SubtitlePosition, TimelineSubtitleOutputStyle, TimelineSubtitlePresetId, TimelineSubtitleScale } from "@/types/timeline";
 
 type AutoSubtitlePopoverProps = {
@@ -28,6 +30,12 @@ type AutoSubtitlePopoverProps = {
     status: string;
     targetsCount: number;
     fromSelection: boolean;
+    scope?: AutoSubtitleScope;
+    onScopeChange?: (scope: AutoSubtitleScope) => void;
+    hasSelectedTargets?: boolean;
+    hasAudioTargets?: boolean;
+    hasVideoTargets?: boolean;
+    hasOverlappingTargets?: boolean;
     onRun: () => void;
     onCancel: () => void;
     subtitleStyle?: TimelineSubtitleOutputStyle;
@@ -47,12 +55,20 @@ export function CanvasTimelineAutoSubtitlePopover({
     status,
     targetsCount,
     fromSelection,
+    scope = "all_unmuted",
+    onScopeChange,
+    hasSelectedTargets = false,
+    hasAudioTargets = true,
+    hasVideoTargets = true,
+    hasOverlappingTargets = false,
     onRun,
     onCancel,
     subtitleStyle,
     onChangeSubtitleStyle,
 }: AutoSubtitlePopoverProps) {
     const resolved = resolveTimelineSubtitleStyle(subtitleStyle);
+
+    const localWhisperMissing = !model && localWhisperConfigured === false;
 
     const content = (
         <div
@@ -65,10 +81,31 @@ export function CanvasTimelineAutoSubtitlePopover({
                     <span className="font-medium" style={{ color: theme.node.text }}>自动识别字幕</span>
                     <span className="tabular-nums" style={{ color: theme.node.muted }}>
                         {targetsCount > 0
-                            ? (fromSelection ? `已选 ${targetsCount} 段音视频` : `全部 ${targetsCount} 段音视频`)
+                            ? (fromSelection ? `已选 ${targetsCount} 段音视频` : scope === "audio" ? `音频轨 ${targetsCount} 段` : scope === "video" ? `视频轨 ${targetsCount} 段` : `未静音 ${targetsCount} 段`)
                             : "无可识别音视频"}
                     </span>
                 </div>
+                {onScopeChange ? (
+                    <Segmented
+                        size="small"
+                        block
+                        aria-label="字幕识别范围"
+                        disabled={running}
+                        value={scope}
+                        onChange={(value) => onScopeChange(value as AutoSubtitleScope)}
+                        options={[
+                            { label: "未静音", value: "all_unmuted" },
+                            { label: "仅选中", value: "selected", disabled: !hasSelectedTargets },
+                            { label: "仅音频", value: "audio", disabled: !hasAudioTargets },
+                            { label: "仅视频", value: "video", disabled: !hasVideoTargets },
+                        ]}
+                    />
+                ) : null}
+                {hasOverlappingTargets ? (
+                    <div className="text-[11px] leading-4" style={{ color: "var(--status-warning, #f59e0b)" }}>
+                        当前范围包含时间重叠的音视频，建议切到「仅音频」或「仅选中」避免字幕重叠。
+                    </div>
+                ) : null}
                 <div className="flex items-center gap-1.5">
                     <div className="min-w-0 flex-1">
                         <CanvasCatalogModelPicker
@@ -85,13 +122,20 @@ export function CanvasTimelineAutoSubtitlePopover({
                         刷新
                     </Button>
                 </div>
-                <div className="text-[12px] leading-[18px]" style={{ color: theme.node.muted }}>
-                    {describeTranscriptionMode({
-                        model,
-                        modelsCount: models.length,
-                        localWhisperConfigured,
-                        surface: "timeline",
-                    })}
+                <div className="flex flex-col items-start gap-1 text-[12px] leading-[18px]" style={{ color: theme.node.muted }}>
+                    <span>
+                        {describeTranscriptionMode({
+                            model,
+                            modelsCount: models.length,
+                            localWhisperConfigured,
+                            surface: "timeline",
+                        })}
+                    </span>
+                    {localWhisperConfigured === false && !model ? (
+                        <Button size="small" type="link" className="h-auto px-0 text-[12px]" onClick={() => navigateToSettings({ section: "general" })}>
+                            前往设置本地 Whisper 服务
+                        </Button>
+                    ) : null}
                 </div>
                 <div className="flex items-center gap-2">
                     <Button
@@ -99,7 +143,7 @@ export function CanvasTimelineAutoSubtitlePopover({
                         type="primary"
                         icon={<Sparkles className="size-3.5" />}
                         loading={running}
-                        disabled={targetsCount === 0 || loadingModels}
+                        disabled={targetsCount === 0 || loadingModels || localWhisperMissing}
                         onClick={onRun}
                     >
                         {running ? "识别中…" : "开始识别字幕"}
@@ -181,7 +225,20 @@ export function CanvasTimelineAutoSubtitlePopover({
     );
 
     return (
-        <Popover trigger="click" placement="bottomLeft" content={content} onOpenChange={(nextOpen) => { if (nextOpen) onOpen?.(); }}>
+        <Popover
+            trigger="click"
+            placement="bottomLeft"
+            zIndex={1120}
+            styles={{
+                container: {
+                    background: theme.node.panel,
+                    border: `1px solid ${theme.toolbar.border}`,
+                    boxShadow: theme.node.hoverShadow,
+                },
+            }}
+            content={content}
+            onOpenChange={(nextOpen) => { if (nextOpen) onOpen?.(); }}
+        >
             <Button size="small" icon={<Captions className="size-3.5" />} loading={running}>
                 自动字幕
             </Button>
@@ -224,7 +281,19 @@ export function CanvasTimelineShortcutsPopover({ theme }: { theme: CanvasTheme }
     );
 
     return (
-        <Popover trigger="click" placement="bottomRight" content={content}>
+        <Popover
+            trigger="click"
+            placement="bottomRight"
+            zIndex={1120}
+            styles={{
+                container: {
+                    background: theme.node.panel,
+                    border: `1px solid ${theme.toolbar.border}`,
+                    boxShadow: theme.node.hoverShadow,
+                },
+            }}
+            content={content}
+        >
             <Button size="small" aria-label="查看快捷键" title="时间线快捷键" icon={<Keyboard className="size-3.5" />} />
         </Popover>
     );

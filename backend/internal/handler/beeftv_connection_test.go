@@ -72,6 +72,7 @@ func TestBeefTVConnectionRoutesRequireWorkspaceAndHideSecrets(t *testing.T) {
 	}{
 		{http.MethodGet, "/api/beeftv/connection?refresh=1", ""},
 		{http.MethodGet, "/api/beeftv/connection/topup/info", ""},
+		{http.MethodGet, "/api/beeftv/connection/topup/status?tradeNo=T1", ""},
 		{http.MethodPost, "/api/beeftv/connection/topup/checkout", `{"paymentMethod":"wxpay","amount":100}`},
 		{http.MethodPost, "/api/beeftv/connection/topup/reconcile", `{"tradeNo":"T1"}`},
 	} {
@@ -232,6 +233,24 @@ func TestBeefTVTopUpAndRefreshErrorStatusMapping(t *testing.T) {
 	}
 	if syncEnv.Code != 0 || syncEnv.Data.State != beeftv.StateConnected || syncEnv.Data.CatalogConfigRevision == 0 {
 		t.Fatalf("unexpected sync summary: %+v", syncEnv)
+	}
+
+	closeRec := httptest.NewRecorder()
+	router.ServeHTTP(closeRec, httptest.NewRequest(http.MethodPost, "/api/beeftv/connection/topup/close-window", strings.NewReader(`{"tradeNo":"UNRELATED"}`)))
+	if closeRec.Code != http.StatusOK {
+		t.Fatalf("close-window status = %d body=%s", closeRec.Code, closeRec.Body.String())
+	}
+	var closeEnv struct {
+		Code int `json:"code"`
+		Data struct {
+			Closed bool `json:"closed"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(closeRec.Body.Bytes(), &closeEnv); err != nil {
+		t.Fatalf("unmarshal close-window response: %v", err)
+	}
+	if closeEnv.Code != 0 || closeEnv.Data.Closed {
+		t.Fatalf("expected unrelated tradeNo close-window to return closed=false, got %+v", closeEnv)
 	}
 }
 
@@ -455,5 +474,39 @@ func TestBeefTVManualModelsRefreshDoesNotBlockSubsequentCatalogConfigRevisionAdv
 	rawEffective, _ := json.Marshal(effective.Config)
 	if !strings.Contains(string(rawEffective), `"gpt-image-2.5"`) || !strings.Contains(string(rawEffective), `"custom-ch"`) {
 		t.Fatalf("expected updated official model and preserved custom channel, got %s", string(rawEffective))
+	}
+}
+
+func TestBeefTVConnectionModelsAllowDisconnectedPreservesLocalWhisperStatus(t *testing.T) {
+	dir := t.TempDir()
+	service := app.NewLocal(nil, dir)
+	router := gin.New()
+	router.Use(WorkspaceMiddleware(workspace.Context{ID: "local", DataDir: dir}))
+	router.Use(RuntimeDependenciesMiddleware(RuntimeDependencies{RequestCoordinator: &stubRequestCoordinator{allowed: true}}))
+	RegisterBeefTVConnectionRoutes(router.Group("/api"), service)
+
+	t.Setenv("CANVAS_WHISPER_BASE_URL", "http://127.0.0.1:8178")
+	req := httptest.NewRequest(http.MethodPost, "/api/beeftv/connection/models", strings.NewReader(`{"allowDisconnected":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+	var env struct {
+		Code int `json:"code"`
+		Data struct {
+			Models                 []any `json:"models"`
+			LocalWhisperConfigured *bool `json:"localWhisperConfigured"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+		t.Fatal(err)
+	}
+	if env.Data.LocalWhisperConfigured == nil || !*env.Data.LocalWhisperConfigured {
+		t.Fatalf("localWhisperConfigured = %v, want true when CANVAS_WHISPER_BASE_URL is configured", env.Data.LocalWhisperConfigured)
+	}
+	if len(env.Data.Models) != 0 {
+		t.Fatalf("expected empty official models while disconnected, got %v", env.Data.Models)
 	}
 }

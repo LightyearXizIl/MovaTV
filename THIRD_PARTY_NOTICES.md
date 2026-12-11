@@ -17,27 +17,27 @@ Versions are locked by `web/bun.lock`.
 
 | License | Direct packages |
 | --- | --- |
-| GPL-2.0-or-later | `@ffmpeg/core` |
-| Apache-2.0 | `@mediapipe/tasks-vision`, `class-variance-authority`, `localforage`, `react-aria-components`, `streamdown` |
+| Apache-2.0 | `class-variance-authority`, `localforage`, `react-aria-components` |
 | ISC | `idb`, `lucide-react` |
-| OFL-1.1 | `@fontsource-variable/inter`, `@fontsource-variable/jetbrains-mono` |
 | MIT | `@fix-webm-duration/fix` |
-| MIT | `@ant-design/icons`, `@ant-design/x`, `@excalidraw/excalidraw`, `@ffmpeg/ffmpeg`, `@ffmpeg/util`, `@lobehub/icons`, `@react-three/drei`, `@react-three/fiber`, `@tanstack/react-query`, `@tanstack/react-virtual`, `@tiptap/core`, `@tiptap/extension-character-count`, `@tiptap/extension-color`, `@tiptap/extension-highlight`, `@tiptap/extension-placeholder`, `@tiptap/extension-text-align`, `@tiptap/extension-text-style`, `@tiptap/extensions`, `@tiptap/pm`, `@tiptap/react`, `@tiptap/starter-kit`, `@uiw/react-codemirror`, `@vidstack/react`, `antd`, `axios`, `clsx`, `copy-to-clipboard`, `dayjs`, `fflate`, `file-saver`, `json-canonicalize`, `leafer-ui`, `motion`, `nanoid`, `react`, `react-dom`, `react-markdown`, `react-router`, `recharts`, `remark-gfm`, `shiki`, `tailwind-merge`, `tailwindcss`, `three`, `three-stdlib`, `tw-animate-css`, `zustand` |
+| MIT | `@lobehub/icons`, `@react-three/drei`, `@react-three/fiber`, `@tanstack/react-query`, `@tanstack/react-virtual`, `@vidstack/react`, `antd`, `axios`, `clsx`, `copy-to-clipboard`, `dayjs`, `fflate`, `file-saver`, `json-canonicalize`, `motion`, `nanoid`, `react`, `react-dom`, `react-markdown`, `react-router`, `remark-gfm`, `shiki`, `tailwind-merge`, `tailwindcss`, `three`, `three-stdlib`, `tw-animate-css`, `zustand` |
 
 Development-only packages are not shipped in the application. Their declared
 licenses are MIT or Apache-2.0 and can be inspected after `bun install`.
 
-### FFmpeg.wasm
+### Cormorant Garamond
 
-`@ffmpeg/core` 0.12.10 declares `GPL-2.0-or-later`. Its upstream project is
-<https://github.com/ffmpegwasm/ffmpeg.wasm>; a repository link and package version
-alone do not establish the complete corresponding source for a binary. Builds that bundle this core must
-preserve the GPL notice and satisfy the GPL source-distribution requirements.
-Neither Part A nor the historical MIT terms in Part B of the root LICENSE
-override this component's GPL terms. The source-available restrictions must
-not be imposed on GPL-governed material. Actual combinations and distributed
-builds must also satisfy applicable compatibility and corresponding-source
-requirements; listing the component here is not a compatibility determination.
+The creation screen uses the Latin medium and medium italic fonts from
+[Fontsource's Cormorant Garamond 5.3.0 package](https://registry.npmjs.org/@fontsource/cormorant-garamond/5.3.0).
+The bundled fonts and their [SIL Open Font License](web/public/fonts/cormorant-garamond/OFL.txt)
+are available together in `web/public/fonts/cormorant-garamond/`.
+
+### Noto Sans SC
+
+The creation screen uses a weight-200 title
+[Noto Sans SC](https://fonts.google.com/specimen/Noto+Sans+SC) subset from Google Fonts.
+The bundled font and its [SIL Open Font License](web/public/fonts/noto-sans-sc/OFL.txt)
+are available together in `web/public/fonts/noto-sans-sc/`.
 
 ### Native FFmpeg tools
 
@@ -77,7 +77,7 @@ Versions are locked by `backend/go.sum`.
 | MIT / Apache-2.0 | `github.com/modelcontextprotocol/go-sdk` |
 | BSD-3-Clause | `github.com/google/uuid`, `golang.org/x/image`, `golang.org/x/net`, `golang.org/x/sync`, `golang.org/x/sys`, `golang.org/x/text` |
 | BSD-2-Clause | `github.com/pkg/browser` |
-| MIT | `github.com/gin-gonic/gin`, `github.com/goccy/go-yaml`, `github.com/google/jsonschema-go`, `github.com/mattn/go-sqlite3`, `github.com/wailsapp/wails/v2`, `gorm.io/driver/sqlite`, `gorm.io/gorm` |
+| MIT | `github.com/gin-gonic/gin`, `github.com/goccy/go-yaml`, `github.com/google/jsonschema-go`, `github.com/mattn/go-sqlite3`, `github.com/wailsapp/go-webview2`, `github.com/wailsapp/wails/v2`, `gorm.io/driver/sqlite`, `gorm.io/gorm` |
 
 The SQLite driver includes the SQLite library, which is in the public domain,
 and cgo bindings distributed under their package license.
@@ -86,9 +86,6 @@ and cgo bindings distributed under their package license.
 
 | Repository paths | Origin and terms |
 | --- | --- |
-| `web/public/mediapipe/wasm/*`, `web/public/canvas/models/blaze-face-full-range-sparse.tflite` | MediaPipe Tasks Vision distribution, Apache-2.0 |
-| `web/public/three/basis/*` | Basis Universal transcoder distributed with three.js; Apache-2.0 |
-| `web/public/canvas/models/facecap.glb` | three.js example face-cap model; distributed with the MIT-licensed three.js examples |
 | `web/public/canvas/models/quaternius-standard-male.glb`, `web/public/canvas/models/quaternius-standard-female.glb` | Quaternius Universal Base Characters (Standard), CC0-1.0; companion notices in `.LICENSE.md` |
 | `web/public/canvas/models/director-repro-triangle.gltf` | BeefTV hand-authored offline test fixture; MIT |
 | `web/public/icons/*.svg` | Compatibility/service identifiers based on `@lobehub/icons` where applicable; package code is MIT, names and marks remain property of their owners |
@@ -100,8 +97,8 @@ cache directory; model weights are not committed to the public source snapshot.
 ## Images and demonstration media
 
 Interface thumbnails and documentation screenshots inherited from
-`ddcat-ai/open-ai-canvas`—including `web/public/lighting-presets/*`,
-`web/public/short-drama-styles/*`, `web/public/images/canvas/*`, and
+`ddcat-ai/open-ai-canvas`—including `web/public/short-drama-styles/*`,
+`web/public/images/canvas/*`, and
 `docs/public/images/canvas-version-history.png`—remain under the upstream MIT
 terms preserved in Part B of LICENSE.
 

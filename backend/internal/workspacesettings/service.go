@@ -8,13 +8,18 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+
+	"infinite-canvas/backend/internal/transcription"
 )
 
 const (
-	PreferencesFileName        = "workspace-preferences.json"
-	maxReversePromptRunes      = 12000
-	maxAutoDownloadedKeyCache  = 1000
-	subscriberChannelBufferCap = 16
+	PreferencesFileName              = "workspace-preferences.json"
+	DefaultTaskCompletionSoundVolume = 80
+	DefaultTaskWorkerConcurrency     = 24
+	MinTaskWorkerConcurrency         = 1
+	MaxTaskWorkerConcurrency         = 100
+	maxAutoDownloadedKeyCache        = 1000
+	subscriberChannelBufferCap       = 16
 )
 
 // Preferences holds all user-level workspace preferences persisted as a single
@@ -23,6 +28,8 @@ type Preferences struct {
 	Theme                     string `json:"theme"`
 	TaskCompletionSound       bool   `json:"taskCompletionSound"`
 	TaskCompletionSoundPreset string `json:"taskCompletionSoundPreset"`
+	TaskCompletionSoundVolume int    `json:"taskCompletionSoundVolume"`
+	TaskWorkerConcurrency     int    `json:"taskWorkerConcurrency"`
 	VideoDefaultAudio         string `json:"videoDefaultAudio"`
 	AutoDownloadEnabled       bool   `json:"autoDownloadEnabled"`
 	AutoDownloadCustomDir     string `json:"autoDownloadCustomDir,omitempty"`
@@ -32,8 +39,7 @@ type Preferences struct {
 	CanvasWheelBehavior       string `json:"canvasWheelBehavior"`
 	CanvasAgentFollow         bool   `json:"canvasAgentFollow"`
 	CanvasMediaPerformance    string `json:"canvasMediaPerformance"`
-	ImageReversePrompt        string `json:"imageReversePrompt,omitempty"`
-	VideoReversePrompt        string `json:"videoReversePrompt,omitempty"`
+	LocalWhisperBaseURL       string `json:"localWhisperBaseUrl,omitempty"`
 }
 
 // NormalizeTaskCompletionSoundPreset validates and normalizes a completion sound preset ID.
@@ -46,12 +52,30 @@ func NormalizeTaskCompletionSoundPreset(raw string) (string, bool) {
 	}
 }
 
+// NormalizeTaskCompletionSoundVolume validates a completion sound volume percentage (0..100).
+func NormalizeTaskCompletionSoundVolume(raw int) (int, bool) {
+	if raw < 0 || raw > 100 {
+		return 0, false
+	}
+	return raw, true
+}
+
+// NormalizeTaskWorkerConcurrency validates the local concurrent generation task limit (1..100).
+func NormalizeTaskWorkerConcurrency(raw int) (int, bool) {
+	if raw < MinTaskWorkerConcurrency || raw > MaxTaskWorkerConcurrency {
+		return 0, false
+	}
+	return raw, true
+}
+
 // DefaultPreferences returns the canonical default settings for a fresh workspace.
 func DefaultPreferences() Preferences {
 	return Preferences{
 		Theme:                     "dark",
 		TaskCompletionSound:       false,
 		TaskCompletionSoundPreset: "chime",
+		TaskCompletionSoundVolume: DefaultTaskCompletionSoundVolume,
+		TaskWorkerConcurrency:     DefaultTaskWorkerConcurrency,
 		VideoDefaultAudio:         "model",
 		AutoDownloadEnabled:       false,
 		AutoDownloadCustomDir:     "",
@@ -69,6 +93,8 @@ type Patch struct {
 	Theme                     *string `json:"theme,omitempty"`
 	TaskCompletionSound       *bool   `json:"taskCompletionSound,omitempty"`
 	TaskCompletionSoundPreset *string `json:"taskCompletionSoundPreset,omitempty"`
+	TaskCompletionSoundVolume *int    `json:"taskCompletionSoundVolume,omitempty"`
+	TaskWorkerConcurrency     *int    `json:"taskWorkerConcurrency,omitempty"`
 	VideoDefaultAudio         *string `json:"videoDefaultAudio,omitempty"`
 	AutoDownloadEnabled       *bool   `json:"autoDownloadEnabled,omitempty"`
 	AutoDownloadCustomDir     *string `json:"autoDownloadCustomDir,omitempty"`
@@ -78,8 +104,7 @@ type Patch struct {
 	CanvasWheelBehavior       *string `json:"canvasWheelBehavior,omitempty"`
 	CanvasAgentFollow         *bool   `json:"canvasAgentFollow,omitempty"`
 	CanvasMediaPerformance    *string `json:"canvasMediaPerformance,omitempty"`
-	ImageReversePrompt        *string `json:"imageReversePrompt,omitempty"`
-	VideoReversePrompt        *string `json:"videoReversePrompt,omitempty"`
+	LocalWhisperBaseURL       *string `json:"localWhisperBaseUrl,omitempty"`
 }
 
 type storedPreferencesEnvelope struct {
@@ -190,7 +215,11 @@ func (s *Service) ensureLoadedLocked() error {
 	var rev int64
 	body, readErr := os.ReadFile(path)
 	if readErr == nil {
-		var env storedPreferencesEnvelope
+		// Pre-seed defaults so legacy preference files missing newer numeric/bool keys
+		// (e.g. taskCompletionSoundVolume) inherit canonical defaults while explicit 0 values persist.
+		env := storedPreferencesEnvelope{
+			Preferences: DefaultPreferences(),
+		}
 		if unmarshalErr := json.Unmarshal(body, &env); unmarshalErr != nil {
 			return fmt.Errorf("工作区偏好配置文件已损坏: %w", unmarshalErr)
 		}
@@ -339,6 +368,35 @@ func (s *Service) AutoDownloadEnabled() bool {
 	return s.prefs.AutoDownloadEnabled
 }
 
+// LocalWhisperBaseURL returns the validated persisted local whisper.cpp base URL, if set.
+func (s *Service) LocalWhisperBaseURL() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureLoadedLocked(); err != nil {
+		return ""
+	}
+	return s.prefs.LocalWhisperBaseURL
+}
+
+// TaskWorkerConcurrency returns the validated persisted local concurrent task limit.
+func (s *Service) TaskWorkerConcurrency() int {
+	if s == nil {
+		return DefaultTaskWorkerConcurrency
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureLoadedLocked(); err != nil {
+		return DefaultTaskWorkerConcurrency
+	}
+	if val, ok := NormalizeTaskWorkerConcurrency(s.prefs.TaskWorkerConcurrency); ok {
+		return val
+	}
+	return DefaultTaskWorkerConcurrency
+}
+
 // EnsureAutoDownloadRoot returns the validated root folder for auto-downloads.
 func (s *Service) EnsureAutoDownloadRoot() (string, error) {
 	if s == nil {
@@ -468,6 +526,12 @@ func normalizePreferences(in Preferences) Preferences {
 	if preset, ok := NormalizeTaskCompletionSoundPreset(in.TaskCompletionSoundPreset); ok {
 		out.TaskCompletionSoundPreset = preset
 	}
+	if vol, ok := NormalizeTaskCompletionSoundVolume(in.TaskCompletionSoundVolume); ok {
+		out.TaskCompletionSoundVolume = vol
+	}
+	if concurrency, ok := NormalizeTaskWorkerConcurrency(in.TaskWorkerConcurrency); ok {
+		out.TaskWorkerConcurrency = concurrency
+	}
 	switch strings.ToLower(strings.TrimSpace(in.VideoDefaultAudio)) {
 	case "model", "on", "off":
 		out.VideoDefaultAudio = strings.ToLower(strings.TrimSpace(in.VideoDefaultAudio))
@@ -486,8 +550,9 @@ func normalizePreferences(in Preferences) Preferences {
 	case "auto", "quality", "performance":
 		out.CanvasMediaPerformance = strings.ToLower(strings.TrimSpace(in.CanvasMediaPerformance))
 	}
-	out.ImageReversePrompt = strings.TrimSpace(in.ImageReversePrompt)
-	out.VideoReversePrompt = strings.TrimSpace(in.VideoReversePrompt)
+	if normalized, err := transcription.ValidateLocalWhisperBaseURL(in.LocalWhisperBaseURL); err == nil {
+		out.LocalWhisperBaseURL = normalized
+	}
 	return out
 }
 
@@ -509,6 +574,20 @@ func applyPatch(current Preferences, patch Patch, dataDir string) (Preferences, 
 			return current, validationErr("任务完成提示音样式只支持 chime、glass、marimba、chord、bubble 或 bell")
 		}
 		next.TaskCompletionSoundPreset = preset
+	}
+	if patch.TaskCompletionSoundVolume != nil {
+		vol, ok := NormalizeTaskCompletionSoundVolume(*patch.TaskCompletionSoundVolume)
+		if !ok {
+			return current, validationErr("任务完成提示音音量只支持 0 到 100 的整数")
+		}
+		next.TaskCompletionSoundVolume = vol
+	}
+	if patch.TaskWorkerConcurrency != nil {
+		concurrency, ok := NormalizeTaskWorkerConcurrency(*patch.TaskWorkerConcurrency)
+		if !ok {
+			return current, validationErr("同时生成任务数只支持 1 到 100 的整数")
+		}
+		next.TaskWorkerConcurrency = concurrency
 	}
 	if patch.VideoDefaultAudio != nil {
 		val := strings.ToLower(strings.TrimSpace(*patch.VideoDefaultAudio))
@@ -558,19 +637,12 @@ func applyPatch(current Preferences, patch Patch, dataDir string) (Preferences, 
 		}
 		next.CanvasMediaPerformance = val
 	}
-	if patch.ImageReversePrompt != nil {
-		val := strings.TrimSpace(*patch.ImageReversePrompt)
-		if len([]rune(val)) > maxReversePromptRunes {
-			return current, validationErr("图片反推指令过长")
+	if patch.LocalWhisperBaseURL != nil {
+		validated, err := transcription.ValidateLocalWhisperBaseURL(*patch.LocalWhisperBaseURL)
+		if err != nil {
+			return current, validationErr(err.Error())
 		}
-		next.ImageReversePrompt = val
-	}
-	if patch.VideoReversePrompt != nil {
-		val := strings.TrimSpace(*patch.VideoReversePrompt)
-		if len([]rune(val)) > maxReversePromptRunes {
-			return current, validationErr("视频反推指令过长")
-		}
-		next.VideoReversePrompt = val
+		next.LocalWhisperBaseURL = validated
 	}
 	return next, nil
 }

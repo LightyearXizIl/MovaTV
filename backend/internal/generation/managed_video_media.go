@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"strconv"
+	"strings"
 
 	"infinite-canvas/backend/internal/beeftv"
 	"infinite-canvas/backend/internal/modelcatalog"
@@ -13,12 +14,21 @@ import (
 
 type managedClientContextKey struct{}
 
+func supportsManagedMediaEnvelope(config Config) bool {
+	if managedConnection(config) {
+		return true
+	}
+	return strings.TrimSpace(config.MediaProtocolVersion) == beeftv.MediaProtocolVersion &&
+		strings.TrimSpace(config.BaseURL) != "" &&
+		strings.TrimSpace(config.APIKey) != ""
+}
+
 // A frozen legacy provider ID stays on its original query contract. Tasks
 // already sent through the common media envelope keep it. A new task uses the
-// envelope only when BeefTV currently lists its media type; otherwise it keeps
-// the existing endpoint (BeefTV enables audio and upscale separately).
+// envelope only when the media service currently lists its media type; otherwise
+// it keeps the existing endpoint (BeefTV enables audio and upscale separately).
 func useManagedMediaEnvelope(ctx context.Context, config Config, mediaType string) (*beeftv.MediaClient, bool, error) {
-	if !managedConnection(config) {
+	if !supportsManagedMediaEnvelope(config) {
 		return nil, false, nil
 	}
 	runtime, _ := RuntimeFromContext(ctx)
@@ -27,7 +37,11 @@ func useManagedMediaEnvelope(ctx context.Context, config Config, mediaType strin
 	}
 	client, _ := ctx.Value(managedClientContextKey{}).(*beeftv.MediaClient)
 	if client == nil {
-		client = managedMediaClient(ctx, config)
+		if managedConnection(config) {
+			client = managedMediaClient(ctx, config)
+		} else {
+			client = customMediaProtocolClient(ctx, config)
+		}
 	}
 	sent, err := runtime.ManagedMedia.Sent(ctx)
 	if err != nil || sent {
@@ -40,7 +54,17 @@ func useManagedMediaEnvelope(ctx context.Context, config Config, mediaType strin
 	if err != nil {
 		return nil, false, RequestPreparationError{Cause: err}
 	}
-	return client, slices.Contains(discovery.SupportedMediaTypes, mediaType), nil
+	if slices.Contains(discovery.SupportedMediaTypes, mediaType) {
+		return client, true, nil
+	}
+	if !managedConnection(config) {
+		return nil, false, RequestPreparationError{Cause: PreparationUserError{
+			Category: CategoryInvalidParams,
+			Reason:   "当前自定义媒体服务暂不支持此类型的统一媒体协议",
+			Action:   "请检查自定义渠道的 /v1/models 能力声明或切换其他处理模型后重试",
+		}}
+	}
+	return client, false, nil
 }
 
 // The envelope sends only the controls the account catalog declares, so a new
@@ -68,6 +92,9 @@ func resolveManagedVideoCapability(ctx context.Context, runtime Runtime, input *
 func runManagedVideoTask(ctx context.Context, client *beeftv.MediaClient, input Input) (map[string]any, error) {
 	if metadataString(input.Metadata, "videoOperation") == "video_translation" {
 		return runManagedVideoTranslationTask(ctx, client, input)
+	}
+	if metadataString(input.Metadata, "videoOperation") == "depth_capture" {
+		return runManagedVideoDepthTask(ctx, client, input)
 	}
 	runtime, _ := RuntimeFromContext(ctx)
 	if err := resolveManagedVideoCapability(ctx, runtime, &input); err != nil {
@@ -111,6 +138,7 @@ func runManagedVideoTask(ctx context.Context, client *beeftv.MediaClient, input 
 		return nil, RequestPreparationError{Cause: err}
 	}
 	if operation == "image_to_video" {
+		refs = filterManagedVideoFrameImages(refs)
 		assignManagedVideoDefaultFrameRoles(refs, input.VideoCapability)
 	}
 	options := map[string]any{}
@@ -164,6 +192,9 @@ func runManagedVideoTask(ctx context.Context, client *beeftv.MediaClient, input 
 	}
 	if ParseBool(input.Config.VideoWebSearch, false) && len(refs) == 0 && (input.VideoCapability == nil || input.VideoCapability.WebSearch.Supported) {
 		options["web_search"] = true
+	}
+	if intent.ScenePreset != "" {
+		options["scene_preset"] = intent.ScenePreset
 	}
 	applyManagedVideoTaskTypeConstraints(input.VideoCapability, operation, refs, options)
 	request := beeftv.MediaRequest{TaskRef: SubmissionKeyFromContext(ctx), MediaType: "video", Model: input.Config.Model, Operation: operation, Options: options}
@@ -263,6 +294,27 @@ func resolveManagedVideoOperation(input Input, refs []beeftv.LocalMediaReference
 		return "image_to_video", nil
 	}
 	return "reference_to_video", nil
+}
+
+func filterManagedVideoFrameImages(refs []beeftv.LocalMediaReference) []beeftv.LocalMediaReference {
+	hasExplicitFrame := false
+	for _, ref := range refs {
+		if ref.Kind == "image" && (ref.Role == "first_frame" || ref.Role == "last_frame" || ref.Role == "middle_frame") {
+			hasExplicitFrame = true
+			break
+		}
+	}
+	if !hasExplicitFrame {
+		return refs
+	}
+	filtered := make([]beeftv.LocalMediaReference, 0, len(refs))
+	for _, ref := range refs {
+		if ref.Kind == "image" && ref.Role == "reference" {
+			continue
+		}
+		filtered = append(filtered, ref)
+	}
+	return filtered
 }
 
 func assignManagedVideoDefaultFrameRoles(refs []beeftv.LocalMediaReference, profile *modelcatalog.VideoCapabilityConfig) {

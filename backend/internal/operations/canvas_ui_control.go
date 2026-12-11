@@ -336,6 +336,10 @@ func friendlyActivityWriteSummary(opName, rawSummary string) string {
 		return "分离视频音频"
 	case "canvas.video.add_label":
 		return "添加视频合规标识"
+	case "canvas.video.split_shots":
+		return "自动拆解视频分镜"
+	case "canvas.image.split_grid":
+		return "拆分宫格图片"
 	case "canvas.media.upscale":
 		return "发起画质超分"
 	case "canvas.video.smart_erase":
@@ -405,6 +409,8 @@ func buildReadAgentActivity(opName, turnID string, caller Caller, params json.Ra
 		summary = "查看媒体画面"
 	case "media.check", "media.review":
 		summary = "检查画面与声音"
+	case "media.analyze_facts":
+		summary = "提取视频结构化视听事实"
 	case "media.transcribe":
 		summary = "转写音视频内容"
 	default:

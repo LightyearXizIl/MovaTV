@@ -23,6 +23,7 @@ type EncodeOptions struct {
 	SubtitleOverlays  []SubtitleOverlay
 	ProtocolWhitelist string
 	ProgressPipe      string
+	DisableLoudnorm   bool
 }
 
 // RasterizeSubtitleOverlays renders subtitle cues into transparent PNG files inside workDir
@@ -50,7 +51,7 @@ func RasterizeSubtitleOverlays(workDir string, plan Plan) ([]SubtitleOverlay, er
 	byText := map[string]string{}
 	overlays := make([]SubtitleOverlay, 0, len(cues))
 	for _, cue := range cues {
-		text := strings.TrimSpace(cue.Text)
+		text := wrapSubtitleText(cue.Text, width, height, resolvedStyle)
 		if text == "" || cue.DurationMs <= 0 {
 			continue
 		}

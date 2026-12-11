@@ -2,7 +2,6 @@ package app
 
 import (
 	"encoding/json"
-	"strings"
 
 	"gorm.io/gorm"
 	"infinite-canvas/backend/internal/assistantturns"
@@ -47,12 +46,24 @@ func (s *Service) prepareAssistantProduction(tx *gorm.DB, receipt *model.Assista
 	for _, target := range plan.Targets {
 		ids = append(ids, target.NodeID)
 	}
-	current, err := operations.GenerationTargetsWithScope(domain, doc, ids, operations.ExternalAssetResolverForTurn(tx, receipt.UserID, receipt.SourceTurnID))
+	current, err := operations.GenerationTargetsForUser(domain, receipt.UserID, doc, ids, operations.ExternalAssetResolverForTurn(tx, receipt.UserID, receipt.SourceTurnID))
 	if err != nil {
 		return false, err
 	}
 	if !operations.GenerationTargetsEqual(current, plan.Targets) {
 		return false, &assistantturns.Error{Reason: "continuation_intent_changed", Message: "制作方案已修改，自动制作已停止，请确认新的方案"}
+	}
+	tasksByOp, projBatch, err := assistantturns.LoadTasksAndProjectionBatchInTx(tx, receipt.UserID, "", operations.ProductionTaskKeys(*plan, plan.Targets))
+	if err != nil {
+		return false, err
+	}
+	nodeMeta := func(id string) (map[string]any, bool) {
+		n, ok := nodes[id]
+		if !ok || n == nil {
+			return nil, false
+		}
+		m, _ := n["metadata"].(map[string]any)
+		return m, true
 	}
 	saved, planned := map[string]bool{}, map[string]bool{}
 	pending := []operations.GenerationTarget{}
@@ -60,37 +71,28 @@ func (s *Service) prepareAssistantProduction(tx *gorm.DB, receipt *model.Assista
 	failed, running, targetChanged, changed := false, false, false, false
 	for _, target := range plan.Targets {
 		planned[target.NodeID] = true
-		key := productionTaskKey(*plan, target.NodeID)
-		task, err := domain.repo.TaskByClientOperation(receipt.UserID, key)
-		if err != nil {
-			return false, err
-		}
+		key := operations.ProductionTaskKey(*plan, target.NodeID)
+		taskRow, hasTask := tasksByOp[key]
 		node := nodes[target.NodeID]
 		meta, _ := node["metadata"].(map[string]any)
-		nodeTaskID, _ := meta["taskId"].(string)
-		nodeTaskID = strings.TrimSpace(nodeTaskID)
-		if task == nil {
-			if node == nil || nodeTaskID != "" || meta["status"] == "loading" || meta["taskStatus"] == "queued" || meta["taskStatus"] == "running" || meta["generationSubmissionState"] == "submitting" {
-				targetChanged = true
-				failed = true
-				allSaved = false
+		if !hasTask {
+			canAdmit, inspectErr := operations.CanAdmitPendingProductionNodeInTx(tx, receipt.UserID, node, plan.Regenerate)
+			if inspectErr != nil {
+				return false, inspectErr
+			}
+			if !canAdmit {
+				targetChanged, failed, allSaved = true, true, false
 				continue
 			}
 			pending = append(pending, target)
 			allSaved = false
 			continue
 		}
+		task := &taskRow
 		if err := operations.ValidateProductionTask(task, receipt.CanvasID, target); err != nil {
 			return false, err
 		}
-		inspection, err := assistantturns.InspectTaskTargetsInTx(tx, receipt.UserID, *task, target.Kind, target.NodeID, []string{target.NodeID}, func(id string) (map[string]any, bool) {
-			n, ok := nodes[id]
-			if !ok || n == nil {
-				return nil, false
-			}
-			m, _ := n["metadata"].(map[string]any)
-			return m, true
-		})
+		inspection, err := projBatch.InspectTaskTargets(taskRow, target.Kind, target.NodeID, []string{target.NodeID}, nodeMeta)
 		if err != nil {
 			return false, err
 		}

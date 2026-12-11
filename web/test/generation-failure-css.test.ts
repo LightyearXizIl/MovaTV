@@ -23,9 +23,6 @@ describe("compiled product CSS regressions (#196, #197)", () => {
             ".generation-failure-stage-hint",
             ".generation-failure-ref-thumb",
             ".generation-failure-billing-pill",
-            ".canvas-topbar-canvas-menu-add:hover",
-            ".canvas-topbar-canvas-menu-row:hover",
-            ".canvas-topbar-canvas-menu-rename-input",
             ".aceternity-dock-separator",
             ".aceternity-zoom-range",
             ".aceternity-drop-grid",
@@ -46,12 +43,5 @@ describe("compiled product CSS regressions (#196, #197)", () => {
             const rulePattern = new RegExp(`${escaped}[^{}]*\\{[^}]*background(?:-image|-color)?\\s*:\\s*[^;}]*(?:currentcolor|var\\(--foreground\\)|var\\(--palette-status-success\\))`, "i");
             expect(css).not.toMatch(rulePattern);
         }
-    });
-
-    test("keeps canvas project primary dropdown wide enough for single-line export labels (#196)", () => {
-        expect(css).toMatch(/\.canvas-project-primary-menu\.ant-dropdown \.ant-dropdown-menu\{[^}]*width:max-content/);
-        expect(css).toMatch(/\.canvas-project-primary-menu\.ant-dropdown \.ant-dropdown-menu\{[^}]*min-width:176px/);
-        expect(css).not.toMatch(/\.canvas-project-primary-menu\.ant-dropdown \.ant-dropdown-menu\{[^}]*width:144px/);
-        expect(css).toMatch(/\.canvas-project-primary-menu\.ant-dropdown \.ant-dropdown-menu-item\{[^}]*white-space:nowrap/);
     });
 });

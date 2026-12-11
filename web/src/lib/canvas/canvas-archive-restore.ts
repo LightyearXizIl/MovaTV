@@ -16,8 +16,9 @@ import {
 } from "@/lib/canvas/canvas-export";
 import { uniqueMissingExportFiles, type MissingExportFile } from "@/lib/export-integrity";
 import { createCanvasLibraryFolder, deleteCanvasLibraryFolder, persistCanvasFolderCover } from "@/lib/canvas/canvas-folder-storage";
+import { isSupportedDrawingEngine } from "@/lib/canvas/canvas-drawing-engine";
 import { loadCanvasDrawing, saveCanvasDrawing, type CanvasDrawingRenderDraft } from "@/lib/canvas/canvas-drawing-storage";
-import { canvasWorkspaceProjectId } from "@/lib/canvas/canvas-workspace-project";
+import { resolveCanvasProjectDisplayTitle } from "@/lib/canvas/canvas-workspace-project";
 import { normalizeLocalCanvasProject } from "@/lib/local-workspace-migration";
 import { http } from "@/services/api/request";
 import { resourceFileUrl, resourceIdFromStorageKey, resourceStorageKey, uploadResourceFile } from "@/services/api/resources";
@@ -52,7 +53,7 @@ export type CanvasArchiveRestoreHost = {
     createFolder(name: string): string | Promise<string>;
     deleteFolder(id: string): void | Promise<void>;
     restoreFolderCover?(id: string, cover: Blob): Promise<void>;
-    importProject(project: Partial<CanvasProject>, workspaceProjectId?: string): string;
+    importProject(project: Partial<CanvasProject>): string;
     updateProject(id: string, patch: Partial<CanvasProject>): void;
     persistProject(id: string): Promise<void>;
     deleteProjects(ids: readonly string[]): Promise<void>;
@@ -100,7 +101,7 @@ export function createCanvasArchiveRestoreHost(overrides: Partial<CanvasArchiveR
             for (let offset = 0; offset < bytes.length; offset += 8192) binary += String.fromCharCode(...bytes.subarray(offset, offset + 8192));
             await persistCanvasFolderCover(id, `data:${cover.type || "image/png"};base64,${btoa(binary)}`);
         },
-        importProject: (project, workspaceProjectId) => store().importProject(project, workspaceProjectId),
+        importProject: (project) => store().importProject(project),
         updateProject: (id, patch) => store().updateProject(id, patch),
         persistProject: async (id) => {
             const live = store().openProject(id);
@@ -198,7 +199,7 @@ async function restoreCanvasArchiveContents(input: Blob | OpenCanvasArchive, hos
         restoreHost.onProjectProgress?.(id, progress);
     };
     const folderIdMap = new Map<string, string>();
-    const importedWorkspaceProjectIds = new Map<string, string>();
+    const archiveProjects = projectPlans.map(({ item }) => item.project);
     try {
         for (const folder of archive.data.folders || []) {
             const id = await restoreHost.createFolder(folder.name);
@@ -218,7 +219,7 @@ async function restoreCanvasArchiveContents(input: Blob | OpenCanvasArchive, hos
         }
         for (const { item, activeFiles } of projectPlans) {
             const archiveProjectId = item.project.id;
-            const projectTitle = item.project.title || "导入画布";
+            const projectTitle = resolveCanvasProjectDisplayTitle(item.project, archiveProjects, "导入画布");
             reportProgress(archiveProjectId, {
                 projectId: archiveProjectId,
                 total: activeFiles.length,
@@ -258,15 +259,14 @@ async function restoreCanvasArchiveContents(input: Blob | OpenCanvasArchive, hos
             }
             const remappedNodes = remappedProject.nodes || [];
             const remappedTimeline = remappedProject.timeline;
-            const sourceWorkspaceProjectId = canvasWorkspaceProjectId(item.project);
             const importedProjectId = restoreHost.importProject({
                 ...remappedProject,
                 projectId: undefined,
+                canvasTitle: undefined,
                 folderId: item.project.folderId ? folderIdMap.get(item.project.folderId) : undefined,
                 title: projectTitle,
-            }, importedWorkspaceProjectIds.get(sourceWorkspaceProjectId));
+            });
             projectIds.push(importedProjectId);
-            if (!importedWorkspaceProjectIds.has(sourceWorkspaceProjectId)) importedWorkspaceProjectIds.set(sourceWorkspaceProjectId, importedProjectId);
             reportProgress(archiveProjectId, null);
             reportProgress(importedProjectId, {
                 projectId: importedProjectId,
@@ -324,7 +324,7 @@ async function verifyRestoredDrawings(
     host: CanvasArchiveRestoreHost,
 ) {
     if (!host.loadDrawing) return;
-    for (const document of documents.filter((item) => !item.engine || item.engine === "excalidraw")) {
+    for (const document of documents.filter((item) => !item.engine || isSupportedDrawingEngine(item.engine))) {
         const saved = await host.loadDrawing(projectId, document.drawingId);
         if (!saved || saved.drawingId !== document.drawingId || (saved.revision || 0) < 1) throw new Error("画板未保存到工作区");
         if (canonicalize(saved.snapshot) !== canonicalize(document.snapshot)) throw new Error("画板未保存到工作区");
@@ -569,8 +569,8 @@ export function remapArchiveProjectMedia(
     });
     const drawingEngineById = new Map(
         drawingDocuments
-            .filter((document) => !document.engine || document.engine === "excalidraw")
-            .map((document) => [document.drawingId, "excalidraw" as const]),
+            .filter((document) => !document.engine || isSupportedDrawingEngine(document.engine))
+            .map((document) => [document.drawingId, (document.engine === "excalidraw" ? "excalidraw" : "sketch") as "sketch" | "excalidraw"]),
     );
     if (Array.isArray(remapped.nodes)) {
         remapped.nodes = remapped.nodes.map((node) => {
@@ -579,7 +579,7 @@ export function remapArchiveProjectMedia(
                 ...node,
                 metadata: {
                     ...node.metadata,
-                    drawingEngine: drawingEngineById.get(node.metadata.drawingId) || "excalidraw",
+                    drawingEngine: drawingEngineById.get(node.metadata.drawingId) || "sketch",
                 },
             };
         });
@@ -601,7 +601,7 @@ async function restoreArchiveDrawings(
     host: CanvasArchiveRestoreHost,
 ) {
     const results = await Promise.allSettled(
-        documents.filter((document) => !document.engine || document.engine === "excalidraw").map(async (document) => {
+        documents.filter((document) => !document.engine || isSupportedDrawingEngine(document.engine)).map(async (document) => {
             const previewFile = document.previewPath ? zip.get(document.previewPath) || zip.get(confinedArchivePath(document.previewPath)) : undefined;
             const preview = previewFile && !previewFile.type ? previewFile.slice(0, previewFile.size, "image/png") : previewFile;
             const renderFile = document.generationRender?.path ? zip.get(document.generationRender.path) || zip.get(confinedArchivePath(document.generationRender.path)) : undefined;
@@ -617,7 +617,7 @@ async function restoreArchiveDrawings(
                         background: document.generationRender.background,
                     } satisfies CanvasDrawingRenderDraft)
                     : undefined;
-            const engine = "excalidraw" as const;
+            const engine: "sketch" | "excalidraw" = document.engine === "excalidraw" ? "excalidraw" : "sketch";
             return host.saveDrawing(
                 projectId,
                 document.drawingId,

@@ -71,6 +71,8 @@ type FullUpdate struct {
 	Theme                     *string             `json:"theme,omitempty"`
 	TaskCompletionSound       *bool               `json:"taskCompletionSound,omitempty"`
 	TaskCompletionSoundPreset *string             `json:"taskCompletionSoundPreset,omitempty"`
+	TaskCompletionSoundVolume *int                `json:"taskCompletionSoundVolume,omitempty"`
+	TaskWorkerConcurrency     *int                `json:"taskWorkerConcurrency,omitempty"`
 	VideoDefaultAudio         *string             `json:"videoDefaultAudio,omitempty"`
 	AutoDownloadEnabled       *bool               `json:"autoDownloadEnabled,omitempty"`
 	AutoDownloadDirectory     *string             `json:"autoDownloadDirectory,omitempty"`
@@ -80,8 +82,7 @@ type FullUpdate struct {
 	CanvasWheelBehavior       *string             `json:"canvasWheelBehavior,omitempty"`
 	CanvasAgentFollow         *bool               `json:"canvasAgentFollow,omitempty"`
 	CanvasMediaPerformance    *string             `json:"canvasMediaPerformance,omitempty"`
-	ImageReversePrompt        *string             `json:"imageReversePrompt,omitempty"`
-	VideoReversePrompt        *string             `json:"videoReversePrompt,omitempty"`
+	LocalWhisperBaseURL       *string             `json:"localWhisperBaseUrl,omitempty"`
 	CanvasDocumentLimitMB     *int64              `json:"canvasDocumentLimitMB,omitempty"`
 	NetworkProxyMode          *string             `json:"networkProxyMode,omitempty"`
 	DefaultModels             *DefaultModelsPatch `json:"defaultModels,omitempty"`
@@ -92,6 +93,8 @@ func (u FullUpdate) HasPreferencePatch() bool {
 	return u.Theme != nil ||
 		u.TaskCompletionSound != nil ||
 		u.TaskCompletionSoundPreset != nil ||
+		u.TaskCompletionSoundVolume != nil ||
+		u.TaskWorkerConcurrency != nil ||
 		u.VideoDefaultAudio != nil ||
 		u.AutoDownloadEnabled != nil ||
 		u.AutoDownloadDirectory != nil ||
@@ -101,8 +104,7 @@ func (u FullUpdate) HasPreferencePatch() bool {
 		u.CanvasWheelBehavior != nil ||
 		u.CanvasAgentFollow != nil ||
 		u.CanvasMediaPerformance != nil ||
-		u.ImageReversePrompt != nil ||
-		u.VideoReversePrompt != nil
+		u.LocalWhisperBaseURL != nil
 }
 
 // PreferencePatch extracts the subset stored in workspace-preferences.json.
@@ -111,6 +113,8 @@ func (u FullUpdate) PreferencePatch() Patch {
 		Theme:                     u.Theme,
 		TaskCompletionSound:       u.TaskCompletionSound,
 		TaskCompletionSoundPreset: u.TaskCompletionSoundPreset,
+		TaskCompletionSoundVolume: u.TaskCompletionSoundVolume,
+		TaskWorkerConcurrency:     u.TaskWorkerConcurrency,
 		VideoDefaultAudio:         u.VideoDefaultAudio,
 		AutoDownloadEnabled:       u.AutoDownloadEnabled,
 		AutoDownloadCustomDir:     u.AutoDownloadDirectory,
@@ -120,19 +124,21 @@ func (u FullUpdate) PreferencePatch() Patch {
 		CanvasWheelBehavior:       u.CanvasWheelBehavior,
 		CanvasAgentFollow:         u.CanvasAgentFollow,
 		CanvasMediaPerformance:    u.CanvasMediaPerformance,
-		ImageReversePrompt:        u.ImageReversePrompt,
-		VideoReversePrompt:        u.VideoReversePrompt,
+		LocalWhisperBaseURL:       u.LocalWhisperBaseURL,
 	}
 }
 
 // RequiresApproval reports whether applying this update from the built-in
 // assistant should require explicit owner confirmation (custom host directory
-// writes or network proxy mode changes).
+// writes, local Whisper URL, or network proxy mode changes).
 func (u FullUpdate) RequiresApproval() bool {
 	if u.NetworkProxyMode != nil && strings.TrimSpace(*u.NetworkProxyMode) != "" {
 		return true
 	}
 	if u.AutoDownloadDirectory != nil && strings.TrimSpace(*u.AutoDownloadDirectory) != "" {
+		return true
+	}
+	if u.LocalWhisperBaseURL != nil && strings.TrimSpace(*u.LocalWhisperBaseURL) != "" {
 		return true
 	}
 	return false

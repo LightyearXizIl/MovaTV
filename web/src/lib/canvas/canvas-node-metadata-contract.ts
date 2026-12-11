@@ -84,6 +84,7 @@ export const NODE_MODEL_GENERATION_PARAMS = [
     "draft",
     "returnLastFrame",
     "videoWebSearch",
+    "videoScenePreset",
     "videoH3Options",
     "videoReferenceOrder",
     "audioVoice",
@@ -93,6 +94,12 @@ export const NODE_MODEL_GENERATION_PARAMS = [
     "audioPitch",
     "audioVolume",
     "audioInstructions",
+    "audioMode",
+    "videoTranslationTargetLanguage",
+    "videoTranslationDialogueEnhancement",
+    "videoTranslationAuxMode",
+    "videoTranslationGlossaries",
+    "videoTranslationSubtitleText",
 ] as const satisfies ReadonlyArray<keyof CanvasNodeMetadata>;
 
 export const UPLOAD_SETTLEMENT_METADATA_KEYS = [
@@ -134,6 +141,7 @@ export const UPLOAD_REPLACEMENT_RESET_KEYS = [
     "generationMode",
     "generationType",
     "generationResultPlacement",
+    "skipAutoAssetLibrary",
     "lastGenerationRequestFingerprint",
     "videoDraftTaskId",
     "videoEditOperation",
@@ -186,6 +194,7 @@ export const UPLOAD_REPLACEMENT_RESET_KEYS = [
     "videoRetakeAutoValidate",
     "videoRetakeAutoLink",
     "videoMergeSourceNodeIds",
+    "videoReversePrompt",
     "depthSourceNodeId",
     "importSource",
     "emotionEdit",

@@ -53,8 +53,6 @@ if (fs.existsSync(modelsDir)) {
 
 // Check bundled runtime paths and sub-directory notices.
 const requiredPaths = [
-  "web/public/mediapipe/wasm",
-  "web/public/three/basis",
   "web/src/lib/canvas/camera-prompt-library.ts",
   "plugin-packages/runway-video/LICENSE",
 ];
@@ -160,6 +158,8 @@ const beeftvOnlyProtocols = new Set([
   "dashscope-qwen-image-sync",
   "full-video",
   "gemini-openai-compat",
+  "kling-v4-image",
+  "kling-v4-video",
   "openai-videos-media-json",
   "video-generations-json",
   "vllm-omni-videos",

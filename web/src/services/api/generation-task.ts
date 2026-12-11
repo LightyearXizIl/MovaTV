@@ -5,7 +5,7 @@ import { getImageBlob } from "@/services/image-storage";
 import { ownedResourceStorageKey, resourceIdFromStorageKey, resourceStorageKey, uploadResourceFile } from "@/services/api/resources";
 import { createGenerationTask, findGenerationTaskByOperation, waitForGenerationTask, type GenerationTask, type GenerationTaskOutput, type CreateTaskInput } from "@/services/api/task-center";
 import { submitGenerationCommand } from "./generation-submission";
-import { modelCapabilityConfigFor } from "@/lib/model-capabilities";
+import { modelCapabilityConfigFor, resolveVideoScenePreset } from "@/lib/model-capabilities";
 import { isArkPlanBaseUrl } from "@/lib/seedance-video";
 import { seedreamFamily } from "@/lib/seedream-image";
 import { composeMidjourneyPrompt, isMidjourneyImageModel } from "@/lib/midjourney-image";
@@ -252,7 +252,9 @@ export function isGenerationTaskCancelled(error: unknown, signal?: AbortSignal) 
 
 function assertBackendRuntimeConfigured(config: AiConfig) {
     const requestConfig = resolveModelRequestConfig(config, config.model);
-    if (!requestConfig.channelId && !requestConfig.interfaceType) throw new Error("当前模型还没选接口格式，请在模型设置里选择");
+    if (!requestConfig.channelId && !requestConfig.interfaceType && !requestConfig.credentialRef && requestConfig.mediaProtocolVersion !== "managed-media-v1") {
+        throw new Error("当前模型还没选接口格式，请在模型设置里选择");
+    }
 }
 
 function throwIfAborted(signal?: AbortSignal) {
@@ -374,6 +376,7 @@ function backendGenerationTaskInput(options: BackendGenerationTaskOptions, prepa
     const effectivePrompt = mode === "image" && isMidjourneyImageModel(config.model)
         ? composeMidjourneyPrompt(prompt, config)
         : prompt;
+    const providerConfig = backendProviderConfig(config);
     return {
         ...(projectId ? { projectId } : {}),
         type: `canvas_${mode}`,
@@ -383,7 +386,7 @@ function backendGenerationTaskInput(options: BackendGenerationTaskOptions, prepa
         input: {
             mode,
             prompt: effectivePrompt,
-            config: backendProviderConfig(config),
+            config: mode === "video" ? { ...providerConfig, count: "1" } : providerConfig,
             textHistory: options.textHistory,
             ...(mode === "text" ? { textOptions: { stream: options.streamText !== false, thinking: options.enableThinking === true } } : {}),
             referenceImages: prepared.referenceImages,
@@ -510,15 +513,19 @@ function backendMediaReference<T extends ReferenceVideo | ReferenceAudio>(media:
 export function backendProviderConfig(config: AiConfig) {
     const requestConfig = resolveModelRequestConfig(config, config.model);
     const seedream = Boolean(seedreamFamily(requestConfig.model || config.model));
+    const rawScenePreset = typeof config.videoScenePreset === "string" ? config.videoScenePreset.trim().toLowerCase() : "";
+    const resolvedScenePreset = rawScenePreset && rawScenePreset !== "none" && Array.isArray(config.channels) && config.channels.length > 0
+        ? resolveVideoScenePreset(modelCapabilityConfigFor(config, config.model).video, rawScenePreset)
+        : "none";
     const generationOptions = {
         size: config.size,
         quality: omittedImageQuality(config.quality, requestConfig),
         transparentBackground: config.transparentBackground,
-        outputFormat: config.outputFormat,
+        outputFormat: seedream ? undefined : config.outputFormat,
         imageControls: config.imageControls,
         seedreamMode: config.seedreamMode,
         seedreamMaxImages: config.seedreamMaxImages,
-        seedreamOutputFormat: config.seedreamOutputFormat,
+        seedreamOutputFormat: seedream ? config.seedreamOutputFormat : undefined,
         seedreamOptimize: config.seedreamOptimize,
         seedreamWatermark: seedream ? (config.seedreamWatermark === "true" ? "true" : "false") : undefined,
         count: config.count,
@@ -529,6 +536,7 @@ export function backendProviderConfig(config: AiConfig) {
         videoDraft: config.videoDraft == null ? undefined : String(config.videoDraft),
         videoReturnLastFrame: config.videoReturnLastFrame == null ? undefined : String(config.videoReturnLastFrame),
         videoWebSearch: config.videoWebSearch == null ? undefined : String(config.videoWebSearch),
+        videoScenePreset: resolvedScenePreset !== "none" ? resolvedScenePreset : undefined,
         videoArkPrivateAssetUpload: config.videoArkPrivateAssetUpload == null ? undefined : String(config.videoArkPrivateAssetUpload),
         audioVoice: config.audioVoice,
         audioFormat: config.audioFormat,
@@ -545,6 +553,7 @@ export function backendProviderConfig(config: AiConfig) {
         channelId: requestConfig.channelId,
         apiFormat: requestConfig.apiFormat,
         interfaceType: requestConfig.interfaceType,
+        mediaProtocolVersion: requestConfig.mediaProtocolVersion,
         baseUrl: requestConfig.baseUrl,
         referenceAssetOrigin: requestConfig.referenceAssetOrigin,
         referenceMediaTransport: requestConfig.referenceMediaTransport,

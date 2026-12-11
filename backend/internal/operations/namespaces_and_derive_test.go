@@ -3,6 +3,7 @@ package operations
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -13,9 +14,11 @@ import (
 )
 
 type fakeMediaDeriver struct {
-	extractCalls  []localasset.ExtractVideoFramesRequest
-	separateCalls []string
-	labelCalls    []mediatools.VideoLabelOptions
+	extractCalls    []localasset.ExtractVideoFramesRequest
+	separateCalls   []string
+	labelCalls      []mediatools.VideoLabelOptions
+	splitGridCalls  []mediatools.ImageGridSplitOptions
+	splitShotCalls  []mediatools.VideoShotSplitOptions
 }
 
 func (f *fakeMediaDeriver) ExtractVideoFrames(_ context.Context, _ string, _ string, req localasset.ExtractVideoFramesRequest, _ string) (*localasset.ExtractVideoFramesResult, error) {
@@ -69,6 +72,83 @@ func (f *fakeMediaDeriver) AddVideoLabel(_ context.Context, _ string, _ string, 
 	return &localasset.DerivedVideoResult{
 		DurationMs: 5000,
 		Video:      model.Resource{ID: "res-labeled-video", MimeType: "video/mp4", Size: 9216, Width: 1280, Height: 720, DurationMs: 5000},
+	}, nil
+}
+
+func (f *fakeMediaDeriver) SplitImageGrid(_ context.Context, _ string, _ string, opts mediatools.ImageGridSplitOptions, _ string) (*localasset.SplitImageGridResult, error) {
+	f.splitGridCalls = append(f.splitGridCalls, opts)
+	cells := make([]localasset.SplitImageGridCellResource, 0, len(opts.Cells))
+	for _, idx := range opts.Cells {
+		zero := idx - 1
+		row := zero / opts.Columns
+		col := zero % opts.Columns
+		cells = append(cells, localasset.SplitImageGridCellResource{
+			Index:  idx,
+			Row:    row,
+			Column: col,
+			Resource: model.Resource{
+				ID:       fmt.Sprintf("res-grid-%d", idx),
+				MimeType: "image/png",
+				Size:     2048,
+				Width:    600 - opts.TrimBorderPx*2,
+				Height:   800 - opts.TrimBorderPx*2,
+			},
+		})
+	}
+	return &localasset.SplitImageGridResult{
+		SourceWidth:  1200,
+		SourceHeight: 1600,
+		Rows:         opts.Rows,
+		Columns:      opts.Columns,
+		Cells:        cells,
+	}, nil
+}
+
+func (f *fakeMediaDeriver) SplitVideoShots(_ context.Context, _ string, _ string, opts mediatools.VideoShotSplitOptions, _ string) (*localasset.SplitVideoShotsResult, error) {
+	f.splitShotCalls = append(f.splitShotCalls, opts)
+	mode := "auto_scene"
+	cuts := []int64{3700, 8200}
+	if len(opts.CutsMs) > 0 {
+		mode = "explicit_cuts"
+		cuts = opts.CutsMs
+	}
+	ranges, finalCuts := mediatools.MergeSceneCutsToShots(cuts, 12000, 500, 12)
+	shots := make([]localasset.SplitVideoShotResource, 0, len(ranges))
+	for _, r := range ranges {
+		item := localasset.SplitVideoShotResource{
+			ShotNumber:     r.ShotNumber,
+			StartMs:        r.StartMs,
+			EndMs:          r.EndMs,
+			DurationMs:     r.DurationMs,
+			KeyframeTimeMs: r.KeyframeTimeMs,
+		}
+		if opts.CreateVideoClips {
+			item.Video = &model.Resource{
+				ID:         fmt.Sprintf("res-shot-vid-%d", r.ShotNumber),
+				MimeType:   "video/mp4",
+				Size:       40960,
+				Width:      1280,
+				Height:     720,
+				DurationMs: r.DurationMs,
+			}
+		}
+		if opts.CreateKeyframes {
+			item.Keyframe = &model.Resource{
+				ID:       fmt.Sprintf("res-shot-kf-%d", r.ShotNumber),
+				MimeType: "image/png",
+				Size:     8192,
+				Width:    1280,
+				Height:   720,
+			}
+		}
+		shots = append(shots, item)
+	}
+	return &localasset.SplitVideoShotsResult{
+		DurationMs:    12000,
+		DetectionMode: mode,
+		RawCutCount:   len(cuts),
+		CutsMs:        finalCuts,
+		Shots:         shots,
 	}, nil
 }
 
@@ -310,5 +390,106 @@ func TestCanvasDigestAndVideoDeriveOperations(t *testing.T) {
 	}
 	if _, err := opCanvasVideoAddLabel(ctx, json.RawMessage(`{"canvasId":"canvas-1","nodeId":"vid-climax","expectedRevision":6,"text":"AI\n生成"}`)); err == nil {
 		t.Fatal("expected newline text to be rejected")
+	}
+
+	// 6. canvas.image.split_grid splits an image node into individual canvas image nodes
+	domain.resources["res-sheet-1"] = &model.Resource{ID: "res-sheet-1", UserID: "user-1", Kind: "image", Status: model.ResourceStatusReady, MimeType: "image/png", Width: 1200, Height: 1600}
+	domain.doc["nodes"] = append(canvasNodes(domain.doc), map[string]any{
+		"id":       "img-sheet",
+		"type":     "image",
+		"title":    "林晚四宫格定妆",
+		"position": map[string]any{"x": 100.0, "y": 50.0},
+		"width":    480.0,
+		"height":   640.0,
+		"metadata": map[string]any{"storageKey": "resource:res-sheet-1"},
+	})
+	splitRaw, err := opCanvasImageSplitGrid(ctx, json.RawMessage(`{"canvasId":"canvas-1","nodeId":"img-sheet","expectedRevision":6,"rows":2,"columns":2,"cells":[1,4],"trimBorderPx":8,"titles":["林晚正面特写","林晚背面全身"]}`))
+	if err != nil {
+		t.Fatalf("opCanvasImageSplitGrid: %v", err)
+	}
+	split := splitRaw.(map[string]any)
+	if split["revision"].(int64) != 7 || split["local"] != true || split["charged"] != false {
+		t.Fatalf("unexpected split_grid output: %+v", split)
+	}
+	cells := split["cells"].([]map[string]any)
+	if len(cells) != 2 || cells[0]["index"] != 1 || cells[0]["title"] != "林晚正面特写" || cells[1]["index"] != 4 || cells[1]["title"] != "林晚背面全身" {
+		t.Fatalf("unexpected split cells: %+v", cells)
+	}
+	if len(deriver.splitGridCalls) != 1 || deriver.splitGridCalls[0].TrimBorderPx != 8 {
+		t.Fatalf("unexpected SplitImageGrid calls: %+v", deriver.splitGridCalls)
+	}
+	cell1Node := findDocNode(domain.doc, cells[0]["nodeId"].(string))
+	if cell1Node == nil || cell1Node["type"] != "image" {
+		t.Fatalf("expected created image node, got %+v", cell1Node)
+	}
+	if cell1Node["position"].(map[string]any)["x"].(float64) < 100.0+480.0 {
+		t.Fatalf("split cell overlaps source node: %+v", cell1Node)
+	}
+	// Reject non-image source node, 1x1 grid, explicit empty cells, and stale revision
+	if _, err := opCanvasImageSplitGrid(ctx, json.RawMessage(`{"canvasId":"canvas-1","nodeId":"vid-climax","expectedRevision":7,"rows":2,"columns":2}`)); err == nil {
+		t.Fatal("expected video node to be rejected by split_grid")
+	}
+	if _, err := opCanvasImageSplitGrid(ctx, json.RawMessage(`{"canvasId":"canvas-1","nodeId":"img-sheet","expectedRevision":7,"rows":1,"columns":1}`)); err == nil {
+		t.Fatal("expected 1x1 grid to be rejected")
+	}
+	if _, err := opCanvasImageSplitGrid(ctx, json.RawMessage(`{"canvasId":"canvas-1","nodeId":"img-sheet","expectedRevision":7,"rows":2,"columns":2,"cells":[]}`)); err == nil {
+		t.Fatal("expected explicit empty cells array to be rejected")
+	}
+	if _, err := opCanvasImageSplitGrid(ctx, json.RawMessage(`{"canvasId":"canvas-1","nodeId":"img-sheet","expectedRevision":5,"rows":2,"columns":2}`)); err == nil {
+		t.Fatal("expected stale revision conflict to be rejected")
+	}
+
+	// 7. canvas.video.split_shots creates shot sub-clip video nodes, keyframe image nodes, and a linked storyboard table
+	if CategoryForOp("canvas.video.split_shots") != "media" {
+		t.Fatalf("expected canvas.video.split_shots in media namespace, got %s", CategoryForOp("canvas.video.split_shots"))
+	}
+	shotsRaw, err := opCanvasVideoSplitShots(ctx, json.RawMessage(`{"canvasId":"canvas-1","nodeId":"vid-climax","expectedRevision":7,"sceneThreshold":0.28,"minShotMs":1500,"maxShots":10}`))
+	if err != nil {
+		t.Fatalf("opCanvasVideoSplitShots: %v", err)
+	}
+	shotsRes := shotsRaw.(map[string]any)
+	if shotsRes["revision"].(int64) != 8 || shotsRes["local"] != true || shotsRes["charged"] != false || shotsRes["shotCount"].(int) != 3 {
+		t.Fatalf("unexpected split_shots result: %+v", shotsRes)
+	}
+	sbID, _ := shotsRes["storyboardNodeId"].(string)
+	sbNode := findDocNode(domain.doc, sbID)
+	if sbNode == nil || sbNode["type"] != "script" {
+		t.Fatalf("expected created storyboard script node, got %+v", sbNode)
+	}
+	sbMeta := sbNode["metadata"].(map[string]any)["storyboard"].(map[string]any)
+	sbRows := sbMeta["rows"].([]any)
+	if len(sbRows) != 3 {
+		t.Fatalf("expected 3 storyboard rows, got %d", len(sbRows))
+	}
+	firstRow := sbRows[0].(map[string]any)
+	// Storyboard row durationSeconds must be an integer (3.7s -> 4) for UI & canvas.script.prepare compatibility.
+	if gotDur, _ := firstRow["durationSeconds"].(float64); gotDur != 4 {
+		t.Fatalf("expected integer rounded durationSeconds=4 on storyboard row, got %v", firstRow["durationSeconds"])
+	}
+	firstBindings := firstRow["assetBindings"].([]any)
+	if len(firstBindings) != 1 || firstBindings[0].(map[string]any)["role"] != "motion" {
+		t.Fatalf("expected shot video clip bound as motion on storyboard row, got %+v", firstBindings)
+	}
+	if len(shotsRes["createdNodeIds"].([]string)) != 7 { // 3 video clips + 3 keyframes + 1 storyboard
+		t.Fatalf("expected 7 createdNodeIds, got %+v", shotsRes["createdNodeIds"])
+	}
+	// Reject non-video node, all outputs disabled, empty cutsMs, explicit zero threshold, overlong title, and stale revision
+	if _, err := opCanvasVideoSplitShots(ctx, json.RawMessage(`{"canvasId":"canvas-1","nodeId":"img-sheet","expectedRevision":8}`)); err == nil {
+		t.Fatal("expected image node to be rejected by split_shots")
+	}
+	if _, err := opCanvasVideoSplitShots(ctx, json.RawMessage(`{"canvasId":"canvas-1","nodeId":"vid-climax","expectedRevision":8,"createVideoClips":false,"createKeyframes":false,"createStoryboard":false}`)); err == nil {
+		t.Fatal("expected all-false outputs to be rejected")
+	}
+	if _, err := opCanvasVideoSplitShots(ctx, json.RawMessage(`{"canvasId":"canvas-1","nodeId":"vid-climax","expectedRevision":8,"cutsMs":[]}`)); err == nil {
+		t.Fatal("expected explicit empty cutsMs to be rejected")
+	}
+	if _, err := opCanvasVideoSplitShots(ctx, json.RawMessage(`{"canvasId":"canvas-1","nodeId":"vid-climax","expectedRevision":8,"sceneThreshold":0}`)); err == nil {
+		t.Fatal("expected explicit sceneThreshold=0 to be rejected")
+	}
+	if _, err := opCanvasVideoSplitShots(ctx, json.RawMessage(`{"canvasId":"canvas-1","nodeId":"vid-climax","expectedRevision":8,"storyboardTitle":"`+strings.Repeat("镜", 81)+`"}`)); err == nil {
+		t.Fatal("expected >80 rune storyboardTitle to be rejected")
+	}
+	if _, err := opCanvasVideoSplitShots(ctx, json.RawMessage(`{"canvasId":"canvas-1","nodeId":"vid-climax","expectedRevision":6}`)); err == nil {
+		t.Fatal("expected stale revision conflict to be rejected")
 	}
 }

@@ -9,7 +9,8 @@ import (
 )
 
 func MediaHydrationPolicyFor(ctx context.Context, input Input) MediaHydrationPolicy {
-	if managedConnection(input.Config) && (input.Mode == "image" || input.Mode == "video" || input.Mode == "audio") {
+	if (managedConnection(input.Config) && (input.Mode == "image" || input.Mode == "video" || input.Mode == "audio")) ||
+		((input.Mode == "video" || input.Mode == "audio") && supportsManagedMediaEnvelope(input.Config)) {
 		return MediaHydrationPolicy{KeepLocal: true}
 	}
 	if input.Mode == "video" && IsBeefTVVideoConfig(ctx, input.Config) {
@@ -59,6 +60,9 @@ func MediaHydrationPolicyFor(ctx context.Context, input Input) MediaHydrationPol
 func mediaPolicyForKind(ctx context.Context, input Input, kind string, policy MediaHydrationPolicy) MediaHydrationPolicy {
 	if policy.KeepLocal {
 		return policy // Provider-owned upload flows must retain their local bytes.
+	}
+	if managedConnection(input.Config) && input.Mode == "text" && (kind == "video" || kind == "audio") {
+		return MediaHydrationPolicy{KeepLocal: true}
 	}
 	if kind == "mask" {
 		if input.Mode == "image" && strings.TrimSpace(input.Config.InterfaceType) == string(model.ChannelInterfaceOpenAIImage) {

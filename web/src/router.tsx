@@ -7,20 +7,18 @@ import { syncActiveClientPlugins } from "@/lib/plugins/plugin-client-loader";
 import { setPluginHostNavigator } from "@/lib/plugins/plugin-host-runtime";
 import { usePluginSlot } from "@/lib/plugins/slot-registry";
 import { FullScreenLoader, WorkspaceRouteLoader } from "@/components/ui/aceternity/full-screen-loader";
-import { loadAgentsPage, loadAssetsPage, loadCanvasPage, loadCanvasProjectPage, loadCreatePage, loadHomePage } from "@/lib/workspace-route-modules";
+import { loadAssetsPage, loadCanvasPage, loadCanvasProjectPage, loadCreatePage, loadPluginsPage, loadSkillsPage } from "@/lib/workspace-route-modules";
 import { CanvasRefreshShell } from "@/pages/canvas/canvas-refresh-shell";
 import RouteErrorPage from "@/pages/route-error";
 
-const AgentsPage = lazy(loadAgentsPage);
 const AssetsPage = lazy(loadAssetsPage);
-const HomePage = lazy(loadHomePage);
 const CanvasPage = lazy(loadCanvasPage);
 const CanvasProjectPage = lazy(loadCanvasProjectPage);
 const CreatePage = lazy(loadCreatePage);
 const NotFound = lazy(() => import("@/pages/not-found"));
-const PluginsPage = lazy(() => import("@/pages/plugins"));
+const PluginsPage = lazy(loadPluginsPage);
 const SettingsPage = lazy(() => import("@/pages/settings"));
-const SkillsPage = lazy(() => import("@/pages/skills/marketplace"));
+const SkillsPage = lazy(loadSkillsPage);
 const UserLayout = lazy(() => import("@/layouts/user-layout"));
 const RequireFeature = lazy(() => import("@/components/workspace/require-feature").then((module) => ({ default: module.RequireFeature })));
 
@@ -83,11 +81,9 @@ function PluginHostPageRoute() {
  * 若把 lazy 提到模块顶层，动态 import 会被静态分析成真实 chunk 并打进 dist。
  */
 function devRoutes() {
-    const FolderPreviewLab = lazy(() => import("@/pages/dev/folder-preview-lab"));
     const DirectorReproLab = lazy(() => import("@/pages/dev/director-repro-lab"));
     const AssistantPanelLab = lazy(() => import("@/pages/dev/assistant-panel-lab"));
     return [
-        { path: "/dev/folders", element: fullScreenDeferred(<FolderPreviewLab />), errorElement: <RouteErrorPage /> },
         { path: "/dev/director-repro", element: fullScreenDeferred(<DirectorReproLab />), errorElement: <RouteErrorPage /> },
         { path: "/dev/assistant-panel", element: fullScreenDeferred(<AssistantPanelLab />), errorElement: <RouteErrorPage /> },
     ];
@@ -100,7 +96,7 @@ export const router = createWorkspaceRouter([
         errorElement: <RouteErrorPage />,
         children: [
             { path: "/", element: deferred(<CreatePage />) },
-            { path: "/home", element: deferred(<HomePage />) },
+            { path: "/home", element: <Navigate to="/" replace /> },
             { path: "/create", element: deferred(<CreatePage />) },
             { path: "/launch", element: deferred(<CreatePage />) },
             {
@@ -114,7 +110,7 @@ export const router = createWorkspaceRouter([
             { path: "/skills/reference", element: <Navigate to="/" replace /> },
             {
                 path: "/plugins",
-                element: <RequireFeature feature="pluginCenterEnabled">{deferred(<PluginsPage />)}</RequireFeature>,
+                element: deferred(<RequireFeature feature="pluginCenterEnabled"><PluginsPage /></RequireFeature>),
             },
             {
                 path: "/plugins/eagle",
@@ -126,14 +122,14 @@ export const router = createWorkspaceRouter([
             },
             {
                 path: "/p/:pluginId",
-                element: <RequireFeature feature="pluginCenterEnabled"><PluginHostPageRoute /></RequireFeature>,
+                element: deferred(<RequireFeature feature="pluginCenterEnabled"><PluginHostPageRoute /></RequireFeature>),
             },
             {
                 path: "/p/:pluginId/*",
-                element: <RequireFeature feature="pluginCenterEnabled"><PluginHostPageRoute /></RequireFeature>,
+                element: deferred(<RequireFeature feature="pluginCenterEnabled"><PluginHostPageRoute /></RequireFeature>),
             },
             { path: "/settings", element: deferred(<SettingsPage />) },
-            { path: "/agents", element: deferred(<AgentsPage />) },
+            { path: "/agents", element: <Navigate to="/settings?section=mcp" replace /> },
             {
                 path: "/projects",
                 element: deferred(<CanvasPage />),

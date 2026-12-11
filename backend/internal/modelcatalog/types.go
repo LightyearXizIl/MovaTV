@@ -134,6 +134,13 @@ func (c *VideoGenerationControlsCapability) HasAny() bool {
 	return (c.Seed != nil && *c.Seed) || len(c.PromptExpansionModes) > 0 || len(c.DamageLevels) > 0
 }
 
+type VideoScenePreset struct {
+	ID          string `json:"id"`
+	Label       string `json:"label"`
+	ShortLabel  string `json:"shortLabel,omitempty"`
+	Description string `json:"description,omitempty"`
+}
+
 type VideoCapabilityConfig struct {
 	References          VideoReferenceConfig                `json:"references"`
 	OperationReferences map[string]VideoOperationReferences `json:"operationReferences,omitempty"`
@@ -148,13 +155,27 @@ type VideoCapabilityConfig struct {
 	Draft               VideoBooleanConfig                  `json:"draft"`
 	ReturnLastFrame     VideoBooleanConfig                  `json:"returnLastFrame"`
 	WebSearch           VideoBooleanConfig                  `json:"webSearch,omitempty"`
+	ScenePresets        []VideoScenePreset                  `json:"scenePresets,omitempty"`
 	Operations          []string                            `json:"operations"`
 	DefaultOperation    string                              `json:"defaultOperation"`
 	TaskTypeConstraints bool                                `json:"taskTypeConstraints,omitempty"`
+	LastFrameOnly       *bool                               `json:"lastFrameOnly,omitempty"`
 	MiddleFrame         *bool                               `json:"middleFrame,omitempty"`
 	ReferenceOrder      *bool                               `json:"referenceOrder,omitempty"`
 	PreferReferenceMode *bool                               `json:"preferReferenceMode,omitempty"`
 	Controls            *VideoGenerationControlsCapability  `json:"controls,omitempty"`
+}
+
+func (v *VideoCapabilityConfig) SupportsScenePreset(id string) bool {
+	if v == nil || id == "" {
+		return false
+	}
+	for _, preset := range v.ScenePresets {
+		if preset.ID == id {
+			return true
+		}
+	}
+	return false
 }
 
 // Nil inherits the model-wide count; a declared zero forbids that media kind.
@@ -304,6 +325,7 @@ type PublicChannelModel struct {
 	Available          bool                    `json:"available"`
 	CapabilityDeclared *bool                   `json:"-"`
 	ManagedBeefTV      *bool                   `json:"-"`
+	MediaCapabilities  []byte                  `json:"-"`
 }
 
 type ChannelModelCatalogOption struct {

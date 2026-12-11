@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { App, Button, Segmented, Select, Switch } from "antd";
+import { App, Button, Input, InputNumber, Segmented, Select, Slider, Switch } from "antd";
 import { Volume2 } from "lucide-react";
 
 import { AppChangelogButton, APP_VERSION, formatAppVersionLabel } from "@/components/layout/app-changelog-modal";
@@ -8,13 +8,21 @@ import { useNetworkProxySetting } from "@/hooks/use-network-proxy-setting";
 import {
     getTaskCompletionSoundEnabled,
     getTaskCompletionSoundPreset,
+    getTaskCompletionSoundVolume,
+    normalizeTaskCompletionSoundVolume,
     onTaskCompletionSoundChange,
     playTaskCompletionChime,
     TASK_COMPLETION_SOUND_PRESETS,
     type TaskCompletionSoundPreset,
 } from "@/lib/task-completion-sound";
 import { NETWORK_PROXY_OPTIONS, networkProxyDescription, networkProxySavedNotice, type NetworkProxyMode } from "@/services/api/network-proxy";
-import type { VideoDefaultAudioPreference } from "@/services/api/workspace-settings";
+import {
+    clampTaskWorkerConcurrency,
+    MAX_TASK_WORKER_CONCURRENCY,
+    MIN_TASK_WORKER_CONCURRENCY,
+    normalizeTaskWorkerConcurrency,
+    type VideoDefaultAudioPreference,
+} from "@/services/api/workspace-settings";
 import { useThemeStore, type ThemePreference } from "@/stores/use-theme-store";
 import { useWorkspaceSettingsStore } from "@/stores/use-workspace-settings-store";
 import { AccountWebSearchRow } from "./account-web-search-row";
@@ -24,10 +32,62 @@ export function GeneralSettingsPane({ active = true }: { active?: boolean }) {
     const { message } = App.useApp();
     const [soundEnabled, setSoundEnabled] = useState<boolean>(() => getTaskCompletionSoundEnabled());
     const [soundPreset, setSoundPreset] = useState<TaskCompletionSoundPreset>(() => getTaskCompletionSoundPreset());
+    const [soundVolume, setSoundVolume] = useState<number>(() => getTaskCompletionSoundVolume());
     const theme = useThemeStore((state) => state.preference);
     const videoDefaultAudio = useWorkspaceSettingsStore((state) => state.preferences.videoDefaultAudio);
+    const savedTaskWorkerConcurrency = useWorkspaceSettingsStore((state) =>
+        normalizeTaskWorkerConcurrency(state.preferences.taskWorkerConcurrency),
+    );
+    const [taskWorkerConcurrencyDraft, setTaskWorkerConcurrencyDraft] = useState<number | null>(savedTaskWorkerConcurrency);
+    const savedWhisperUrl = useWorkspaceSettingsStore((state) => state.preferences.localWhisperBaseUrl || "");
+    const [whisperUrlDraft, setWhisperUrlDraft] = useState(savedWhisperUrl);
+    const [whisperSaving, setWhisperSaving] = useState(false);
+    const [advancedOpen, setAdvancedOpen] = useState(() => Boolean(savedWhisperUrl));
     const settingsRevision = useWorkspaceSettingsStore((state) => state.revision);
     const updateWorkspaceSettings = useWorkspaceSettingsStore((state) => state.updateSettings);
+
+    useEffect(() => {
+        setTaskWorkerConcurrencyDraft(savedTaskWorkerConcurrency);
+    }, [savedTaskWorkerConcurrency]);
+
+    useEffect(() => {
+        setWhisperUrlDraft(savedWhisperUrl);
+        if (savedWhisperUrl) setAdvancedOpen(true);
+    }, [savedWhisperUrl]);
+
+    const commitTaskWorkerConcurrency = async (nextValue: number) => {
+        const next = clampTaskWorkerConcurrency(nextValue);
+        setTaskWorkerConcurrencyDraft(next);
+        const current = normalizeTaskWorkerConcurrency(
+            useWorkspaceSettingsStore.getState().preferences.taskWorkerConcurrency,
+        );
+        if (next === current) return;
+        const saved = await updateWorkspaceSettings({ taskWorkerConcurrency: next });
+        if (!saved) {
+            const fallback = normalizeTaskWorkerConcurrency(
+                useWorkspaceSettingsStore.getState().preferences.taskWorkerConcurrency,
+            );
+            setTaskWorkerConcurrencyDraft(fallback);
+            message.error("同时生成任务数保存失败，请重试");
+        }
+    };
+
+    const saveLocalWhisperUrl = async (nextRaw: string) => {
+        if (whisperSaving) return;
+        const trimmed = nextRaw.trim();
+        setWhisperSaving(true);
+        try {
+            const saved = await updateWorkspaceSettings({ localWhisperBaseUrl: trimmed });
+            if (!saved) {
+                setWhisperUrlDraft(savedWhisperUrl);
+                message.error("本地 Whisper 地址无效或保存失败（仅支持本机或局域网 http/https，如 http://127.0.0.1:8178）");
+                return;
+            }
+            message.success(trimmed ? "本地 Whisper 字幕服务地址已保存" : "已清除本地 Whisper 地址");
+        } finally {
+            setWhisperSaving(false);
+        }
+    };
     const { state: updateState } = useDesktopUpdate();
     const installedVersion = formatAppVersionLabel(updateState.currentVersion || APP_VERSION);
     const {
@@ -42,6 +102,7 @@ export function GeneralSettingsPane({ active = true }: { active?: boolean }) {
     useEffect(() => onTaskCompletionSoundChange(() => {
         setSoundEnabled(getTaskCompletionSoundEnabled());
         setSoundPreset(getTaskCompletionSoundPreset());
+        setSoundVolume(getTaskCompletionSoundVolume());
     }), []);
     useEffect(() => {
         if (active && settingsRevision > 0) {
@@ -83,52 +144,92 @@ export function GeneralSettingsPane({ active = true }: { active?: boolean }) {
             <div className="account-setting-row">
                 <div>
                     <h3>任务完成提示音</h3>
-                    <p>画布或创作任务生成完成后播放提示音，可选风格并试听</p>
+                    <p>画布生成或创作助手完成后播放提示音，可选样式并调节本地音量</p>
                 </div>
-                <div className="account-sound-controls">
-                    <Select
-                        className="account-sound-select"
-                        aria-label="提示音样式"
-                        value={soundPreset}
-                        options={TASK_COMPLETION_SOUND_PRESETS.map((item) => ({
-                            value: item.value,
-                            label: item.label,
-                            title: item.description,
-                        }))}
-                        onChange={(value) => {
-                            const next = value as TaskCompletionSoundPreset;
-                            setSoundPreset(next);
-                            playTaskCompletionChime({ force: true, preset: next });
-                            void updateWorkspaceSettings({ taskCompletionSoundPreset: next }).then((saved) => {
-                                if (!saved) {
-                                    setSoundPreset(getTaskCompletionSoundPreset());
-                                    message.error("提示音样式保存失败，请重试");
+                <div className="account-sound-stack">
+                    <div className="account-sound-controls">
+                        <Select
+                            className="account-sound-select"
+                            aria-label="提示音样式"
+                            value={soundPreset}
+                            options={TASK_COMPLETION_SOUND_PRESETS.map((item) => ({
+                                value: item.value,
+                                label: item.label,
+                                title: item.description,
+                            }))}
+                            onChange={(value) => {
+                                const next = value as TaskCompletionSoundPreset;
+                                setSoundPreset(next);
+                                playTaskCompletionChime({ force: true, preset: next, volume: soundVolume });
+                                void updateWorkspaceSettings({ taskCompletionSoundPreset: next }).then((saved) => {
+                                    if (!saved) {
+                                        setSoundPreset(getTaskCompletionSoundPreset());
+                                        message.error("提示音样式保存失败，请重试");
+                                    }
+                                });
+                            }}
+                        />
+                        <Button
+                            aria-label="试听提示音"
+                            disabled={soundVolume === 0}
+                            title={soundVolume === 0 ? "当前音量为 0%（静音），调高音量后可试听" : undefined}
+                            icon={<Volume2 size={14} strokeWidth={1.8} aria-hidden="true" />}
+                            onClick={() => playTaskCompletionChime({ force: true, preset: soundPreset, volume: soundVolume })}
+                        >
+                            试听
+                        </Button>
+                        <Switch
+                            checked={soundEnabled}
+                            aria-label="任务完成提示音"
+                            onChange={(checked) => {
+                                setSoundEnabled(checked);
+                                void updateWorkspaceSettings({ taskCompletionSound: checked }).then((saved) => {
+                                    if (!saved) {
+                                        setSoundEnabled(useWorkspaceSettingsStore.getState().preferences.taskCompletionSound);
+                                        message.error("提示音设置保存失败，请重试");
+                                        return;
+                                    }
+                                    if (checked) {
+                                        playTaskCompletionChime({
+                                            force: true,
+                                            preset: saved.preferences.taskCompletionSoundPreset ?? getTaskCompletionSoundPreset(),
+                                            volume: saved.preferences.taskCompletionSoundVolume ?? getTaskCompletionSoundVolume(),
+                                        });
+                                    }
+                                });
+                            }}
+                        />
+                    </div>
+                    <div className="account-sound-volume-row">
+                        <span className="account-sound-volume-label">音量</span>
+                        <Slider
+                            className="account-sound-volume-slider"
+                            min={0}
+                            max={100}
+                            step={5}
+                            value={soundVolume}
+                            ariaLabelForHandle="提示音音量"
+                            ariaValueTextFormatterForHandle={(value) => (value === 0 ? "静音" : `${value ?? 0}%`)}
+                            tooltip={{ formatter: (value) => (value === 0 ? "静音" : `${value ?? 0}%`) }}
+                            onChange={(value) => {
+                                setSoundVolume(normalizeTaskCompletionSoundVolume(value));
+                            }}
+                            onChangeComplete={(value) => {
+                                const next = normalizeTaskCompletionSoundVolume(value);
+                                setSoundVolume(next);
+                                if (next > 0) {
+                                    playTaskCompletionChime({ force: true, preset: soundPreset, volume: next });
                                 }
-                            });
-                        }}
-                    />
-                    <Button
-                        aria-label="试听提示音"
-                        icon={<Volume2 size={14} strokeWidth={1.8} aria-hidden="true" />}
-                        onClick={() => playTaskCompletionChime({ force: true, preset: soundPreset })}
-                    >
-                        试听
-                    </Button>
-                    <Switch
-                        checked={soundEnabled}
-                        aria-label="任务完成提示音"
-                        onChange={(checked) => {
-                            setSoundEnabled(checked);
-                            void updateWorkspaceSettings({ taskCompletionSound: checked }).then((saved) => {
-                                if (!saved) {
-                                    setSoundEnabled(useWorkspaceSettingsStore.getState().preferences.taskCompletionSound);
-                                    message.error("提示音设置保存失败，请重试");
-                                    return;
-                                }
-                                if (checked) playTaskCompletionChime({ force: true, preset: saved.preferences.taskCompletionSoundPreset ?? getTaskCompletionSoundPreset() });
-                            });
-                        }}
-                    />
+                                void updateWorkspaceSettings({ taskCompletionSoundVolume: next }).then((saved) => {
+                                    if (!saved) {
+                                        setSoundVolume(getTaskCompletionSoundVolume());
+                                        message.error("提示音音量保存失败，请重试");
+                                    }
+                                });
+                            }}
+                        />
+                        <span className="account-sound-volume-value">{soundVolume}%</span>
+                    </div>
                 </div>
             </div>
             <div className="account-setting-row">
@@ -151,6 +252,83 @@ export function GeneralSettingsPane({ active = true }: { active?: boolean }) {
                         });
                     }}
                 />
+            </div>
+            <div className="account-setting-row">
+                <div>
+                    <h3>同时生成任务数</h3>
+                    <p>控制本机同时运行的生成任务上限，修改后立即生效；实际仍受渠道并发限制</p>
+                </div>
+                <div className="account-concurrency-controls">
+                    <Slider
+                        className="account-concurrency-slider"
+                        min={MIN_TASK_WORKER_CONCURRENCY}
+                        max={MAX_TASK_WORKER_CONCURRENCY}
+                        step={1}
+                        value={taskWorkerConcurrencyDraft ?? savedTaskWorkerConcurrency}
+                        ariaLabelForHandle="同时生成任务数滑块"
+                        ariaValueTextFormatterForHandle={(value) => `${value ?? savedTaskWorkerConcurrency} 个`}
+                        tooltip={{ formatter: (value) => `${value ?? savedTaskWorkerConcurrency} 个` }}
+                        onChange={(value) => {
+                            setTaskWorkerConcurrencyDraft(clampTaskWorkerConcurrency(value));
+                        }}
+                        onChangeComplete={(value) => {
+                            void commitTaskWorkerConcurrency(value);
+                        }}
+                    />
+                    <InputNumber
+                        className="account-concurrency-input"
+                        aria-label="同时生成任务数"
+                        size="small"
+                        min={MIN_TASK_WORKER_CONCURRENCY}
+                        max={MAX_TASK_WORKER_CONCURRENCY}
+                        precision={0}
+                        changeOnWheel={false}
+                        value={taskWorkerConcurrencyDraft}
+                        onChange={(value) => {
+                            if (value === null) {
+                                setTaskWorkerConcurrencyDraft(null);
+                                return;
+                            }
+                            if (typeof value === "number" && Number.isFinite(value)) {
+                                setTaskWorkerConcurrencyDraft(value);
+                            }
+                        }}
+                        onStep={(value) => {
+                            if (typeof value === "number" && Number.isFinite(value)) {
+                                void commitTaskWorkerConcurrency(value);
+                            }
+                        }}
+                        onBlur={(event) => {
+                            const raw = event.target instanceof HTMLInputElement ? event.target.value.trim() : "";
+                            if (raw !== "") {
+                                const parsed = Number(raw);
+                                if (Number.isFinite(parsed)) {
+                                    void commitTaskWorkerConcurrency(parsed);
+                                    return;
+                                }
+                            }
+                            if (taskWorkerConcurrencyDraft === null) {
+                                setTaskWorkerConcurrencyDraft(savedTaskWorkerConcurrency);
+                                return;
+                            }
+                            void commitTaskWorkerConcurrency(taskWorkerConcurrencyDraft);
+                        }}
+                        onPressEnter={(event) => {
+                            const raw = event.target instanceof HTMLInputElement ? event.target.value.trim() : "";
+                            if (raw !== "") {
+                                const parsed = Number(raw);
+                                if (Number.isFinite(parsed)) {
+                                    void commitTaskWorkerConcurrency(parsed);
+                                    return;
+                                }
+                            }
+                            if (taskWorkerConcurrencyDraft !== null) {
+                                void commitTaskWorkerConcurrency(taskWorkerConcurrencyDraft);
+                            }
+                        }}
+                    />
+                    <span className="account-concurrency-unit">个</span>
+                </div>
             </div>
             <div className="account-setting-row">
                 <div>
@@ -190,6 +368,54 @@ export function GeneralSettingsPane({ active = true }: { active?: boolean }) {
                     <AppChangelogButton appearance="button" version={installedVersion} label="查看" />
                 </div>
             </div>
+            <details
+                className="account-advanced-details"
+                open={advancedOpen}
+                onToggle={(event) => setAdvancedOpen(event.currentTarget.open)}
+            >
+                <summary>高级选项 · 本地离线字幕服务</summary>
+                <div className="account-advanced-details-body">
+                    <div className="account-setting-row">
+                        <div className="min-w-0 flex-1">
+                            <h3>本地 Whisper 字幕服务</h3>
+                            <p>填写本机或局域网 whisper.cpp 地址（如 http://127.0.0.1:8178）即可免费离线识别字幕；留空时默认使用云端转写模型</p>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                            <Input
+                                size="small"
+                                aria-label="本地 Whisper 服务地址"
+                                placeholder="http://127.0.0.1:8178"
+                                className="w-52"
+                                value={whisperUrlDraft}
+                                disabled={whisperSaving}
+                                onChange={(event) => setWhisperUrlDraft(event.target.value)}
+                                onPressEnter={() => void saveLocalWhisperUrl(whisperUrlDraft)}
+                            />
+                            <Button
+                                size="small"
+                                type="primary"
+                                loading={whisperSaving}
+                                disabled={whisperUrlDraft.trim() === savedWhisperUrl.trim()}
+                                onClick={() => void saveLocalWhisperUrl(whisperUrlDraft)}
+                            >
+                                保存
+                            </Button>
+                            {savedWhisperUrl ? (
+                                <Button
+                                    size="small"
+                                    disabled={whisperSaving}
+                                    onClick={() => {
+                                        setWhisperUrlDraft("");
+                                        void saveLocalWhisperUrl("");
+                                    }}
+                                >
+                                    清除
+                                </Button>
+                            ) : null}
+                        </div>
+                    </div>
+                </div>
+            </details>
         </div>
     );
 }

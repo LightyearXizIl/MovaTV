@@ -7,6 +7,7 @@ import type { AiConfig } from "@/stores/use-config-store";
 
 const CONTROL_LABELS: Record<string, string> = {
     complexity: "画面复杂度",
+    thinking_level: "思考强度",
     frame_count: "GIF 帧数",
     frame_duration_ms: "单帧时长 (ms)",
     "svg.reasoning.effort": "SVG 推理强度",
@@ -21,6 +22,7 @@ const CONTROL_LABELS: Record<string, string> = {
 };
 
 const ENUM_VALUE_LABELS: Record<string, string> = {
+    minimal: "极简",
     low: "低",
     medium: "中",
     high: "高",
@@ -53,14 +55,45 @@ export function isImageControlVisible(spec: ImageControlSpec, context: Record<st
 }
 
 export function effectiveImageOutputFormat(profile: ImageCapabilityConfig, config: AiConfig, seedream: string): string {
-    const fallback = profile.outputFormat.default || profile.outputFormat.values?.[0] || "png";
-    const raw = seedream ? config.seedreamOutputFormat || config.outputFormat : config.outputFormat;
+    const transparent = profile.transparentBackground.supported && config.transparentBackground === "true";
+    const fallback = String(profile.outputFormat.default || profile.outputFormat.values?.[0] || "png").trim().toLowerCase() || "png";
+    const transparentFallback = profile.outputFormat.values?.map((value) => value.trim().toLowerCase()).find((value) => !OPAQUE_ONLY_FORMATS.has(value)) || "png";
+    if (seedream && transparent) return "png";
+    const raw = seedream ? config.seedreamOutputFormat : config.outputFormat;
     const candidate = String(raw || "").trim().toLowerCase();
-    if (!candidate) return fallback;
-    if (profile.outputFormat.values?.length) {
-        return profile.outputFormat.values.includes(candidate) ? candidate : fallback;
-    }
-    return candidate;
+    const resolved = !candidate
+        ? fallback
+        : seedream && !profile.outputFormat.values?.length
+          ? candidate === "jpeg" ? "jpeg" : "png"
+          : profile.outputFormat.values?.length
+            ? profile.outputFormat.values.includes(candidate) ? candidate : fallback
+            : candidate;
+    return transparent && OPAQUE_ONLY_FORMATS.has(resolved) ? transparentFallback : resolved;
+}
+
+export function ImageOutputFormatOptions({ profile, config, seedream, onChange }: {
+    profile: ImageCapabilityConfig;
+    config: AiConfig;
+    seedream: string;
+    onChange: (format: string) => void;
+}) {
+    const formatValues = profile.outputFormat.supported
+        ? profile.outputFormat.values?.length ? profile.outputFormat.values : seedream ? ["png", "jpeg"] : []
+        : [];
+    const transparent = profile.transparentBackground.supported && config.transparentBackground === "true";
+    const activeFormat = effectiveImageOutputFormat(profile, config, seedream);
+    return formatValues.length > 1 ? (
+        <div className="image-control-pills" role="group" aria-label="图片格式">
+            {formatValues.map((value) => {
+                const disabled = transparent && OPAQUE_ONLY_FORMATS.has(value);
+                return <button key={value} type="button" className="image-control-pill" disabled={disabled}
+                    title={disabled ? "该格式不支持透明背景" : value.toUpperCase()}
+                    aria-pressed={activeFormat === value} onClick={() => onChange(value)}>{value.toUpperCase()}</button>;
+            })}
+        </div>
+    ) : (
+        <span className="image-size-hint">{(formatValues[0] || profile.outputFormat.default)?.toUpperCase() || "由模型决定"}</span>
+    );
 }
 
 export function imageDeclaredSummaryParts(profile: ImageCapabilityConfig, config: AiConfig, seedream: string): string[] {
@@ -79,6 +112,11 @@ export function imageDeclaredSummaryParts(profile: ImageCapabilityConfig, config
         if (typeof complexity === "string" && complexity && complexity !== defaultComplexity) {
             parts.push(`复杂度${enumValueLabel(complexity)}`);
         }
+        const thinkingLevel = config.imageControls.thinking_level;
+        const defaultThinkingLevel = controls.thinking_level?.default;
+        if (typeof thinkingLevel === "string" && thinkingLevel && thinkingLevel !== defaultThinkingLevel) {
+            parts.push(`思考${enumValueLabel(thinkingLevel)}`);
+        }
     }
     return parts;
 }
@@ -86,11 +124,13 @@ export function imageDeclaredSummaryParts(profile: ImageCapabilityConfig, config
 export function ImageCustomDimensionsControl({
     activeWidth,
     activeHeight,
+    maxEdge = 16384,
     error,
     onApply,
 }: {
     activeWidth?: number;
     activeHeight?: number;
+    maxEdge?: number;
     error?: string;
     onApply: (width: number, height: number) => void;
 }) {
@@ -160,7 +200,7 @@ export function ImageCustomDimensionsControl({
                             aria-label="自定义宽度像素"
                             type="number"
                             min={64}
-                            max={16384}
+                            max={maxEdge}
                             step={16}
                             value={widthDraft}
                             onChange={(event) => handleWidthChange(event.target.value)}
@@ -183,7 +223,7 @@ export function ImageCustomDimensionsControl({
                             aria-label="自定义高度像素"
                             type="number"
                             min={64}
-                            max={16384}
+                            max={maxEdge}
                             step={16}
                             value={heightDraft}
                             onChange={(event) => handleHeightChange(event.target.value)}
@@ -208,19 +248,14 @@ export function ImageDeclaredControls({
     profile,
     config,
     seedream,
-    onOutputFormatChange,
     onControlsChange,
 }: {
     profile: ImageCapabilityConfig;
     config: AiConfig;
     seedream: string;
-    onOutputFormatChange: (format: string) => void;
     onControlsChange: (controls: Record<string, string | number | boolean>) => void;
 }) {
     const [advancedOpen, setAdvancedOpen] = useState(false);
-    const transparent = config.transparentBackground === "true";
-    const formatValues = !seedream && profile.outputFormat.supported ? profile.outputFormat.values || [] : [];
-    const showFormatRow = formatValues.length > 1;
     const activeFormat = effectiveImageOutputFormat(profile, config, seedream);
 
     const currentValues = config.imageControls || {};
@@ -230,15 +265,19 @@ export function ImageDeclaredControls({
         ...(seedream ? { layer_decomposition: config.seedreamMode === "layers", watermark: config.seedreamWatermark === "true" } : {}),
     };
 
+    const sizePickerOwnsAspectRatio =
+        profile.size.parameter === "aspect_ratio" ||
+        (profile.size.parameter === "size" && (profile.size.presets?.length || 0) > 0);
     const entries = Object.entries(profile.controls || {}).filter(([key, spec]) => {
         if (seedream && SEEDREAM_NATIVE_KEYS.has(key)) return false;
+        if (sizePickerOwnsAspectRatio && key === "aspect_ratio") return false;
         return isImageControlVisible(spec, visibilityContext);
     });
 
     const contextualEntries = entries.filter(([, spec]) => Boolean(spec.visible_when && Object.keys(spec.visible_when).length));
     const generalEntries = entries.filter(([, spec]) => !spec.visible_when || !Object.keys(spec.visible_when).length);
 
-    if (!showFormatRow && !entries.length) return null;
+    if (!entries.length) return null;
 
     const setControlValue = (key: string, nextValue: string | number | boolean | undefined) => {
         const next = { ...currentValues };
@@ -355,30 +394,6 @@ export function ImageDeclaredControls({
 
     return (
         <>
-            {showFormatRow ? (
-                <div className="image-setting-inline">
-                    <span>图片格式</span>
-                    <div className="image-control-pills" role="group" aria-label="图片格式">
-                        {formatValues.map((value) => {
-                            const lower = value.toLowerCase();
-                            const disabled = transparent && OPAQUE_ONLY_FORMATS.has(lower);
-                            return (
-                                <button
-                                    key={lower}
-                                    type="button"
-                                    className="image-control-pill"
-                                    disabled={disabled}
-                                    title={disabled ? "透明背景仅支持 PNG / GIF / WebP" : lower.toUpperCase()}
-                                    aria-pressed={activeFormat === lower}
-                                    onClick={() => onOutputFormatChange(lower)}
-                                >
-                                    {lower.toUpperCase()}
-                                </button>
-                            );
-                        })}
-                    </div>
-                </div>
-            ) : null}
             {contextualEntries.map(renderControl)}
             {collapseGeneral ? (
                 <div className="image-advanced-disclosure">
@@ -392,7 +407,7 @@ export function ImageDeclaredControls({
                         <span className="image-advanced-summary">{advancedSummary}</span>
                         {advancedOpen ? <ChevronDown size={13} aria-hidden /> : <ChevronRight size={13} aria-hidden />}
                     </button>
-                    {advancedOpen ? <div className="image-advanced-body">{generalEntries.map(renderControl)}</div> : null}
+                    {advancedOpen ? <div className="image-advanced-body media-output-options">{generalEntries.map(renderControl)}</div> : null}
                 </div>
             ) : (
                 generalEntries.map(renderControl)

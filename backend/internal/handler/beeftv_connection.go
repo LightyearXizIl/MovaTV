@@ -2,7 +2,9 @@ package handler
 
 import (
 	"errors"
+	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"infinite-canvas/backend/internal/beeftv"
@@ -28,13 +30,30 @@ func RegisterBeefTVConnectionRoutes(r *gin.RouterGroup, connections beefTVConnec
 		if !enforceRateLimit(c, "beeftv-models", 30, time.Minute) {
 			return
 		}
+		allowDisconnected := c.Query("allowDisconnected") == "1"
+		if !allowDisconnected && c.Request.Body != nil {
+			var body struct {
+				AllowDisconnected bool `json:"allowDisconnected"`
+			}
+			if c.ShouldBindJSON(&body) == nil && body.AllowDisconnected {
+				allowDisconnected = true
+			}
+		}
 		connection, err := requestBeefTV(c, connections)
 		if err != nil {
+			if allowDisconnected {
+				ok(c, gin.H{"models": []any{}, "localWhisperConfigured": transcription.LocalWhisperConfigured()})
+				return
+			}
 			failService(c, err)
 			return
 		}
 		models, err := connection.RefreshCatalog(c.Request.Context())
 		if err != nil {
+			if allowDisconnected && connection.Status().State != beeftv.StateConnected {
+				ok(c, gin.H{"models": []any{}, "localWhisperConfigured": transcription.LocalWhisperConfigured()})
+				return
+			}
 			failService(c, kernel.BadAuthRequest(err.Error()))
 			return
 		}
@@ -127,6 +146,30 @@ func RegisterBeefTVConnectionRoutes(r *gin.RouterGroup, connections beefTVConnec
 		}
 		ok(c, result)
 	})
+	r.GET("/beeftv/connection/topup/status", func(c *gin.Context) {
+		if _, err := workspaceForLocalRequest(c, connections); err != nil {
+			fail(c, http.StatusUnauthorized, err)
+			return
+		}
+		if !enforceRateLimit(c, "beeftv-topup-status", 120, time.Minute) {
+			return
+		}
+		connection, err := requestBeefTV(c, connections)
+		if err != nil {
+			failService(c, err)
+			return
+		}
+		tradeNo := c.Query("tradeNo")
+		if tradeNo == "" {
+			tradeNo = c.Query("trade_no")
+		}
+		result, err := connection.GetTopUpStatus(c.Request.Context(), tradeNo)
+		if err != nil {
+			failService(c, err)
+			return
+		}
+		ok(c, result)
+	})
 	r.POST("/beeftv/connection/topup/reconcile", func(c *gin.Context) {
 		if _, err := workspaceForLocalRequest(c, connections); err != nil {
 			fail(c, http.StatusUnauthorized, err)
@@ -153,6 +196,30 @@ func RegisterBeefTVConnectionRoutes(r *gin.RouterGroup, connections beefTVConnec
 			return
 		}
 		ok(c, result)
+	})
+	r.POST("/beeftv/connection/topup/close-window", func(c *gin.Context) {
+		if _, err := workspaceForLocalRequest(c, connections); err != nil {
+			fail(c, http.StatusUnauthorized, err)
+			return
+		}
+		connection, err := requestBeefTV(c, connections)
+		if err != nil {
+			failService(c, err)
+			return
+		}
+		var req struct {
+			TradeNo string `json:"tradeNo"`
+		}
+		if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
+			failService(c, kernel.BadAuthRequest("充值订单号格式无效"))
+			return
+		}
+		tradeNo := strings.TrimSpace(req.TradeNo)
+		if tradeNo == "" {
+			ok(c, gin.H{"closed": false})
+			return
+		}
+		ok(c, gin.H{"closed": connection.CloseCheckoutWindow(tradeNo)})
 	})
 	r.POST("/beeftv/connection/start", func(c *gin.Context) {
 		if _, err := workspaceForLocalRequest(c, connections); err != nil {

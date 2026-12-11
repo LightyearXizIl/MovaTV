@@ -1,5 +1,11 @@
-import { lazy, Suspense, type MutableRefObject } from "react";
+import { QueryClientContext } from "@tanstack/react-query";
+import { lazy, Suspense, useContext, useEffect, type Dispatch, type MutableRefObject, type SetStateAction } from "react";
 import { App } from "antd";
+import { usePersonalAssetLibrary } from "@/hooks/use-personal-asset-library";
+import { buildEntityCardDraftFromNode, getLiveEntityCardsSnapshot, publishLiveEntityCards, refreshCanvasEntityReferenceNodes } from "@/lib/entity-card";
+import { buildDirectorCanvasImageNodes } from "@/lib/canvas/director/director-scene-image-sources";
+import type { AssetPickerMediaKind } from "@/components/assets/asset-library-picker-modal";
+import { useAssetStore } from "@/stores/use-asset-store";
 import { syncNodeSubtitlesToTimeline } from "@/lib/timeline/timeline-build";
 import { CanvasNodeType } from "@/types/canvas";
 import type { useCanvasDocumentState } from "./use-canvas-document-state";
@@ -20,17 +26,19 @@ import type { CanvasVideoFrameParams } from "@/components/canvas/canvas-video-fr
 import type { PanoramaGenerateConfig } from "@/components/canvas/canvas-panorama-config-modal";
 import { WorkspaceState } from "@/components/layout/workspace-state";
 import type { CanvasDrawingEngine } from "@/lib/canvas/canvas-drawing-engine";
+import { useDirector3DPluginEnabled } from "@/lib/plugins/builtin/director-3d-plugin";
 import type { CanvasTheme } from "@/lib/canvas-theme";
 import type { ProjectDetail } from "@/services/api/projects";
 import type { AiConfig } from "@/stores/use-config-store";
-import { type CanvasConnection, type CanvasNodeData, type CanvasNodeMetadata, type ViewportTransform } from "@/types/canvas";
+import { type CanvasNodeData, type CanvasNodeMetadata, type ViewportTransform } from "@/types/canvas";
 import type { TimelineDirectMedia, TimelineProject } from "@/types/timeline";
 
 import { CanvasProjectMediaDialogs } from "./canvas-project-media-dialogs";
 import { CanvasProjectStatusDialogs } from "./canvas-project-status-dialogs";
 
 const AssetPickerModal = lazy(() => import("@/components/canvas/asset-picker-modal").then((module) => ({ default: module.AssetPickerModal })));
-const CanvasCharacterReferenceModal = lazy(() => import("@/components/canvas/canvas-character-reference-modal").then((module) => ({ default: module.CanvasCharacterReferenceModal })));
+const CanvasEntityReferenceDialog = lazy(() => import("@/components/canvas/canvas-character-reference-modal").then((module) => ({ default: module.CanvasEntityReferenceDialog })));
+const EntityCardModal = lazy(() => import("@/components/assets/entity-card-modal").then((module) => ({ default: module.EntityCardModal })));
 const CanvasFolderBrowserModal = lazy(() => import("@/components/canvas/canvas-folder-browser-modal").then((module) => ({ default: module.CanvasFolderBrowserModal })));
 const CanvasGenerationHistoryPicker = lazy(() => import("@/components/canvas/canvas-generation-history-picker").then((module) => ({ default: module.CanvasGenerationHistoryPicker })));
 const CanvasNodeSearchModal = lazy(() => import("@/components/canvas/canvas-node-search-modal").then((module) => ({ default: module.CanvasNodeSearchModal })));
@@ -46,8 +54,7 @@ const CanvasVideoSubtitleEraseDialog = lazy(() => import("@/components/canvas/vi
 const CanvasAudioStemSeparationDialog = lazy(() => import("@/components/canvas/canvas-audio-stem-separation-dialog").then((module) => ({ default: module.CanvasAudioStemSeparationDialog })));
 const CanvasVideoDubbingDialog = lazy(() => import("@/components/canvas/canvas-video-dubbing-dialog").then((module) => ({ default: module.CanvasVideoDubbingDialog })));
 const CanvasVideoTranslationDialog = lazy(() => import("@/components/canvas/canvas-video-translation-dialog").then((module) => ({ default: module.CanvasVideoTranslationDialog })));
-const LibTVImportDialog = lazy(() => import("./components/libtv-import-dialog").then((module) => ({ default: module.LibTVImportDialog })));
-const TapNowImportDialog = lazy(() => import("./components/tapnow-import-dialog").then((module) => ({ default: module.TapNowImportDialog })));
+const CanvasVideoReversePromptDialog = lazy(() => import("@/components/canvas/canvas-video-reverse-prompt-dialog").then((module) => ({ default: module.CanvasVideoReversePromptDialog })));
 const CanvasDirectorWorkbench = lazy(() => import("@/components/canvas/director/canvas-director-workbench").then((module) => ({ default: module.CanvasDirectorWorkbench })));
 const CanvasDrawingEditorModal = lazy(() => import("@/components/canvas/canvas-drawing-editor-modal").then((module) => ({ default: module.CanvasDrawingEditorModal })));
 
@@ -69,10 +76,6 @@ export type CanvasProjectEditorDialogsProps = {
     onFocusNode: (nodeId: string) => void;
     onSearchFocusNode: (nodeId: string) => void;
     onOpenNodePromptPanel?: (nodeId: string) => void;
-    imports: {
-        onApplyLibTV: (nodes: CanvasNodeData[], connections: CanvasConnection[]) => Promise<void>;
-        onApplyTapNow: (nodes: CanvasNodeData[], connections: CanvasConnection[]) => Promise<void>;
-    };
     timeline: {
         project: TimelineProject | null;
         onSave: (next: TimelineProject) => void | Promise<void>;
@@ -101,6 +104,7 @@ export type CanvasProjectEditorDialogsProps = {
         projectOpen: boolean;
         detail?: ProjectDetail;
         initialCategory?: string;
+        initialMediaKind?: AssetPickerMediaKind | "all";
         initialFolderId?: string;
         onCloseProject: () => void;
         onInsertProject: (payloads: InsertAssetPayload[]) => void | Promise<void>;
@@ -108,14 +112,33 @@ export type CanvasProjectEditorDialogsProps = {
     };
 };
 
+function CanvasEntityReferenceSync({ nodes, setNodes }: { nodes: CanvasNodeData[]; setNodes: Dispatch<SetStateAction<CanvasNodeData[]>> }) {
+    const storeAssets = useAssetStore((state) => state.assets);
+    const personalAssets = usePersonalAssetLibrary(true);
+    useEffect(() => {
+        const merged = [...personalAssets, ...storeAssets];
+        publishLiveEntityCards(merged, nodes);
+        if (!merged.length) return;
+        setNodes((current) => refreshCanvasEntityReferenceNodes(current, merged));
+    }, [personalAssets, storeAssets, nodes, setNodes]);
+    return null;
+}
+
 export function CanvasProjectEditorDialogs({
     projectId, readOnly = false, theme, config, document, dialogs, renderModel, generation,
     nodeEditor, mediaTools, styles, director, viewport, viewportSize, onFocusNode, onSearchFocusNode, onOpenNodePromptPanel,
-    imports, timeline, directorOnboardingScope, onDeleteNodes, onAddDirectorImage,
+    timeline, directorOnboardingScope, onDeleteNodes, onAddDirectorImage,
     onFlush, onClearCanvas, onSetPrimaryVersion, assets,
 }: CanvasProjectEditorDialogsProps) {
     const { message } = App.useApp();
+    const director3DEnabled = useDirector3DPluginEnabled();
     const { nodes, connections, setNodes } = document;
+    const queryClient = useContext(QueryClientContext);
+    const hasUnpinnedEntityNode = Boolean(queryClient) && nodes.some(
+        (node) =>
+            (!readOnly && node.metadata?.workflowKind === "character" && Boolean(node.metadata.characterAssetId) && node.metadata.characterVersionPolicy !== "pinned") ||
+            Boolean(node.metadata?.boundEntityVersions?.length),
+    );
     const { nodeById, infoNode, previewNode, activeScriptNode, activeDirectorScene, versionCompareNodes } = renderModel;
     const findNode = (id: string | null) => id ? nodeById.get(id) || null : null;
     const folderBrowserNode = findNode(nodeEditor.folderBrowserNodeId);
@@ -125,12 +148,13 @@ export function CanvasProjectEditorDialogs({
     const stemSeparationNode = findNode(mediaTools.stemSeparationNodeId);
     const videoDubbingNode = findNode(mediaTools.videoDubbingNodeId);
     const videoTranslationNode = findNode(mediaTools.videoTranslationNodeId);
+    const videoReversePromptNode = findNode(mediaTools.videoReversePromptNodeId);
     const timelineNode = findNode(dialogs.timelineNodeId);
     const frameNode = findNode(mediaTools.frameDialogNodeId);
     const characterNode = findNode(dialogs.characterReferenceNodeId);
     const textNode = findNode(dialogs.textEditorNodeId);
     const drawingNode = findNode(dialogs.drawingNodeId);
-    const saveText = (nodeId: string, title: string, content: string, richText: Record<string, unknown>) => {
+    const saveText = (nodeId: string, title: string, content: string, richText?: Record<string, unknown>) => {
         setNodes(current => current.map(node => node.id === nodeId ? { ...node, title, metadata: { ...node.metadata, content, richText } } : node));
     };
     const saveDrawing = (nodeId: string, summary: { engine: CanvasDrawingEngine; revision: number; updatedAt: string; shapeCount: number; pageCount: number }) => {
@@ -142,13 +166,14 @@ export function CanvasProjectEditorDialogs({
     };
     const saveSubtitles = (nodeId: string, patch: Partial<CanvasNodeMetadata>) => {
         nodeEditor.handleConfigNodeChange(nodeId, patch);
-        if (timeline.project) {
+        if (timeline.project && "subtitleEntries" in patch) {
             const next = syncNodeSubtitlesToTimeline(timeline.project, nodeId, patch.subtitleEntries || []);
             if (next !== timeline.project) timeline.onUpdate(next);
         }
     };
     return (
         <>
+            {hasUnpinnedEntityNode ? <CanvasEntityReferenceSync nodes={nodes} setNodes={setNodes} /> : null}
             {dialogs.nodeSearchOpen ? (
                 <Suspense fallback={null}>
                     <CanvasNodeSearchModal open nodes={nodes} onClose={() => dialogs.setNodeSearchOpen(false)} onFocus={onSearchFocusNode} />
@@ -193,16 +218,6 @@ export function CanvasProjectEditorDialogs({
                     <CanvasGenerationHistoryPicker projectId={projectId} open onClose={() => dialogs.setGenerationHistoryOpen(false)} onSelect={task => void generation.insertGenerationHistoryTask(task)} />
                 </Suspense>
             ) : null}
-            {dialogs.libTVImportOpen ? (
-                <Suspense fallback={null}>
-                    <LibTVImportDialog open projectId={projectId} viewport={viewport} viewportSize={viewportSize} onClose={() => dialogs.setLibTVImportOpen(false)} onApply={imports.onApplyLibTV} />
-                </Suspense>
-            ) : null}
-            {dialogs.tapNowImportOpen ? (
-                <Suspense fallback={null}>
-                    <TapNowImportDialog open projectId={projectId} viewport={viewport} viewportSize={viewportSize} onClose={() => dialogs.setTapNowImportOpen(false)} onApply={imports.onApplyTapNow} />
-                </Suspense>
-            ) : null}
             {dialogs.stylePickerOpen ? (
                 <Suspense fallback={null}>
                     <CanvasStylePickerModal open value={renderModel.activeStylePresetId} applying={styles.styleApplying} onClose={() => dialogs.setStylePickerOpen(false)} onSelect={styles.selectCanvasStyle} />
@@ -214,6 +229,7 @@ export function CanvasProjectEditorDialogs({
             {stemSeparationNode ? <Suspense fallback={null}><CanvasAudioStemSeparationDialog node={stemSeparationNode} open onClose={() => mediaTools.setStemSeparationNodeId(null)} onConfirm={mediaTools.submitAudioStemSeparation} /></Suspense> : null}
             {videoDubbingNode ? <Suspense fallback={null}><CanvasVideoDubbingDialog node={videoDubbingNode} allNodes={nodes} open onClose={() => mediaTools.setVideoDubbingNodeId(null)} onConfirm={mediaTools.submitVideoDubbing} /></Suspense> : null}
             {videoTranslationNode ? <Suspense fallback={null}><CanvasVideoTranslationDialog node={videoTranslationNode} open onClose={() => mediaTools.setVideoTranslationNodeId(null)} onConfirm={mediaTools.submitVideoTranslation} /></Suspense> : null}
+            {videoReversePromptNode ? <Suspense fallback={null}><CanvasVideoReversePromptDialog node={videoReversePromptNode} open onClose={() => mediaTools.setVideoReversePromptNodeId(null)} onConfirm={mediaTools.submitVideoReversePrompt} onFallbackLegacy={mediaTools.createImageReversePromptNodes} /></Suspense> : null}
             {frameNode ? <Suspense fallback={null}><CanvasVideoFrameDialog node={frameNode} open onClose={mediaTools.closeFrameDialog} onConfirm={params => { if (frameNode) void mediaTools.extractVideoFrames(frameNode, params); }} /></Suspense> : null}
             {dialogs.timelineOpen || timelineNode ? (
                 <Suspense fallback={null}>
@@ -251,7 +267,19 @@ export function CanvasProjectEditorDialogs({
             ) : null}
             {characterNode ? (
                 <Suspense fallback={null}>
-                    <CanvasCharacterReferenceModal node={characterNode} open onClose={() => dialogs.setCharacterReferenceNodeId(null)} />
+                    <CanvasEntityReferenceDialog
+                        node={characterNode}
+                        open
+                        readOnly={readOnly}
+                        canvasId={projectId}
+                        canvasNodes={nodes}
+                        onClose={() => dialogs.setCharacterReferenceNodeId(null)}
+                        onSaved={(saved) => {
+                            const existingLive = getLiveEntityCardsSnapshot().filter((item) => item.id !== saved.id);
+                            publishLiveEntityCards([saved, ...existingLive]);
+                            setNodes((current) => refreshCanvasEntityReferenceNodes(current, [saved]));
+                        }}
+                    />
                 </Suspense>
             ) : null}
             {textNode ? (
@@ -277,6 +305,7 @@ export function CanvasProjectEditorDialogs({
                         onCancel={() => mediaTools.setPanoramaConfigNodeId(null)}
                         onConfirm={(prompt, config) => { const node = findNode(mediaTools.panoramaConfigNodeId); if (node) mediaTools.createPanoramaViewerWithConfig(node, prompt, config); }}
                         onCopyPrompt={prompt => { void navigator.clipboard?.writeText(prompt).then(() => message.success("已复制全景提示词")); }}
+                        initialNodeId={mediaTools.panoramaConfigNodeId}
                         previewImageUrl={nodes.find((node) => node.id === mediaTools.panoramaConfigNodeId)?.metadata?.content}
                         nodes={nodes}
                     />
@@ -295,7 +324,7 @@ export function CanvasProjectEditorDialogs({
                 onGenerateVideos={rowIds => { if (!activeScriptNode) return; if (activeScriptNode.metadata?.storyboardVideoInputMode === "keyframe") void generation.generateScriptVideos(activeScriptNode.id, rowIds); else void generation.createAndGenerateScriptVideos(activeScriptNode.id, rowIds); }}
                 onVideoInputModeChange={storyboardVideoInputMode => { if (activeScriptNode) nodeEditor.handleConfigNodeChange(activeScriptNode.id, { storyboardVideoInputMode }); }}
             />
-            {dialogs.directorNodeId && activeDirectorScene ? (
+            {director3DEnabled && dialogs.directorNodeId && activeDirectorScene ? (
                 <Suspense
                     fallback={
                         <div className="fixed inset-0 z-[var(--z-toast)] grid place-items-center px-5" style={{ background: theme.canvas.background, color: theme.node.text }}>
@@ -307,7 +336,7 @@ export function CanvasProjectEditorDialogs({
                         open
                         scene={activeDirectorScene}
                         projectId={projectId}
-                        imageNodes={nodes.filter(node => node.type === CanvasNodeType.Image && Boolean(node.metadata?.content))}
+                        imageNodes={buildDirectorCanvasImageNodes(nodes)}
                         onClose={() => dialogs.setDirectorNodeId(null)}
                         onChange={director.saveDirectorScene}
                         onApply={director.applyDirectorOutput}
@@ -344,7 +373,7 @@ export function CanvasProjectEditorDialogs({
                 onRemoveHistoryItem={(nodeId, itemId, discoveredItems) => nodeEditor.removeNodeHistoryImage(nodeId, itemId, discoveredItems)}
                 onSyncDiscoveredHistory={(nodeId, discoveredItems) => nodeEditor.syncDiscoveredNodeHistory(nodeId, discoveredItems)}
                 onApplyImageParameters={(nodeId, patch) => {
-                    nodeEditor.handleConfigNodeChange(nodeId, patch);
+                    nodeEditor.handleConfigNodeChange(nodeId, { ...patch, generationResultPlacement: "replace-node" });
                     onOpenNodePromptPanel?.(nodeId);
                 }}
                 onOpenNodeInfo={(nodeId) => dialogs.setInfoNodeId(nodeId)}
@@ -362,7 +391,10 @@ export function CanvasProjectEditorDialogs({
                     <CanvasProjectAssetModal
                         open
                         detail={assets.detail}
+                        canvasId={projectId}
+                        canvasNodes={nodes}
                         initialCategory={assets.initialCategory}
+                        initialMediaKind={assets.initialMediaKind}
                         initialFolderId={assets.initialFolderId}
                         onClose={assets.onCloseProject}
                         onInsert={assets.onInsertProject}
@@ -370,6 +402,23 @@ export function CanvasProjectEditorDialogs({
                     />
                 </Suspense>
             ) : null}
+            {dialogs.saveAsEntityCardTarget ? (() => {
+                const sourceNode = nodes.find((item) => item.id === dialogs.saveAsEntityCardTarget?.nodeId);
+                if (!sourceNode) return null;
+                return (
+                    <Suspense fallback={null}>
+                        <EntityCardModal
+                            open
+                            mode="create"
+                            initialCategory={dialogs.saveAsEntityCardTarget.category}
+                            initialDraft={buildEntityCardDraftFromNode(sourceNode, dialogs.saveAsEntityCardTarget.category)}
+                            defaultCanvasId={projectId}
+                            canvasNodes={nodes}
+                            onClose={() => dialogs.setSaveAsEntityCardTarget(null)}
+                        />
+                    </Suspense>
+                );
+            })() : null}
         </>
     );
 }

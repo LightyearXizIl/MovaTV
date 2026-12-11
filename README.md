@@ -43,12 +43,11 @@
 
 ## 最近更新
 
-- **[v2.8.0](https://github.com/glanderness/BeefTV/releases/tag/v2.8.0)** — 接入 Seed Audio 1.5 全套音频能力（音色合成、音频分轨、视频配音与 30 语种视频翻译配音）；推出全新 Agent 创作启动页、预算内免打断三档执行模式与设定集参考图绑定；画布新增节点大纲、输入框「/」快捷技能菜单、拖拽节点进对话及多版本并排对比选优，并修复 Windows 右键黑屏与添加模型服务弹窗滚动异常。
-- **[v2.7.0](https://github.com/glanderness/BeefTV/releases/tag/v2.7.0)** — 升级内置创作助手导演调度、画布实时跟随、5 套风格模板与标注/时间点局部返工；时间线补齐快捷键、自动左移、一键自动字幕与 FCPXML 工程导出，开放时间线插件扩展与外部素材库；同时补齐样片转成片费用确认，并修复本地渲染卡在 30%、3D 模型上传取消闪退、批量传图超时与视频静音开关失灵等问题。
-- **[v2.6.3](https://github.com/glanderness/BeefTV/releases/tag/v2.6.3)** — 升级画布模型参数面板与选择器：新增四列比例网格、自定义宽高、常用模型置顶与隐藏（刷新与重启不丢失），支持多格式图片、视频联网搜索及自定义渠道一键套用能力模板；同时修复失败任务「重新生成」偶发被误拦、系统时间不准报错提示不清，以及异常任务长时间卡在恢复中反复查询的问题。
-- **[v2.6.2](https://github.com/glanderness/BeefTV/releases/tag/v2.6.2)** — 新增内置助手联网搜索与网页文档读取能力：使用 BeefTV 官方算力开箱可用，自带 Key 用户可在「账号设置 → 通用设置 → 联网搜索」配置 DeepSeek、Tavily、Exa 或自定义搜索服务，并兼容本机与代理环境；同时支持把第三方 API Key 和接口文档直接交给助手完成模型渠道配置、安装插件与技能，并修复切换存储目录后已装用户插件失效的问题。
-- **[v2.6.1](https://github.com/glanderness/BeefTV/releases/tag/v2.6.1)** — 修复 Mac 切换画布后外部 Agent 操作画布不刷新或界面卡顿的问题，外部写入与素材库实时同步，并修复分镜连线资产不同步导致的提示词报红拦截；升级内置助手与外部 MCP 精简工具入口、自带 5 个官方创作技能，并支持助手调用画质超分、视频智能擦除与直接聚焦画布和时间线。
-
+- **[v2.9.4](https://github.com/glanderness/BeefTV/releases/tag/v2.9.4)** — 新增画布云同步内测能力：支持按单个画布将内容与原始素材同步到云端，跨设备同时编辑时自动合并冲突并折叠保留差异副本，并支持随时查看云端改动历史与回滚版本；目前先向内测账号逐步开放，未开放账号界面保持不变，本地创作数据照常保存在本机。
+- **[v2.9.3](https://github.com/glanderness/BeefTV/releases/tag/v2.9.3)** — 生图模型全面支持 8K 超清档位（适配 Nano Banana 3 等 1K/2K/4K/8K 预设与 14 种比例）、可调「思考强度」、原生透明背景与分层矢量 SVG（含实时 2× 预估价）；「设置 → 通用设置」新增「同时生成任务数」自由调节，遇到渠道并发上限时自动平滑排队，大幅提升大批量同时出图/出片时的软件流畅度。
+- **[v2.9.2](https://github.com/glanderness/BeefTV/releases/tag/v2.9.2)** — 视频反推提示词全面升级，一次看片即可零重看秒切五种输出格式并一键派片；「提示词偏好」升级为创作助手个性化说明（`AGENTS.md`）与自定义 `/指令`；音频分轨、视频配音/翻译支持切换处理模型并与深度捕捉一并开放自定义渠道，新增单图独立尾帧模式；画布简化为「1 画布 = 1 项目」并新增下载进度条与图片原地重新生成，同步修复下载原图、4K 尺寸、标注入库、侧栏 Logo 裁切及并发上传重试等问题。
+- **[v2.9.1](https://github.com/glanderness/BeefTV/releases/tag/v2.9.1)** — 画布视频新增免费本地「自动拆镜」（一键拆出独立分镜子视频、关键帧与分镜表）以及「元素替换 / 风格迁移」一键二创入口，修复图片拖出视频节点在全能参考下无法选比例的问题；全面升级「爆款视频复刻」工作流与跨语种参考引导，新增可灵 Kling 4.0 图片/视频自带 Key 协议插件，并修复助手方案确认误报、视频试样聊天内播放与分批生成进度卡住等问题，支持直接引用资产库主体卡与一键「重新提出方案」。
+- **[v2.9.0](https://github.com/glanderness/BeefTV/releases/tag/v2.9.0)** — 桌面端支持多窗口并行创作、原生沉浸标题栏与侧栏项目归档撤销；多轨时间线新增片段变速与转场效果；图片新增「基础编辑（裁切 / 标注 / 原地实时调色）」，打光、情绪调节、文本编辑与画板全面焕新轻量化，3D 导演台改为按需开启插件，软件体积大幅瘦身、启动与运行更流畅。
 [查看全部版本与详细说明](https://github.com/glanderness/BeefTV/releases)
 
 ## 特别鸣谢
@@ -60,10 +59,6 @@
 <table>
   <tr><th width="26%" align="center">鸣谢对象</th><th align="center">介绍</th></tr>
   <tr>
-    <td align="center" valign="middle"><img src="assets/readme/partner-ll2.png" width="32" height="32" alt="ll2.cn 图标"><br><strong>ll2.cn</strong></td>
-    <td><a href="https://hub.ll2.cn?p=rw6t">ll2.cn</a>｜自营算力底座 · 官方直签批价。MiniMax-H3 0.05 元/秒（自部署 768P 满血）；deepseek-v4.1-flash 官方 4 折；Seedance 系列 7 折起；超分 0.018 元/秒；Vega系列 6折起。</td>
-  </tr>
-  <tr>
     <td align="center" valign="middle"><img src="assets/readme/partner-ysdui.png" width="32" height="32" alt="银盛·云枢壹算图标"><br><strong>银盛·云枢壹算</strong></td>
     <td><a href="https://www.ysdui.cn/">银盛·云枢壹算</a>是银盛通信有限公司旗下的企业级一站式 AI 服务平台，为企业提供算力支持与 AI 产品解决方案。感谢银盛·云枢壹算为本项目提供的算力支持与生态扶持。</td>
   </tr>
@@ -71,7 +66,7 @@
     <td align="center" valign="middle"><img src="assets/readme/partner-infistar.png" width="32" alt="Infistar.cc 无限星河标志"><br><strong>Infistar.cc 无限星河</strong></td>
     <td>
       感谢 <a href="https://www.infistar.cc/register?aff=KBR9PG8Z&amp;ref_source=link">Infistar.cc 无限星河</a> 赞助 BeefTV！提供多模型 API 服务，适合 AI 图片、视频、短剧及多媒体创作工作流。<br>
-      <strong>⚙ 一键接入：</strong>在 BeefTV「设置 → 模型服务 → 连接你的模型服务 → 合作伙伴」中直接选择 <strong>无限星河 AI</strong>，填写 API Key 即可使用内置的 38 款文本、图片与视频预置模型。<br>
+      <strong>⚙ 一键接入：</strong>在 BeefTV「设置 → 模型与渠道 → 连接你的模型服务 → 合作伙伴」中直接选择 <strong>无限星河 AI</strong>，填写 API Key 即可使用内置的 38 款文本、图片与视频预置模型。<br>
       <strong>✨ 多模型选择：</strong>聚合 Claude、GPT、Gemini、DeepSeek 及多种图片、视频生成模型，满足剧本、分镜、素材和成片制作需求。<br>
       <strong>🏷 价格与服务：</strong>部分模型低至官方定价的 0.1 折，支持人民币结算及技术支持，具体模型和价格以平台页面为准。<br>
       <strong>🎁 BeefTV 专属福利：</strong>通过 <a href="https://www.infistar.cc/register?aff=KBR9PG8Z&amp;ref_source=link">专属推广链接注册</a> 可领取 5 元体验额度，领取条件以活动页面为准。
@@ -148,7 +143,7 @@
 - **先规划**：确定世界观、角色与分镜，写入镜头时长、画面、动作和声音要求。
 - **再执行**：创建节点与参考连线，确认后调用模型，生成角色图、场景图、镜头和旁白。
 - **可检查、可继续**：读取实际产物，核对设定图与分镜首帧，保留成功素材和失败状态，继续调整与编辑。
-- **支持外部 Agent / MCP 接入**：在侧栏「BeefTV MCP」页一键把 Claude Code、Codex 接入本地画布，并装好一份画布使用说明；Claude Desktop、Cursor 等客户端可生成连接配置接入。详见[外部 Agent 接入](docs/content/docs/backend/external-agents.mdx)。
+- **支持外部 Agent / MCP 接入**：在「设置 → 外部工具 (MCP)」（`⌘,` / `Ctrl+,`）一键把 Claude Code、Codex、Antigravity 接入本地画布，并装好官方画布技能包；Claude Desktop、Cursor 等客户端可生成连接配置接入。详见[外部 Agent 接入](docs/content/docs/backend/external-agents.mdx)。
 
 ## Skills
 
@@ -156,7 +151,7 @@
 
 为创作助手提供特定任务的方法、步骤与要求。浏览技能市场，查看使用条件与文件，再安装指定版本。
 
-![BeefTV 2.0.1 技能市场：浏览技能、用途和固定版本](assets/readme/beeftv-2.0.1-skills.webp)
+![BeefTV v2.8.1 技能市场：浏览官方与社区创作技能](assets/readme/beeftv-v281-skills.png)
 
 | 官方技能 | 本次实际交付 |
 | --- | --- |
@@ -202,7 +197,7 @@ BeefTV 同时提供项目库、个人资产库、异步任务、模型渠道与�
 ## 开始使用
 
 1. [下载桌面版](https://github.com/glanderness/BeefTV/releases/latest)，按[首次打开说明](QUICKSTART.md#下载与首次打开)进入本地工作区，无需注册。
-2. 在「模型配置」中连接 BeefTV 官方账号，或添加自己的模型渠道。
+2. 在「设置 → 模型与渠道」（`⌘,` / `Ctrl+,`）中连接 BeefTV 官方账号，或添加自己的模型渠道。
 3. 新建画布，添加参考素材，向创作助手描述目标；也可从节点开始自由创作。
 
 模型配置与源码构建见 [快速开始](QUICKSTART.md)，打包要求见[桌面发布文档](docs/desktop-release.md)。

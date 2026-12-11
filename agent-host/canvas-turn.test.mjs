@@ -45,6 +45,42 @@ describe("本轮画布变更", () => {
         expect(turnChange(turn)).toEqual({ revisionBefore: 7, revisionAfter: 8,
             createdNodeIds: [], updatedNodeIds: ["img-1", "img-2"], createdEdgeIds: [], operationIds: ["batch-configure-op"] });
     });
+    test("宫格拆图把新建单格图片节点计入 createdNodeIds", () => {
+        const turn = resetTurnAccumulator(newTurnAccumulator(), 4);
+        collectTurnEffects(turn, "canvas.image.split_grid", {
+            canvasId: "c1",
+            revision: 5,
+            cells: [{ index: 1, nodeId: "node-grid-a" }, { index: 2, nodeId: "node-grid-b" }],
+        }, "split-op");
+        expect(turnChange(turn)).toEqual({
+            revisionBefore: 4,
+            revisionAfter: 5,
+            createdNodeIds: ["node-grid-a", "node-grid-b"],
+            updatedNodeIds: [],
+            createdEdgeIds: [],
+            operationIds: ["split-op"],
+        });
+    });
+
+    test("视频自动拆镜把子视频、关键帧与分镜表节点计入 createdNodeIds", () => {
+        const turn = resetTurnAccumulator(newTurnAccumulator(), 5);
+        collectTurnEffects(turn, "canvas.video.split_shots", {
+            canvasId: "c1",
+            revision: 6,
+            storyboardNodeId: "node-script-1",
+            createdNodeIds: ["node-shot-1", "node-kf-1", "node-script-1"],
+            shots: [{ shotNumber: 1, videoNodeId: "node-shot-1", keyframeNodeId: "node-kf-1" }],
+        }, "split-shots-op");
+        expect(turnChange(turn)).toEqual({
+            revisionBefore: 5,
+            revisionAfter: 6,
+            createdNodeIds: ["node-shot-1", "node-kf-1", "node-script-1"],
+            updatedNodeIds: [],
+            createdEdgeIds: [],
+            operationIds: ["split-shots-op"],
+        });
+    });
+
     test("从成功的工具结果累计新建节点、改动节点与新建连线", () => {
         const turn = resetTurnAccumulator(newTurnAccumulator(), 7);
 

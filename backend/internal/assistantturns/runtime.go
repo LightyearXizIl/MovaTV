@@ -12,6 +12,7 @@ type RuntimeState struct {
 	PermissionMode      string `json:"permissionMode"`
 	TurnID              string `json:"turnId"`
 	CanvasID            string `json:"canvasId"`
+	DurableSessionID    string `json:"durableSessionId,omitempty"`
 	Open                bool   `json:"open"`
 	Revision            int64  `json:"revision"`
 	ContinuationRevoked bool   `json:"continuationRevoked,omitempty"`
@@ -26,7 +27,7 @@ func (s *Service) RuntimeState(userID, turnID string) (*RuntimeState, error) {
 		return nil, errNotFound()
 	}
 	revoked := false
-	if err := s.continuationTurnAllowed(s.store.DB(), turnID); err != nil {
+	if err := s.continuationTurnAllowed(s.readDB(), turnID); err != nil {
 		var typed *Error
 		if errors.As(err, &typed) && (typed.Reason == "continuation_cancelled" || typed.Reason == "continuation_scope_changed") {
 			revoked = true
@@ -42,7 +43,7 @@ func (s *Service) RuntimeState(userID, turnID string) (*RuntimeState, error) {
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return nil, err
 	}
-	return &RuntimeState{TurnID: rec.TurnID, CanvasID: rec.CanvasID, PermissionMode: Mode(rec.PermissionMode),
+	return &RuntimeState{TurnID: rec.TurnID, CanvasID: rec.CanvasID, DurableSessionID: rec.DurableSessionID, PermissionMode: Mode(rec.PermissionMode),
 		Open:                !revoked && !rec.Undone && rec.effectiveState() == StateOpen,
 		ContinuationRevoked: revoked,
 		Revision:            DocumentRevision(doc)}, nil

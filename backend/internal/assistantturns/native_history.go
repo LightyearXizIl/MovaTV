@@ -14,6 +14,11 @@ func (s *Service) BindDurableSession(userID, turnID, sessionID string, historica
 	if !regexp.MustCompile(`^durable:[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$`).MatchString(sessionID) {
 		return errNotFound()
 	}
+	// Fast read-only check avoids acquiring a SQLite write transaction on repeated
+	// idempotent bind checks during multi-tool turns.
+	if existing, err := s.load(nil, turnID); err == nil && existing.UserID == userID && existing.DurableSessionID == sessionID {
+		return nil
+	}
 	return s.store.DB().Transaction(func(tx *gorm.DB) error {
 		var row model.AssistantTurn
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("turn_id = ? AND user_id = ?", turnID, userID).First(&row).Error; err != nil {
@@ -48,7 +53,17 @@ func (s *Service) NativeHistoryScope(userID, currentTurnID, originTurnID, sessio
 	if origin.TurnID != current.TurnID && origin.effectiveState() != StateSettled {
 		return Scope{}, errNotFound()
 	}
-	return Scope{PermissionMode: Mode(origin.PermissionMode), CanvasID: origin.CanvasID, AssetIDs: uniqueSorted(append(append([]string{}, origin.ReferencedAssetIDs...), origin.AssociatedAssetIDs...)), CanvasIDs: origin.ReferencedCanvasIDs}, nil
+	sessionResources, err := s.sessionResourceIDs(origin)
+	if err != nil {
+		return Scope{}, err
+	}
+	return Scope{
+		PermissionMode: Mode(origin.PermissionMode),
+		CanvasID:       origin.CanvasID,
+		AssetIDs:       uniqueSorted(append(append([]string{}, origin.ReferencedAssetIDs...), origin.AssociatedAssetIDs...)),
+		CanvasIDs:      origin.ReferencedCanvasIDs,
+		ResourceIDs:    uniqueSorted(append(append([]string{}, origin.ReferencedResourceIDs...), sessionResources...)),
+	}, nil
 }
 
 // RegisterNativeSource is called only after source linkage/version validation by

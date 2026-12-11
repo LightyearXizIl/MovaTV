@@ -29,11 +29,14 @@ const REBASABLE_WRITES = new Set([
   'canvas.video.extract_frames',
   'canvas.video.separate_audio',
   'canvas.video.add_label',
+  'canvas.video.split_shots',
+  'canvas.image.split_grid',
   'canvas.media.upscale',
   'canvas.video.smart_erase',
   'canvas.script.rows.append',
   'canvas.script.row.update',
   'canvas.script.row.remove',
+  'asset.entity.upsert',
 ]);
 
 // 服务端技能脚本上限是 1800 秒；请求超时另留启动、排队和回传结果的余量。
@@ -154,7 +157,7 @@ export function createOperationBridge({
       ? SKILL_SCRIPT_REQUEST_TIMEOUT_MS
       : apiPath === '/ops/media.transcribe'
         ? 600000
-        : apiPath.startsWith('/ops/canvas.video.') || apiPath.startsWith('/ops/canvas.media.')
+        : apiPath.startsWith('/ops/canvas.video.') || apiPath.startsWith('/ops/canvas.media.') || apiPath.startsWith('/ops/canvas.image.')
           ? 185000
           : apiPath.startsWith('/ops/media.')
             ? 95000

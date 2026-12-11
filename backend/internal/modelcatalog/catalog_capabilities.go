@@ -164,6 +164,13 @@ func NormalizeCatalogVideoCapability(raw json.RawMessage) (map[string]any, bool)
 		}
 		video["taskTypeConstraints"] = enabled
 	}
+	if value, present := object["lastFrameOnly"]; present {
+		enabled, ok := value.(bool)
+		if !ok {
+			return nil, false
+		}
+		video["lastFrameOnly"] = enabled
+	}
 	if value, present := object["middleFrame"]; present {
 		enabled, ok := value.(bool)
 		if !ok {
@@ -216,6 +223,15 @@ func NormalizeCatalogVideoCapability(raw json.RawMessage) (map[string]any, bool)
 			return nil, false
 		}
 		video["webSearch"] = webSearch
+	}
+	if rawPresets, present := object["scenePresets"]; present && rawPresets != nil {
+		presets, ok := normalizeCatalogVideoScenePresets(rawPresets)
+		if !ok {
+			return nil, false
+		}
+		if len(presets) > 0 {
+			video["scenePresets"] = presets
+		}
 	}
 	return video, true
 }

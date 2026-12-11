@@ -100,8 +100,8 @@ func hydrateOwnedUpscaleInput(ctx context.Context, input Input) (Input, *Media, 
 	if err := ValidateUpscaleInput(input); err != nil {
 		return input, nil, 0, err
 	}
-	if !managedConnection(input.Config) && !IsBeefTVVideoConfig(ctx, input.Config) {
-		return input, nil, 0, PreparationUserError{Category: CategoryAuth, Reason: "AI 超分需要连接官方算力账号", Action: "请先在设置中连接官方算力账号后重试"}
+	if !customMediaToolConfigAllowed(ctx, input.Config, input.Mode, "upscale") {
+		return input, nil, 0, PreparationUserError{Category: CategoryAuth, Reason: "AI 超分需要连接官方算力账号或配置支持超分的自定义渠道", Action: "请先在设置中连接官方算力账号，或配置支持 upscale 的自定义渠道后重试"}
 	}
 	runtime, _ := RuntimeFromContext(ctx)
 	if err := HydrateMedia(ctx, runtime.Call.UserID, &input, MediaHydrationPolicy{KeepLocal: true}); err != nil {
@@ -233,7 +233,11 @@ func validateUpscaleImagePreflight(mime string, width, height int, factor, deliv
 		return nil
 	}
 	if int64(width)*int64(height) > 32<<20 {
-		return PreparationUserError{Category: CategoryInvalidParams, Reason: "图片无法读取或超过 3200 万像素", Action: "请压缩图片分辨率后重试"}
+		return PreparationUserError{
+			Category: CategoryInvalidParams,
+			Reason:   fmt.Sprintf("原图尺寸为 %d×%d，超过 3200 万像素上限", width, height),
+			Action:   "请压缩图片分辨率后重试",
+		}
 	}
 	// Estimate common 8-bit PNG/JPEG output; actual bytes remain quota checked.
 	estimatedBytes := int64(width)*int64(height)*factor*factor*4 + 1<<20
@@ -282,8 +286,26 @@ func RunUpscaleTask(ctx context.Context, input Input) (map[string]any, error) {
 	if err := ValidateUpscaleInput(input); err != nil {
 		return nil, RequestPreparationError{Cause: err}
 	}
-	if !managedConnection(input.Config) && !IsBeefTVVideoConfig(ctx, input.Config) {
-		return nil, RequestPreparationError{Cause: PreparationUserError{Category: CategoryAuth, Reason: "AI 超分需要连接官方算力账号", Action: "请先在设置中连接官方算力账号后重试"}}
+	official := !IsCustomMediaToolInput(input) && (managedConnection(input.Config) || IsBeefTVVideoConfig(ctx, input.Config))
+	if !official {
+		if supportsManagedMediaEnvelope(input.Config) {
+			client, unified, err := useManagedMediaEnvelope(ctx, input.Config, "upscale")
+			if err != nil {
+				return nil, err
+			}
+			if unified {
+				return runManagedUpscaleTask(ctx, client, input)
+			}
+			return nil, RequestPreparationError{Cause: PreparationUserError{
+				Category: CategoryInvalidParams,
+				Reason:   "当前自定义媒体服务未声明 upscale 统一媒体协议支持",
+				Action:   "请检查自定义渠道的 /v1/models 能力声明或切换其他超分模型后重试",
+			}}
+		}
+		if hasProtocolPluginOperation(ctx, input.Config.InterfaceType, input.Mode, "upscale") {
+			return runProtocolPluginUpscaleTask(ctx, input)
+		}
+		return nil, RequestPreparationError{Cause: PreparationUserError{Category: CategoryAuth, Reason: "AI 超分需要连接官方算力账号或配置支持超分的自定义渠道", Action: "请先在设置中连接官方算力账号，或配置支持 upscale 的自定义渠道后重试"}}
 	}
 	client, unified, err := useManagedMediaEnvelope(ctx, input.Config, "upscale")
 	if err != nil {
@@ -437,7 +459,12 @@ func QueryUpscaleResult(ctx context.Context, input Input, id string) (map[string
 	case "queued", "in_progress", "cancelling", "unknown":
 		return nil, status, nil
 	case "failed", "cancelled":
-		return nil, status, errors.New("超分任务未完成，请查看任务详情")
+		category := "async_failed"
+		if status == "cancelled" {
+			category = "cancelled"
+		}
+		const msg = "超分任务未完成，请查看任务详情"
+		return nil, status, &beeftv.MediaTaskError{Code: "media_generation_failed", Category: category, TaskID: id, Message: msg, UserMessage: msg}
 	case "completed":
 	default:
 		return nil, status, StatePendingError{TaskID: id, Cause: fmt.Errorf("unknown upscale status")}

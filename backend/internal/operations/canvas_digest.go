@@ -128,6 +128,9 @@ func opCanvasDigest(ctx *Context, raw json.RawMessage) (any, error) {
 		if webSearch := digestString(meta, "videoWebSearch"); webSearch != "" {
 			entry["videoWebSearch"] = webSearch
 		}
+		if scenePreset := digestString(meta, "videoScenePreset"); scenePreset != "" && scenePreset != "none" {
+			entry["videoScenePreset"] = scenePreset
+		}
 		if storageKey := digestString(meta, "storageKey"); storageKey != "" {
 			entry["hasMedia"] = true
 			if strings.HasPrefix(storageKey, "resource:") {
@@ -152,6 +155,25 @@ func opCanvasDigest(ctx *Context, raw json.RawMessage) (any, error) {
 		}
 		if assetID := digestString(meta, "assetId"); assetID != "" {
 			entry["assetId"] = assetID
+		}
+		if digestString(meta, "workflowKind") == "character" {
+			if cid := digestString(meta, "characterAssetId"); cid != "" {
+				entry["characterAssetId"] = cid
+			}
+			if cat := digestString(meta, "entityCategory"); cat != "" {
+				entry["entityCategory"] = cat
+			}
+			if ver, ok := digestInt64(meta, "entityVersion"); ok && ver > 0 {
+				entry["entityVersion"] = ver
+			} else if ver := parseVersionFromLabel(digestString(meta, "characterVersionId")); ver > 0 {
+				entry["entityVersion"] = ver
+			}
+			if locked, ok := meta["entityLocked"].(bool); ok && locked {
+				entry["entityLocked"] = true
+			}
+			if exclusive, ok := meta["entityProjectExclusive"].(bool); ok && exclusive {
+				entry["entityProjectExclusive"] = true
+			}
 		}
 		if taskID := digestString(meta, "taskId"); taskID != "" {
 			entry["taskId"] = taskID
@@ -198,6 +220,9 @@ func opCanvasDigest(ctx *Context, raw json.RawMessage) (any, error) {
 	}
 	if timeline, ok := doc["timeline"].(map[string]any); ok && len(timeline) > 0 {
 		result["timeline"] = summarizeDigestTimeline(timeline)
+	}
+	if stale := detectCanvasStaleEntityShots(doc, ctx.Domain, ctx.UserID); len(stale) > 0 {
+		result["staleEntityShots"] = stale
 	}
 	return result, nil
 }

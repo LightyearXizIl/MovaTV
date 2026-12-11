@@ -22,6 +22,8 @@ describe('master-director-infra craft contract', () => {
     for (const token of [
       '## 0. 导演调度器',
       'directorGuidance',
+      'productionPolicy',
+      'promptWarnings',
       'beeftv-director-styles',
       'ai-drama-reference-art',
       'beeftv-h3-prompt',
@@ -79,7 +81,9 @@ describe('master-director-infra craft contract', () => {
 
     expect(vid?.directorGuidance?.sampleResolution).toBe('480p');
     expect(vid?.directorGuidance?.recommendedSkillId).toBe('seedance-clip-writer');
-    expect(['low', 'medium', 'high']).toContain(vid?.directorGuidance?.costTier);
+    expect(vid?.directorGuidance?.role).toBe('primary');
+    expect(vid?.directorGuidance?.cautions?.length).toBeGreaterThanOrEqual(1);
+    expect(['budget', 'low', 'medium', 'high']).toContain(vid?.directorGuidance?.costTier);
 
     expect(aud?.directorGuidance?.costTier).toBe('low');
     expect(aud?.directorGuidance?.bestFor?.length).toBeGreaterThanOrEqual(1);
@@ -87,7 +91,17 @@ describe('master-director-infra craft contract', () => {
 
   test('all recommendedSkillId references emitted by directorGuidance resolve to real default-added seed skills', () => {
     const seedIds = new Set(SEED_SKILLS.filter((item) => item.default_added).map((item) => item.skill_id));
-    for (const requiredId of ['ai-drama-reference-art', 'beeftv-h3-prompt', 'seedance-clip-writer', 'beeftv-director-styles', 'beeftv-climax-first']) {
+    for (const requiredId of [
+      'ai-drama-reference-art',
+      'beeftv-h3-prompt',
+      'beeftv-seed-audio-prompt',
+      'beeftv-seedream-prompt',
+      'beeftv-wan3-prompt',
+      'beeftv-kling3-prompt',
+      'seedance-clip-writer',
+      'beeftv-director-styles',
+      'beeftv-climax-first',
+    ]) {
       expect(seedIds.has(requiredId)).toBe(true);
     }
   });

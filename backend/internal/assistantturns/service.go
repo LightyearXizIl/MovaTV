@@ -207,15 +207,26 @@ func (s *Service) ScopeForHost(userID, turnID string) (Scope, bool, error) {
 	if rec.UserID != userID || rec.Undone || rec.effectiveState() != StateOpen {
 		return Scope{}, false, nil
 	}
-	if err := s.continuationTurnAllowed(s.store.DB(), turnID); err != nil {
+	readDB := s.readDB()
+	if err := s.continuationTurnAllowed(readDB, turnID); err != nil {
 		return Scope{}, false, err
 	}
 	taskIDs := append([]string{}, rec.AssociatedTaskIDs...)
+	receiptAssetIDs := []string{}
 	receipts, err := s.store.SucceededByTurn(nil, rec.UserID, rec.TurnID)
 	if err != nil {
 		return Scope{}, false, err
 	}
 	for _, receipt := range receipts {
+		if receipt.Op == "asset.entity.upsert" {
+			var result struct {
+				AssetID string `json:"assetId"`
+			}
+			if json.Unmarshal([]byte(receipt.ResultJSON), &result) == nil && strings.TrimSpace(result.AssetID) != "" {
+				receiptAssetIDs = append(receiptAssetIDs, strings.TrimSpace(result.AssetID))
+			}
+			continue
+		}
 		if receipt.Op != "canvas.timeline.render" &&
 			receipt.Op != "canvas.generation.submit" &&
 			receipt.Op != "canvas.generation.regenerate" &&
@@ -247,7 +258,7 @@ func (s *Service) ScopeForHost(userID, turnID string) (Scope, bool, error) {
 	activePins := []skills.Pin{}
 	if rec.DurableSessionID != "" {
 		var contextRow model.AssistantSkillContext
-		queryErr := s.store.DB().Where(&model.AssistantSkillContext{UserID: userID, CanvasID: rec.CanvasID, DurableSessionID: rec.DurableSessionID}).First(&contextRow).Error
+		queryErr := readDB.Where(&model.AssistantSkillContext{UserID: userID, CanvasID: rec.CanvasID, DurableSessionID: rec.DurableSessionID}).First(&contextRow).Error
 		if queryErr == nil {
 			current, decodeErr := contextProjection(contextRow)
 			if decodeErr != nil {
@@ -265,14 +276,14 @@ func (s *Service) ScopeForHost(userID, turnID string) (Scope, bool, error) {
 	if err != nil {
 		return Scope{}, false, err
 	}
-	sessionExternals, err := loadSessionExternalAssets(s.store.DB(), rec)
+	sessionExternals, err := loadSessionExternalAssets(readDB, rec)
 	if err != nil {
 		return Scope{}, false, err
 	}
 	return Scope{
 		PermissionMode:   Mode(rec.PermissionMode),
 		CanvasID:         rec.CanvasID,
-		AssetIDs:         uniqueSorted(append(append([]string{}, rec.ReferencedAssetIDs...), rec.AssociatedAssetIDs...)),
+		AssetIDs:         uniqueSorted(append(append(append([]string{}, rec.ReferencedAssetIDs...), rec.AssociatedAssetIDs...), receiptAssetIDs...)),
 		CanvasIDs:        uniqueSorted(rec.ReferencedCanvasIDs),
 		ResourceIDs:      uniqueSorted(append(append([]string{}, rec.ReferencedResourceIDs...), sessionResources...)),
 		ExternalAssets:   NormalizeExternalAssetRefs(append(sessionExternals, rec.ExternalAssets...)),
@@ -283,15 +294,17 @@ func (s *Service) ScopeForHost(userID, turnID string) (Scope, bool, error) {
 	}, true, nil
 }
 
-// sessionResourceIDs returns file resource IDs attached in earlier rounds of the
-// same Durable conversation and owner so follow-up turns can paginate reading them.
+// sessionResourceIDs returns resource IDs attached in earlier rounds of the
+// same Durable conversation, owner, and canvas so follow-up turns can read them
+// without crossing project boundaries.
 func (s *Service) sessionResourceIDs(rec Record) ([]string, error) {
-	if strings.TrimSpace(rec.DurableSessionID) == "" || s.store.DB() == nil {
+	readDB := s.readDB()
+	if strings.TrimSpace(rec.DurableSessionID) == "" || readDB == nil {
 		return nil, nil
 	}
 	var rows []model.AssistantTurn
-	if err := s.store.DB().Select("turn_id", "referenced_resource_ids").
-		Where("user_id = ? AND durable_session_id = ? AND turn_id <> ? AND referenced_resource_ids <> ''", rec.UserID, rec.DurableSessionID, rec.TurnID).
+	if err := readDB.Select("turn_id", "referenced_resource_ids").
+		Where("user_id = ? AND canvas_id = ? AND durable_session_id = ? AND turn_id <> ? AND referenced_resource_ids <> ''", rec.UserID, rec.CanvasID, rec.DurableSessionID, rec.TurnID).
 		Find(&rows).Error; err != nil {
 		return nil, err
 	}
@@ -310,11 +323,12 @@ func (s *Service) sessionResourceIDs(rec Record) ([]string, error) {
 // Durable conversation and owner. Undone rounds still count: their skill text
 // remains in the conversation transcript.
 func (s *Service) sessionSkillPins(rec Record) ([]skills.Pin, error) {
-	if strings.TrimSpace(rec.DurableSessionID) == "" || s.store.DB() == nil {
+	readDB := s.readDB()
+	if strings.TrimSpace(rec.DurableSessionID) == "" || readDB == nil {
 		return nil, nil
 	}
 	var rows []model.AssistantTurn
-	if err := s.store.DB().Select("turn_id", "skill_pins_json").
+	if err := readDB.Select("turn_id", "skill_pins_json").
 		Where("user_id = ? AND durable_session_id = ? AND turn_id <> ? AND skill_pins_json <> ''", rec.UserID, rec.DurableSessionID, rec.TurnID).
 		Find(&rows).Error; err != nil {
 		return nil, err

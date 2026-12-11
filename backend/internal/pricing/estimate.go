@@ -9,16 +9,19 @@ import (
 
 // Target is one planned generation in the shape BeefTV will submit it.
 type Target struct {
+	Model           string // optional normalized model key for model-specific output rules
 	Kind            string // image, video or audio
 	Size            string // image size as sent; empty uses the catalog default
 	Quality         string // image quality as sent; empty or auto uses the catalog default
+	OutputFormat    string // image output format (e.g. png, jpeg, svg)
 	Layers          bool   // Seedream layer decomposition
 	Count           int
 	ReferenceImages int
 	ReferenceVideos int
 	Resolution      string
-	Seconds         float64 // duration of one video output
+	Seconds         float64 // duration of one media output
 	Characters      int     // speech text length
+	MultiTrack      bool    // multi-stem separation billed across total separated track duration
 }
 
 // Estimate is either a known amount in CNY or the reason it is unknown. Basis
@@ -65,6 +68,9 @@ func Quote(table *Table, target Target) Estimate {
 		reserve := round(table.Invoice.Reservation * float64(count))
 		return reserved(reserve, fmt.Sprintf("先扣 %s，账单核对后按实际结算", total(reserve)))
 	}
+	if table.Unit == "minute" && table.PerRequest != nil && *table.PerRequest > 0 {
+		return quotePerMinute(table, target, count)
+	}
 	switch target.Kind {
 	case "image":
 		return quoteImage(table, target, count)
@@ -105,11 +111,13 @@ func Summarize(items []Estimate) Summary {
 
 func quoteImage(table *Table, target Target, count int) Estimate {
 	if image := table.Image; image != nil {
-		// BeefTV 官方算力 publishes Seedream rows with standard/layers qualities. Those
-		// rows tier by pixel area; 5.0 includes the first reference image while 5.5 bills
-		// from the first reference image via free_reference_images = 0.
-		seedream := image.Output["standard"] != nil
-		tier := imageTier(image, target.Size, seedream)
+		seedream := isSeedreamImageTable(image)
+		quality := imageQuality(image, target.Quality)
+		tierQuality := quality
+		if target.Layers {
+			tierQuality = "layers"
+		}
+		tier := imageTier(image, tierQuality, target.Size, target.Quality, seedream)
 		freeRefs := 0
 		if image.FreeReferenceImages != nil {
 			freeRefs = *image.FreeReferenceImages
@@ -131,16 +139,26 @@ func quoteImage(table *Table, target Target, count int) Estimate {
 			}
 			return Unknown("图层拆分暂无价格")
 		}
-		quality := imageQuality(image, target.Quality)
 		price, ok := image.Output[quality][tier]
 		if !ok {
 			return Unknown(strings.TrimSpace(tier+" "+qualityLabel(quality)) + " 暂无价格")
 		}
-		basis := fmt.Sprintf("%s %s/张 × %d 张", strings.TrimSpace(tier+" "+qualityLabel(quality)), yuan(price), count)
+		outputCount := count
+		isNanoBanana3SVG := strings.EqualFold(strings.TrimSpace(target.Model), "nano-banana-3") && strings.EqualFold(strings.TrimSpace(target.OutputFormat), "svg")
+		if isNanoBanana3SVG {
+			if count > math.MaxInt/2 {
+				return Unknown("参数超出范围，暂无价格")
+			}
+			outputCount = count * 2
+		}
+		basis := fmt.Sprintf("%s %s/张 × %d 张", strings.TrimSpace(tier+" "+qualityLabel(quality)), yuan(price), outputCount)
+		if isNanoBanana3SVG {
+			basis += "（分层 SVG 含预览图）"
+		}
 		if refs > 0 && refPrice > 0 {
 			basis += fmt.Sprintf(" + 参考图 %d 张 × %s", refs, yuan(refPrice))
 		}
-		return known(price*float64(count)+refPrice*float64(refs), false, basis)
+		return known(price*float64(outputCount)+refPrice*float64(refs), false, basis)
 	}
 	if table.PerRequest != nil && *table.PerRequest > 0 {
 		return known(*table.PerRequest*float64(count), false, fmt.Sprintf("%s/张 × %d 张", yuan(*table.PerRequest), count))
@@ -196,10 +214,16 @@ func quoteVideo(table *Table, target Target, count int) Estimate {
 
 func quoteAudio(table *Table, target Target, count int) Estimate {
 	if table.Mode == "tokens" && table.InputPerMillion != nil && *table.InputPerMillion > 0 {
+		per := *table.InputPerMillion
+		if table.Unit == "audio_tokens" {
+			return variableUnknown(
+				fmt.Sprintf("%s/百万 Token", yuan(per)),
+				fmt.Sprintf("按实际音频 Token 结算（%s/百万 Token）", yuan(per)),
+			)
+		}
 		if target.Characters <= 0 {
 			return Unknown("台词为空，暂无价格")
 		}
-		per := *table.InputPerMillion
 		basis := withCount(fmt.Sprintf("%d 字 × %s/百万字", target.Characters, yuan(per)), count)
 		return known(per/1e6*float64(target.Characters)*float64(count), true, basis)
 	}
@@ -207,6 +231,35 @@ func quoteAudio(table *Table, target Target, count int) Estimate {
 		return known(*table.PerRequest*float64(count), false, fmt.Sprintf("%s/次 × %d 次", yuan(*table.PerRequest), count))
 	}
 	return Unknown("暂无价格")
+}
+
+func quotePerMinute(table *Table, target Target, count int) Estimate {
+	rate := *table.PerRequest
+	if !finite(target.Seconds) || target.Seconds < 0 {
+		return Unknown("参数超出范围，暂无价格")
+	}
+	if target.MultiTrack {
+		label := fmt.Sprintf("%s/分钟", total(rate))
+		if target.Seconds > 0 {
+			perTrack := round(rate * (target.Seconds / 60.0))
+			if !finite(perTrack) {
+				return Unknown("参数超出范围，暂无价格")
+			}
+			reason := fmt.Sprintf("按实际输出全部分轨总时长结算（%s/分钟；当前素材 %s 秒，每条音轨约 %s）", yuan(rate), number(round(target.Seconds)), total(perTrack))
+			return variableUnknown(label, reason)
+		}
+		return variableUnknown(label, fmt.Sprintf("按实际输出全部分轨总时长结算（%s/分钟）", yuan(rate)))
+	}
+	if target.Seconds > 0 {
+		amount := rate * (target.Seconds / 60.0) * float64(count)
+		if !finite(amount) {
+			return Unknown("参数超出范围，暂无价格")
+		}
+		basis := withCount(fmt.Sprintf("%s/分钟 × %s 秒，按实际输出时长结算", yuan(rate), number(round(target.Seconds))), count)
+		return known(amount, true, basis)
+	}
+	label := fmt.Sprintf("%s/分钟", total(rate))
+	return variableUnknown(label, fmt.Sprintf("按实际输出时长结算（%s/分钟）", yuan(rate)))
 }
 
 func imageQuality(image *ImageTable, quality string) string {
@@ -225,10 +278,31 @@ func imageQuality(image *ImageTable, quality string) string {
 	return quality
 }
 
+func isSeedreamImageTable(image *ImageTable) bool {
+	if image == nil {
+		return false
+	}
+	if image.TierMode == "seedream" {
+		return true
+	}
+	if image.TierMode != "" {
+		return false
+	}
+	standard := image.Output["standard"]
+	if standard == nil || standard["4K"] > 0 || standard["8K"] > 0 {
+		return false
+	}
+	return image.Output["layers"] != nil || image.LowTierMaxPixels > 0 || (strings.EqualFold(image.DefaultSize, "2K") && standard["1K"] > 0 && standard["2K"] > 0)
+}
+
 // imageTier mirrors how BeefTV 官方算力 picks the billed tier from the sent size.
-func imageTier(image *ImageTable, size string, seedream bool) string {
+func imageTier(image *ImageTable, selectedQuality, size, rawQuality string, seedream bool) string {
 	size = strings.ToUpper(strings.TrimSpace(strings.ReplaceAll(size, "×", "x")))
+	qualityToken := strings.ToUpper(strings.TrimSpace(rawQuality))
 	if size == "" || size == "AUTO" {
+		if !seedream && (qualityToken == "1K" || qualityToken == "2K" || qualityToken == "4K" || qualityToken == "8K") {
+			return qualityToken
+		}
 		size = strings.ToUpper(image.DefaultSize)
 	}
 	width, height, pixels := imagePixels(size)
@@ -249,9 +323,27 @@ func imageTier(image *ImageTable, size string, seedream bool) string {
 		}
 		return ""
 	}
+	selectedTiers := image.Output[selectedQuality]
 	switch {
-	case size == "1K" || size == "2K" || size == "4K":
+	case size == "1K" || size == "2K" || size == "4K" || size == "8K":
 		return size
+	case strings.Contains(size, ":") && (qualityToken == "1K" || qualityToken == "2K" || qualityToken == "4K" || qualityToken == "8K"):
+		return qualityToken
+	case pixels && selectedTiers["8K"] > 0:
+		// Align pixel-area thresholds with modelcatalog/match.go and web/src/lib/image-resolution-tiers.ts.
+		area := int64(width) * int64(height)
+		switch {
+		case area <= 2_000_000:
+			return "1K"
+		case area <= 4_300_000:
+			return "2K"
+		case area <= 16_777_216:
+			return "4K"
+		case area <= 75_497_472:
+			return "8K"
+		default:
+			return ""
+		}
 	case pixels && min(width, height) <= 1024:
 		return "1K"
 	case pixels && min(width, height) <= 2048:

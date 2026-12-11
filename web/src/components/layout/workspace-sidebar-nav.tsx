@@ -1,10 +1,9 @@
-import { ChevronLeft, ChevronRight, Moon, Plug, Plus, Settings, Sun } from "lucide-react";
-import { LayoutGroup, motion, useReducedMotion } from "motion/react";
+import { ChevronRight, Moon, PanelLeftClose, PanelLeftOpen, Plug, Plus, Settings, Sun } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ComponentType, type CSSProperties } from "react";
 import { Link, useLocation } from "react-router";
 
-import { BrandLogoFrame } from "@/components/brand/brand-logo";
 import { WorkspaceActiveProjects } from "@/components/layout/workspace-active-projects";
+import { WorkspaceBrandLink } from "@/components/layout/workspace-brand-link";
 import { WorkspaceSidebarAccount } from "@/components/layout/workspace-sidebar-account";
 import { WorkspaceSidebarHelp } from "@/components/layout/workspace-sidebar-help";
 import { WorkspaceSidebarUpdate } from "@/components/layout/workspace-sidebar-update";
@@ -12,15 +11,14 @@ import { AnimatedThemeToggler } from "@/components/ui/animated-theme-toggler";
 import { Kbd } from "@/components/ui/base/kbd";
 import { navigationTools, type NavigationToolSlug } from "@/constant/navigation-tools";
 import { useDesktopUpdate } from "@/hooks/use-desktop-update";
-import { aceternityMotion } from "@/lib/aceternity-motion";
 import "@/lib/plugins/builtin";
 import { syncActiveClientPlugins } from "@/lib/plugins/plugin-client-loader";
 import { usePluginSlot } from "@/lib/plugins/slot-registry";
 import { getSettingsShortcutLabel, navigateToSettings } from "@/lib/settings-navigation";
 import { cn } from "@/lib/utils";
 import { preloadWorkspaceRoute } from "@/lib/workspace-route-modules";
+import { isCanvasEditorPath } from "@/lib/workspace-routes";
 import { shouldShowDesktopUpdaterControls } from "@/services/desktop-update";
-import { useAppearanceStore } from "@/stores/use-appearance-store";
 import { useSettingsModalStore } from "@/stores/use-settings-modal-store";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { useUserStore, type FeatureAvailability } from "@/stores/use-user-store";
@@ -57,7 +55,7 @@ function buildNav(features: FeatureAvailability): { groups: WorkspaceNavGroup[] 
     const groups: WorkspaceNavGroup[] = [
         {
             items: [
-                { id: "new", title: "新建创作", icon: Plus, to: "/" },
+                { id: "new", title: "开始创作", icon: Plus, to: "/" },
             ],
         },
         {
@@ -76,33 +74,20 @@ function buildNav(features: FeatureAvailability): { groups: WorkspaceNavGroup[] 
 }
 
 function WorkspaceSwitcher({ collapsed, onNavigate, onExpand, onCollapse }: { collapsed: boolean; onNavigate: () => void; onExpand: () => void; onCollapse: () => void }) {
-    const appearance = useAppearanceStore((state) => state.appearance);
-
-    if (collapsed) {
-        return (
-            <div className="app-workspace-sidebar-rail-header shrink-0">
+    return (
+        <div className={cn("app-workspace-sidebar-brand-row relative shrink-0", collapsed && "app-workspace-sidebar-rail-header")}>
+            <WorkspaceBrandLink className="app-workspace-sidebar-brand-button group" showWordmark={!collapsed} onNavigate={onNavigate} />
+            {collapsed ? (
                 <WorkspaceSidebarTooltip title="展开侧栏">
                     <button type="button" className="app-workspace-sidebar-rail-button" aria-label="展开侧栏菜单" onClick={onExpand}>
-                        <ChevronRight className="size-4" strokeWidth={1.7} />
+                        <PanelLeftOpen className="size-4" strokeWidth={1.7} />
                     </button>
                 </WorkspaceSidebarTooltip>
-            </div>
-        );
-    }
-
-    return (
-        <div className="app-workspace-sidebar-brand-row relative shrink-0">
-            <Link to="/" onClick={onNavigate} className="app-workspace-sidebar-brand-button group" aria-label={`${appearance.brandName}首页`}>
-                <span className="flex min-w-0 items-center gap-2">
-                    <BrandLogoFrame className="app-workspace-brand-mark grid size-7 shrink-0 place-items-center rounded-[var(--r-sm)]" logoClassName="size-5 object-contain" alt="" fallback={<span className="app-workspace-brand-placeholder" aria-hidden>B</span>} />
-                    <span className="flex min-w-0">
-                        <span className="app-workspace-brand-wordmark truncate leading-none font-semibold">{appearance.brandName}</span>
-                    </span>
-                </span>
-            </Link>
-            <button type="button" className="app-workspace-sidebar-collapse-button" aria-label="收起侧栏" title="收起侧栏" onClick={onCollapse}>
-                <ChevronLeft className="size-4" strokeWidth={1.7} />
-            </button>
+            ) : (
+                <button type="button" className="app-workspace-sidebar-collapse-button" aria-label="收起侧栏" title="收起侧栏" onClick={onCollapse}>
+                    <PanelLeftClose className="size-4" strokeWidth={1.7} />
+                </button>
+            )}
         </div>
     );
 }
@@ -125,7 +110,6 @@ function NavItem({
     const isActive = activeId === item.id;
     const hasChildren = Boolean(item.children?.length);
     const [isOpen, setIsOpen] = useState(false);
-    const reducedMotion = useReducedMotion();
 
     useEffect(() => {
         if (isActive && hasChildren) setIsOpen(true);
@@ -158,19 +142,10 @@ function NavItem({
     );
 
     const rowClassName = cn(
-        "app-workspace-nav-link group relative isolate flex w-full items-center justify-between gap-2 rounded-[var(--r-md)] text-[var(--fs-body)] transition-[color,background-color] duration-150 select-none",
+        "app-workspace-nav-link group relative flex w-full items-center justify-between gap-2 rounded-[var(--r-md)] text-[var(--fs-body)] select-none",
         collapsed && "is-collapsed",
         item.disabled ? "is-disabled text-foreground/30" : isActive ? "is-active" : "text-foreground/62 hover:bg-surface-hover hover:text-foreground",
     );
-    const activePill = isActive ? (
-        <motion.span
-            layoutId="workspace-nav-active-pill"
-            className="app-workspace-nav-active-pill"
-            aria-hidden
-            transition={reducedMotion ? { duration: 0 } : aceternityMotion.spring.dock}
-        />
-    ) : null;
-
     const handleClick = () => {
         if (item.action === "search") {
             onOpenSearch();
@@ -199,7 +174,6 @@ function NavItem({
             onPointerDown={() => preloadWorkspaceRoute(linkTo)}
             onPointerEnter={() => preloadWorkspaceRoute(linkTo)}
         >
-            {activePill}
             {rowContent}
         </Link>
     ) : item.disabled ? (
@@ -208,7 +182,6 @@ function NavItem({
         </span>
     ) : (
         <button type="button" className={rowClassName} data-nav-id={item.id} style={rowStyle} aria-label={collapsed ? item.title : undefined} onClick={handleClick} aria-expanded={hasChildren ? isOpen : undefined}>
-            {activePill}
             {rowContent}
         </button>
     );
@@ -283,10 +256,10 @@ export function WorkspaceSidebarNav({ collapsed, onNavigate, onOpenSearch, onExp
         ];
     }, [baseGroups, pluginSidebarEntries]);
 
-    const rawSlug = pathname.split("/").filter(Boolean)[0] || "create";
-    const slug = rawSlug === "project" || rawSlug === "projects" ? "canvas" : rawSlug === "launch" || rawSlug === "home" ? "create" : rawSlug;
+    const rawSlug = pathname.split("/").filter(Boolean)[0] || "new";
+    const slug = rawSlug === "project" || rawSlug === "projects" ? "canvas" : ["launch", "home", "create"].includes(rawSlug) ? "new" : rawSlug;
     const matchedPluginNav = pluginSidebarEntries.find((entry) => pathname === entry.payload.path || pathname.startsWith(`${entry.payload.path}/`));
-    const activeId = matchedPluginNav ? matchedPluginNav.payload.id : slug;
+    const activeId = matchedPluginNav ? matchedPluginNav.payload.id : isCanvasEditorPath(pathname) ? "" : slug;
     const settingsActive = settingsOpen || slug === "settings" || slug === "agents";
 
     const scrollRef = useRef<HTMLDivElement>(null);
@@ -337,23 +310,21 @@ export function WorkspaceSidebarNav({ collapsed, onNavigate, onOpenSearch, onExp
         <div className={cn("app-workspace-sidebar-nav flex h-full shrink-0 flex-col", collapsed && "is-collapsed")}>
             <WorkspaceSwitcher collapsed={collapsed} onNavigate={onNavigate} onExpand={onExpand} onCollapse={onCollapse} />
 
-            <LayoutGroup id="workspace-sidebar-nav">
-                <div
-                    ref={scrollRef}
-                    onScroll={handleScroll}
-                    className={cn(
-                        "app-workspace-sidebar-scroll-area flex min-h-0 flex-1 flex-col overflow-y-auto",
-                        collapsed && "is-collapsed",
-                        scrollState.hasTopFade && "has-top-fade",
-                        scrollState.hasBottomFade && "has-bottom-fade",
-                    )}
-                >
-                    {groups.map((group, index) => (
-                        <NavGroup key={index} group={group} activeId={activeId} onNavigate={onNavigate} onOpenSearch={onOpenSearch} collapsed={collapsed} />
-                    ))}
-                    <WorkspaceActiveProjects collapsed={collapsed} onNavigate={onNavigate} />
-                </div>
-            </LayoutGroup>
+            <div
+                ref={scrollRef}
+                onScroll={handleScroll}
+                className={cn(
+                    "app-workspace-sidebar-scroll-area flex min-h-0 flex-1 flex-col overflow-y-auto",
+                    collapsed && "is-collapsed",
+                    scrollState.hasTopFade && "has-top-fade",
+                    scrollState.hasBottomFade && "has-bottom-fade",
+                )}
+            >
+                {groups.map((group, index) => (
+                    <NavGroup key={index} group={group} activeId={activeId} onNavigate={onNavigate} onOpenSearch={onOpenSearch} collapsed={collapsed} />
+                ))}
+                <WorkspaceActiveProjects collapsed={collapsed} onNavigate={onNavigate} />
+            </div>
 
             <div className="app-workspace-sidebar-footer shrink-0">
                 <div className="app-workspace-sidebar-settings-row">

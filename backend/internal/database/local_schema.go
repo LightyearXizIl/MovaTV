@@ -15,7 +15,7 @@ import (
 	"gorm.io/gorm"
 )
 
-const CurrentSchemaVersion int64 = 35
+const CurrentSchemaVersion int64 = 38
 
 type localSchemaMigration struct {
 	Version   int64 `gorm:"primaryKey;autoIncrement:false"`
@@ -58,6 +58,7 @@ func LocalModels() []any {
 		&model.Shot{}, &model.ShotRevision{}, &model.ShotArtifact{}, &model.ShotAssetReference{},
 		&model.WorkflowTemplateVersion{}, &model.WorkflowInstance{}, &model.WorkflowStepInstance{}, &model.WorkflowStepTask{}, &model.ProductionTaskLink{},
 		&model.CanvasProject{}, &model.CanvasSnapshot{}, &model.CanvasSnapshotResource{}, &model.AgentOpRecord{},
+		&model.CloudSyncCanvasState{}, &model.CloudSyncBlobCache{},
 		&model.AssistantTurn{}, &model.MCPCall{}, &model.TaskEffect{},
 		&model.AssistantProductionMandate{}, &model.AssistantMandateReservation{},
 		&model.AssistantContinuation{},
@@ -211,6 +212,9 @@ func canonicalLocalMigrations() []localMigration {
 		{version: 33, name: "assistant-production-mandates", apply: migrateAssistantProductionMandates},
 		{version: 34, name: "assistant-referenced-external-assets", apply: migrateAssistantReferencedExternalAssets},
 		{version: 35, name: "local-folder-mounts", apply: migrateLocalMounts},
+		{version: 36, name: "asset-folder-hierarchy", apply: migrateAssetFolderHierarchy},
+		{version: 37, name: "canvas-project-archive", apply: migrateCanvasProjectArchive},
+		{version: 38, name: "cloud-sync-state", apply: migrateCloudSync},
 	}
 }
 
@@ -707,6 +711,21 @@ func requireReconciledSchema(db *gorm.DB) error {
 	}
 	if version >= 35 {
 		if err := requireLocalMounts(db); err != nil {
+			return err
+		}
+	}
+	if version >= 36 {
+		if err := requireAssetFolderHierarchy(db); err != nil {
+			return err
+		}
+	}
+	if version >= 37 {
+		if err := requireCanvasProjectArchive(db); err != nil {
+			return err
+		}
+	}
+	if version >= 38 {
+		if err := requireCloudSync(db); err != nil {
 			return err
 		}
 	}

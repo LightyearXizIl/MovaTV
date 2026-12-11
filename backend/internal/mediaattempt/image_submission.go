@@ -189,9 +189,9 @@ func (s *Service) ShouldDeferImageRecovery(task model.Task, taskErr error, provi
 	}
 	row, err := s.repo.ImageSubmission(attempt.ID, task.ID, task.UserID)
 	if err == nil && s.isManagedImageSubmission(task, attempt, row) {
-		// 连续 404 说明原编号在服务端查不到，退回 failed(submission_unknown) 交由后台低频复查
-		// 与用户「继续取回」按原编号安全补交，不再留在 running 里高频重进 Wait。
-		return !beeftv.IsMediaTaskNotFound(taskErr)
+		// 连续 404 或凭据失效（401/403）时退回 failed(submission_unknown)，交由后台低频复查
+		// 或用户重连后「继续取回」，不再留在 running 里高频重进 Wait。
+		return !beeftv.IsMediaTaskNotFound(taskErr) && !beeftv.IsMediaTaskAuthError(taskErr)
 	}
 	if err != nil || FrozenRequestExpired(row) {
 		return false
@@ -202,8 +202,9 @@ func (s *Service) ShouldDeferImageRecovery(task model.Task, taskErr error, provi
 	return row.SendCount < MaxSends && IsImageRecoveryError(taskErr) && errors.Is(taskErr, context.DeadlineExceeded)
 }
 
-// ImageTaskEnded 表示没有可继续取回的结果：BeefTV 已给出终态失败、请求在发出前就失败，
-// 或提交被明确拒绝（4xx，超时、冲突和限流除外）。这些任务直接按失败结束，不进入恢复轮询。
+// ImageTaskEnded 表示没有可继续取回的结果：BeefTV 已给出终态失败、请求在发出前就失败、
+// 提交被明确拒绝（4xx，超时、冲突和普通限流除外），或排队等待账号并发上限超时仍被前置拒收。
+// 这些任务直接按失败结束，不进入恢复轮询。
 func ImageTaskEnded(err error) bool {
 	return imageTaskEnded(err)
 }
@@ -215,7 +216,7 @@ func imageTaskEnded(err error) bool {
 	if errors.As(err, &media) {
 		return !media.Pending()
 	}
-	return errors.As(err, &preparation) || errors.As(err, &notSent) || beeftv.IsDefiniteMediaRejection(err)
+	return errors.As(err, &preparation) || errors.As(err, &notSent) || beeftv.IsDefiniteMediaRejection(err) || beeftv.IsUserConcurrencyLimitError(err)
 }
 
 func (s *Service) DeferImageRecovery(task model.Task) error {
@@ -267,8 +268,8 @@ func PrepareImageSubmission(s *Service, req *http.Request) (*model.ImageSubmissi
 	attemptID, _ := req.Context().Value(AttemptContext{}).(string)
 	call, _ := generation.CallMetaFromContext(req.Context())
 	canvasImage := (taskOK && task.Type == "canvas_image") || strings.HasPrefix(strings.TrimSpace(call.TaskType), "canvas_image")
-	managed := isManagedMediaRequest(req) && taskOK && ManagedTaskConnection(task)
-	if !canvasImage && !managed {
+	unifiedMedia := isManagedMediaRequest(req) && taskOK && s.usesManagedMediaProtocolTask(task)
+	if !canvasImage && !unifiedMedia {
 		return nil, false, nil
 	}
 	if !taskOK || attemptID == "" {
@@ -557,7 +558,7 @@ func RetrySameImageSubmission(err error) bool {
 
 func (s *Service) RecoverImageSubmission(ctx context.Context, task model.Task) (map[string]interface{}, bool, error) {
 	attemptID, _ := ctx.Value(AttemptContext{}).(string)
-	if attemptID == "" || (task.Type != "canvas_image" && !ManagedTaskConnection(task)) {
+	if attemptID == "" || (task.Type != "canvas_image" && !s.usesManagedMediaProtocolTask(task)) {
 		return nil, false, nil
 	}
 	row, err := s.repo.ImageSubmission(attemptID, task.ID, task.UserID)

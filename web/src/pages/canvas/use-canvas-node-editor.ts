@@ -20,7 +20,7 @@ import { resetGenerationTaskMetadata } from "@/lib/canvas/canvas-project-generat
 import { canvasNodeFailureView } from "@/lib/canvas/canvas-node-failure-view";
 import { ensureCanvasNodeAsset } from "@/services/project-asset-sync";
 import { useAssetStore, type AssetCategory } from "@/stores/use-asset-store";
-import { CanvasNodeType, type CanvasFolderStyle, type CanvasFolderTheme, type CanvasImageHistoryItem, type CanvasNodeData, type CanvasNodeMetadata, type Position } from "@/types/canvas";
+import { CanvasNodeType, type CanvasImageHistoryItem, type CanvasNodeData, type CanvasNodeMetadata, type Position } from "@/types/canvas";
 import { useCanvasOwnerLifetime } from "./canvas-owner-epoch";
 import { createOwnedCanvasUploadGuard, persistOwnedCanvasUploadNode } from "./canvas-upload-ownership";
 import type { CanvasPageUiStoreHook } from "@/stores/canvas/use-canvas-page-ui-store";
@@ -148,22 +148,6 @@ export function useCanvasNodeEditor({
         setNodes((current) => current.map((node) => (node.id === nodeId ? { ...node, title } : node)));
     }, [setNodes]);
 
-    const handleFolderStyleChange = useCallback((nodeId: string, style: CanvasFolderStyle) => {
-        setNodes((current) => current.map((node) => {
-            if (node.id !== nodeId || !isCanvasFolderNode(node)) return node;
-            const folder = node.metadata!.folder!;
-            return { ...node, metadata: { ...node.metadata, folder: { ...folder, style, createdAt: folder.createdAt || new Date().toISOString() } } };
-        }));
-    }, [setNodes]);
-
-    const handleFolderThemeChange = useCallback((nodeId: string, theme: CanvasFolderTheme) => {
-        setNodes((current) => current.map((node) => {
-            if (node.id !== nodeId || !isCanvasFolderNode(node)) return node;
-            const folder = node.metadata!.folder!;
-            return { ...node, metadata: { ...node.metadata, folder: { ...folder, theme, themeCover: undefined, createdAt: folder.createdAt || new Date().toISOString() } } };
-        }));
-    }, [setNodes]);
-
     const toggleNodeFreeResize = useCallback((nodeId: string) => {
         setNodes((current) =>
             current.map((node) => {
@@ -276,6 +260,9 @@ export function useCanvasNodeEditor({
         void persistOwnedEditorNode(updatedNode, patch.assetCategory).then(({ guard, result }) => {
             if (!guard.alive()) return;
             if (result.applied) {
+                if (updatedNode.metadata?.skipAutoAssetLibrary) {
+                    setNodes((current) => current.map((item) => (item.id === nodeId ? { ...item, metadata: { ...item.metadata, skipAutoAssetLibrary: undefined } } : item)));
+                }
                 if (result.confirmed) message.success("资产分类已更新");
                 else message.warning("文件目前只在这台设备上");
                 return;
@@ -300,13 +287,16 @@ export function useCanvasNodeEditor({
         const { guard, result } = await persistOwnedEditorNode(node);
         if (!guard.alive()) return;
         if (result.applied) {
+            if (node.metadata?.skipAutoAssetLibrary) {
+                setNodes((current) => current.map((item) => (item.id === node.id ? { ...item, metadata: { ...item.metadata, skipAutoAssetLibrary: undefined } } : item)));
+            }
             if (!result.confirmed) message.warning("文件目前只在这台设备上");
             else message.success(result.linkedToProject ? "已加入项目资产" : "已加入我的素材");
             return;
         }
         if (result.error === undefined) return;
         message.error(result.error instanceof Error ? result.error.message : "素材保存失败");
-    }, [message, persistOwnedEditorNode]);
+    }, [message, persistOwnedEditorNode, setNodes]);
 
     const handleFontSizeChange = useCallback((nodeId: string, fontSize: number) => {
         setNodes((current) => current.map((node) => (node.id === nodeId ? { ...node, metadata: { ...node.metadata, fontSize } } : node)));
@@ -425,8 +415,6 @@ export function useCanvasNodeEditor({
         folderBrowserNodeId,
         setFolderBrowserNodeId,
         handleConfigNodeChange,
-        handleFolderStyleChange,
-        handleFolderThemeChange,
         handleFontSizeChange,
         handleNodeContentChange,
         handleNodePromptChange,

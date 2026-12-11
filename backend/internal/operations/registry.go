@@ -63,6 +63,11 @@ type Handler func(ctx *Context, params json.RawMessage) (any, error)
 // ReplayProjection 在幂等回放后补上当前投影，不重新执行写入。
 type ReplayProjection func(ctx *Context, params json.RawMessage, stored any) (any, error)
 
+// StorageCompactor strips bulky live-only projections before persisting an
+// operation receipt into agent_op_records.result_json while preserving the full
+// in-memory result for the live caller response.
+type StorageCompactor func(result any) any
+
 // Op 是操作的唯一定义，手工 UI、CLI、MCP 与内置助手都由它派生。
 type Op struct {
 	ID                string
@@ -72,6 +77,7 @@ type Op struct {
 	Scope             Scope
 	Params            json.RawMessage
 	Handler           Handler
+	CompactForStorage StorageCompactor
 	ProjectReplay     ReplayProjection
 	AssistantCanvas   bool
 	AssistantProposal bool
@@ -391,6 +397,23 @@ func (r *Registry) Execute(req Request) (Result, error) {
 				}
 			}
 		}
+		if op.ID == "asset.entity.upsert" {
+			// Updating an existing entity card reads & mutates that asset. Authorize its ID
+			// against AssistantScope before opening the write transaction, matching canvas.node.bind_asset.
+			var entityArgs struct {
+				ID string `json:"id"`
+			}
+			if err := json.Unmarshal(params, &entityArgs); err != nil {
+				return Result{}, InvalidArg("invalid_params", "参数必须是 JSON 对象")
+			}
+			if id := strings.TrimSpace(entityArgs.ID); id != "" {
+				readParams, _ := json.Marshal(map[string]string{"assetId": id})
+				read := assetGetOperation()
+				if err := caller.Scope.Allows(&read, readParams); err != nil {
+					return Result{}, err
+				}
+			}
+		}
 	}
 	if op.ReadOnly {
 		opID = ""
@@ -408,10 +431,11 @@ func (r *Registry) Execute(req Request) (Result, error) {
 	var target struct {
 		CanvasID         string `json:"canvasId"`
 		ExpectedRevision *int64 `json:"expectedRevision"`
+		PlaceOnCanvas    bool   `json:"placeOnCanvas"`
 	}
 	if !op.ReadOnly {
 		_ = json.Unmarshal(params, &target)
-		requiresTurnCanvas := op.Scope == ScopeCanvas && !op.NoTurnCanvas && op.ID != "skill.script.run"
+		requiresTurnCanvas := op.Scope == ScopeCanvas && !op.NoTurnCanvas && op.ID != "skill.script.run" && !(op.ID == "asset.entity.upsert" && !target.PlaceOnCanvas)
 		if strings.TrimSpace(req.TurnID) != "" && requiresTurnCanvas && strings.TrimSpace(target.CanvasID) == "" {
 			return Result{}, InvalidArg("missing_turn_canvas", "助手写入必须指定当前画布")
 		}
@@ -424,6 +448,7 @@ func (r *Registry) Execute(req Request) (Result, error) {
 	var pendingWrite *ExternalCanvasWrite
 	var externalCanvasSummary *CanvasWriteSummary
 	var activeDomain Domain
+	var liveEncoded []byte
 	runReq := RunRequest{
 		UserID:               req.UserID,
 		OpID:                 opID,
@@ -508,7 +533,16 @@ func (r *Registry) Execute(req Request) (Result, error) {
 				}
 			}
 		}
-		encoded, encErr := json.Marshal(value)
+		toStore := value
+		if !op.ReadOnly && op.CompactForStorage != nil {
+			liveBytes, liveErr := json.Marshal(value)
+			if liveErr != nil {
+				return nil, AsError(liveErr)
+			}
+			liveEncoded = liveBytes
+			toStore = op.CompactForStorage(value)
+		}
+		encoded, encErr := json.Marshal(toStore)
 		if encErr != nil {
 			return nil, AsError(encErr)
 		}
@@ -517,9 +551,13 @@ func (r *Registry) Execute(req Request) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
+	resultBytes := outcome.Result
+	if !outcome.Replayed && len(liveEncoded) > 0 {
+		resultBytes = liveEncoded
+	}
 	var decoded any
-	if len(outcome.Result) > 0 {
-		if err := json.Unmarshal(outcome.Result, &decoded); err != nil {
+	if len(resultBytes) > 0 {
+		if err := json.Unmarshal(resultBytes, &decoded); err != nil {
 			return Result{}, AsError(err)
 		}
 	}

@@ -13,6 +13,7 @@ import (
 	localtask "infinite-canvas/backend/internal/task"
 	"log"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -21,8 +22,152 @@ import (
 // asynchronous task, provider retry and recovery after the first write.
 type managedMediaPort struct{ service *Service }
 
+type managedConnectionInfoProvider interface {
+	ManagedConnectionInfo() (pending bool, accountEmail string)
+}
+
+func (p managedMediaPort) RefreshCredential(ctx context.Context, currentBaseURL, currentAPIKey string) (string, string, beeftv.CredentialRefreshStatus) {
+	task, ok := ctx.Value(TaskContext{}).(model.Task)
+	if !ok || p.service == nil {
+		return "", "", beeftv.CredentialRefreshNone
+	}
+	return p.service.resolveLiveManagedCredential(task, currentBaseURL, currentAPIKey)
+}
+
+func (p managedMediaPort) AuthAccountHint(ctx context.Context) (string, string) {
+	task, ok := ctx.Value(TaskContext{}).(model.Task)
+	if !ok || p.service == nil {
+		return "", ""
+	}
+	return p.service.managedAuthAccountHint(task)
+}
+
+func (p managedMediaPort) UploadCache() *beeftv.UploadCache {
+	if p.service == nil {
+		return nil
+	}
+	return p.service.uploadCache
+}
+
+func (s *Service) managedConnectionInfo() (pending bool, accountEmail string) {
+	if s == nil || s.connections == nil {
+		return false, ""
+	}
+	if provider, ok := s.connections.(managedConnectionInfoProvider); ok {
+		return provider.ManagedConnectionInfo()
+	}
+	return false, ""
+}
+
+func (s *Service) managedAuthAccountHint(task model.Task) (string, string) {
+	taskEmail := beeftv.ManagedTaskAccountEmail(task.InputJSON)
+	_, currentEmail := s.managedConnectionInfo()
+	return taskEmail, strings.TrimSpace(currentEmail)
+}
+
+func (s *Service) resolveLiveManagedCredential(task model.Task, currentBaseURL, currentAPIKey string) (string, string, beeftv.CredentialRefreshStatus) {
+	if s == nil || s.connections == nil {
+		return "", "", beeftv.CredentialRefreshNone
+	}
+	taskAccountID := beeftv.ManagedTaskAccountID(task.InputJSON)
+	if taskAccountID == "" {
+		// Fail closed: never swap credentials for tasks without a verified account binding.
+		return "", "", beeftv.CredentialRefreshNone
+	}
+	pending, _ := s.managedConnectionInfo()
+	if !s.connections.HasManagedCredential() && pending {
+		return "", "", beeftv.CredentialRefreshPending
+	}
+	liveKey, liveBase, liveAccountID, _, err := s.connections.LookupManagedCredential()
+	liveKey = strings.TrimSpace(liveKey)
+	liveBase = strings.TrimRight(strings.TrimSpace(liveBase), "/")
+	liveAccountID = strings.TrimSpace(liveAccountID)
+	if err != nil || liveKey == "" {
+		if pending {
+			return "", "", beeftv.CredentialRefreshPending
+		}
+		return "", "", beeftv.CredentialRefreshNone
+	}
+	if liveAccountID == "" || taskAccountID != liveAccountID {
+		return "", "", beeftv.CredentialRefreshNone
+	}
+	curBase := strings.TrimRight(strings.TrimSpace(currentBaseURL), "/")
+	if !compatibleManagedBaseURL(curBase, liveBase) {
+		return "", "", beeftv.CredentialRefreshNone
+	}
+	resolvedBase := curBase
+	if liveBase != "" {
+		resolvedBase = liveBase
+	}
+	if liveKey == strings.TrimSpace(currentAPIKey) && strings.EqualFold(normalizeManagedBaseForCompare(resolvedBase), normalizeManagedBaseForCompare(curBase)) {
+		return "", "", beeftv.CredentialRefreshNone
+	}
+	return resolvedBase, liveKey, beeftv.CredentialRefreshUpdated
+}
+
+func normalizeManagedBaseForCompare(raw string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	return strings.TrimSuffix(trimmed, "/v1")
+}
+
+func compatibleManagedBaseURL(curBase, liveBase string) bool {
+	if liveBase == "" {
+		return curBase != "" && beeftv.IsManagedBaseURL(curBase)
+	}
+	if curBase == "" {
+		return beeftv.IsManagedBaseURL(liveBase)
+	}
+	if beeftv.IsManagedBaseURL(curBase) && beeftv.IsManagedBaseURL(liveBase) {
+		return true
+	}
+	curParsed, curErr := url.Parse(curBase)
+	liveParsed, liveErr := url.Parse(liveBase)
+	if curErr != nil || liveErr != nil || curParsed.Host == "" || liveParsed.Host == "" {
+		return false
+	}
+	return strings.EqualFold(curParsed.Scheme+"://"+curParsed.Host, liveParsed.Scheme+"://"+liveParsed.Host)
+}
+
+func rewriteManagedURLOrigin(rawURL, targetBaseURL string) string {
+	rawParsed, rawErr := url.Parse(strings.TrimSpace(rawURL))
+	targetParsed, targetErr := url.Parse(strings.TrimSpace(targetBaseURL))
+	if rawErr != nil || targetErr != nil || rawParsed.Host == "" || targetParsed.Host == "" {
+		return rawURL
+	}
+	if !compatibleManagedBaseURL(rawURL, targetBaseURL) {
+		return rawURL
+	}
+	rawParsed.Scheme = targetParsed.Scheme
+	rawParsed.Host = targetParsed.Host
+	return rawParsed.String()
+}
+
+func bearerTokenFromHeader(header http.Header) string {
+	if header == nil {
+		return ""
+	}
+	auth := strings.TrimSpace(header.Get("Authorization"))
+	if len(auth) >= 7 && strings.EqualFold(auth[:7], "bearer ") {
+		return strings.TrimSpace(auth[7:])
+	}
+	return auth
+}
+
 func ManagedTaskConnection(task model.Task) bool {
 	return beeftv.IsManagedTaskInput(task.InputJSON)
+}
+
+func (s *Service) usesManagedMediaProtocolTask(task model.Task) bool {
+	if ManagedTaskConnection(task) {
+		return true
+	}
+	raw := task.InputJSON
+	if s != nil {
+		if plain, err := s.secrets.DecryptInputJSON(raw); err == nil {
+			raw = plain
+		}
+	}
+	return beeftv.UsesManagedMediaProtocolInput(raw)
 }
 
 func managedMediaActiveStage(task model.Task, mediaType string) string {
@@ -45,10 +190,13 @@ func (p managedMediaPort) Project(ctx context.Context, projection beeftv.MediaTa
 	if !ok || p.service == nil {
 		return
 	}
-	if attempt, _ := ctx.Value(AttemptContext{}).(string); attempt != "" && projection.BillingState != nil && projection.ChargedQuota != nil &&
-		(*projection.BillingState == "settled" || *projection.BillingState == "refunded") && *projection.ChargedQuota >= 0 {
-		if err := p.service.repo.RecordMediaSettlement(attempt, task, *projection.ChargedQuota); err != nil {
-			log.Printf("record media settlement: %v", err)
+	officialManaged := !generation.IsCustomMediaProjection(ctx) && (strings.TrimSpace(task.InputJSON) == "" || ManagedTaskConnection(task))
+	if officialManaged {
+		if attempt, _ := ctx.Value(AttemptContext{}).(string); attempt != "" && projection.BillingState != nil && projection.ChargedQuota != nil &&
+			(*projection.BillingState == "settled" || *projection.BillingState == "refunded") && *projection.ChargedQuota >= 0 {
+			if err := p.service.repo.RecordMediaSettlement(attempt, task, *projection.ChargedQuota); err != nil {
+				log.Printf("record media settlement: %v", err)
+			}
 		}
 	}
 	if projection.TaskID != "" {
@@ -58,6 +206,9 @@ func (p managedMediaPort) Project(ctx context.Context, projection beeftv.MediaTa
 		if latest, err := p.service.repo.Task(task.ID); err == nil && latest != nil && latest.Stage == "正在连接上游" {
 			_ = p.service.repo.UpdateTaskStageForLease(task.ID, task.LeaseOwner, managedMediaActiveStage(*latest, projection.MediaType))
 		}
+	}
+	if !officialManaged {
+		return
 	}
 	var deadline *string
 	if projection.ReconcileDeadline != nil {
@@ -122,7 +273,7 @@ func (memoryReadCloser) Close() error            { return nil }
 func ioReadCloser(data []byte) *memoryReadCloser { return &memoryReadCloser{bytes.NewReader(data)} }
 
 func isManagedMediaRequest(req *http.Request) bool {
-	return req != nil && req.URL != nil && req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/media/tasks") && req.Header.Get(beeftv.MediaProtocolHeader) == beeftv.MediaProtocolVersion
+	return req != nil && req.URL != nil && req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/media/tasks") && beeftv.HasMediaProtocolHeader(req.Header)
 }
 func managedFrozenImage(task model.Task, wire WireRequest) bool {
 	return wire.ReplayProtocol == beeftv.MediaProtocolVersion || ManagedTaskConnection(task) || wire.ChannelID == beeftv.ChannelID
@@ -199,15 +350,16 @@ func (s *Service) ExpireImageSubmissionRequests() error {
 }
 
 type Query struct {
-	Client    *beeftv.MediaClient
-	Key, Kind string
-	Legacy    bool
+	Client          *beeftv.MediaClient
+	Key, Kind       string
+	Legacy          bool
+	OfficialManaged bool
 }
 
 func (s *Service) ManagedTaskQuery(ctx context.Context, task model.Task, row *model.ImageSubmission) (Query, bool, error) {
-	managed := ManagedTaskConnection(task)
+	officialManaged := ManagedTaskConnection(task)
 	if attempt, err := s.repo.LatestRouteAttempt(task.ID); err == nil && attempt != nil && attempt.ID == row.AttemptID && attempt.ChannelID == beeftv.ChannelID {
-		managed = true
+		officialManaged = true
 	}
 	var wire WireRequest
 	var err error
@@ -221,14 +373,17 @@ func (s *Service) ManagedTaskQuery(ctx context.Context, task model.Task, row *mo
 		wire, err = s.ImageSubmissionWire(row)
 	}
 	if err != nil {
-		return Query{}, managed || row.QueryCipher != "", imageRecoveryError{Cause: errors.New("原任务查询信息暂不可用，尚未确认结果")}
+		return Query{}, officialManaged || row.QueryCipher != "", imageRecoveryError{Cause: errors.New("原任务查询信息暂不可用，尚未确认结果")}
 	}
-	managed = managed || managedFrozenImage(task, wire)
+	officialManaged = officialManaged || wire.ChannelID == beeftv.ChannelID
+	managed := officialManaged || managedFrozenImage(task, wire)
 	if !managed {
 		return Query{}, false, nil
 	}
 	if row.QueryCipher == "" {
-		wire.ChannelID = beeftv.ChannelID
+		if officialManaged {
+			wire.ChannelID = beeftv.ChannelID
+		}
 		cipher, cipherErr := s.ManagedImageQueryCipher(task, wire)
 		if cipherErr != nil {
 			return Query{}, true, cipherErr
@@ -250,12 +405,34 @@ func (s *Service) ManagedTaskQuery(ctx context.Context, task model.Task, row *mo
 			break
 		}
 	}
-	client := &beeftv.MediaClient{BaseURL: base, APIKey: strings.TrimPrefix(wire.Header.Get("Authorization"), "Bearer "), Headers: wire.Header.Clone()}
+	apiKey := bearerTokenFromHeader(wire.Header)
+	if officialManaged {
+		if nextBase, nextKey, status := s.resolveLiveManagedCredential(task, base, apiKey); status == beeftv.CredentialRefreshUpdated {
+			base, apiKey = nextBase, nextKey
+		}
+	}
+	headers := wire.Header.Clone()
+	if headers != nil {
+		headers.Del("Authorization")
+	}
+	client := &beeftv.MediaClient{BaseURL: base, APIKey: apiKey, Headers: headers}
+	if officialManaged {
+		client.RefreshCredential = func(_ context.Context, currentBaseURL, currentAPIKey string) (string, string, beeftv.CredentialRefreshStatus) {
+			return s.resolveLiveManagedCredential(task, currentBaseURL, currentAPIKey)
+		}
+		client.AuthAccountHint = func(context.Context) (string, string) {
+			return s.managedAuthAccountHint(task)
+		}
+	}
 	runtime, _ := generation.RuntimeFromContext(ctx)
-	client.AllowHTTPTest = runtime.Endpoints.BeefTVVideoBaseURL != ""
-	client.Project = func(ctx context.Context, receipt beeftv.MediaTask) {
-		ctx = context.WithValue(ctx, AttemptContext{}, row.AttemptID)
-		managedMediaPort{service: s}.Project(context.WithValue(ctx, TaskContext{}, task), receipt)
+	client.AllowHTTPTest = generation.AllowManagedMediaHTTPTest(runtime.Endpoints.BeefTVVideoBaseURL, base, officialManaged)
+	client.Project = func(projectCtx context.Context, receipt beeftv.MediaTask) {
+		projectCtx = context.WithValue(projectCtx, AttemptContext{}, row.AttemptID)
+		projectCtx = context.WithValue(projectCtx, TaskContext{}, task)
+		if !officialManaged {
+			projectCtx = generation.WithCustomMediaProjection(projectCtx)
+		}
+		managedMediaPort{service: s}.Project(projectCtx, receipt)
 	}
 	client.Observe = func(req *http.Request, resp *http.Response, body []byte, startedAt time.Time, callErr error) {
 		if runtime.Receipts == nil {
@@ -280,7 +457,7 @@ func (s *Service) ManagedTaskQuery(ctx context.Context, task model.Task, row *mo
 			return Query{}, true, errors.New("原超分任务素材类型无效")
 		}
 	}
-	return Query{Client: client, Key: key, Kind: kind, Legacy: wire.ReplayProtocol != beeftv.MediaProtocolVersion}, true, nil
+	return Query{Client: client, Key: key, Kind: kind, Legacy: wire.ReplayProtocol != beeftv.MediaProtocolVersion, OfficialManaged: officialManaged}, true, nil
 }
 
 // CollectManagedImage 在生成过程中（含重启后接着跟进）等待原任务结果。查不到编号也继续等：

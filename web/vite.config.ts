@@ -1,5 +1,5 @@
 import { dirname, resolve } from "node:path";
-import { readFileSync, readdirSync, rmSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 import react from "@vitejs/plugin-react";
@@ -34,21 +34,12 @@ function pruneOptionalMediaPlugin() {
             const dist = resolve(webDir, "dist");
             // The retired public welcome site is never part of the application.
             rmSync(resolve(dist, "welcome"), { recursive: true, force: true });
-            if (heavyMediaEnabled) return;
-            for (const directory of ["mediapipe", "lighting-presets", "three"]) {
-                rmSync(resolve(dist, directory), { recursive: true, force: true });
-            }
-            rmSync(resolve(dist, "canvas/models/blaze-face-full-range-sparse.tflite"), { force: true });
-            const staticDir = resolve(dist, "static");
-            for (const file of readdirSync(staticDir)) {
-                if (file.startsWith("ffmpeg-core-")) rmSync(resolve(staticDir, file), { force: true });
-            }
         },
     };
 }
 
 function licenseNoticesPlugin(): Plugin {
-    const notices = () => distributionNotices({ version: appVersion, heavyMedia: heavyMediaEnabled, platform: process.env.BEEFTV_DIST_PLATFORM || "web", mediaRuntimeDir: process.env.BEEFTV_MEDIA_RUNTIME_DIR || "" });
+    const notices = () => distributionNotices({ version: appVersion, platform: process.env.BEEFTV_DIST_PLATFORM || "web", mediaRuntimeDir: process.env.BEEFTV_MEDIA_RUNTIME_DIR || "" });
     return {
         name: "beeftv-license-notices",
         configureServer(server) {

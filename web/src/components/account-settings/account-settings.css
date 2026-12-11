@@ -8,6 +8,43 @@
     height: min(720px, 86dvh);
     min-height: 0;
 }
+.settings-library-frame > .account-settings-layout {
+    width: 100%;
+    height: 100%;
+}
+.account-advanced-details {
+    margin-top: 8px;
+    border-top: 1px solid var(--user-border, var(--border));
+    padding-top: 12px;
+}
+.account-advanced-details > summary {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    user-select: none;
+    color: var(--user-ink-muted, var(--muted-foreground));
+    font-size: var(--fs-caption);
+    font-weight: 500;
+    list-style: none;
+}
+.account-advanced-details > summary::-webkit-details-marker {
+    display: none;
+}
+.account-advanced-details > summary::before {
+    content: "▸";
+    display: inline-block;
+    transition: transform 150ms ease;
+}
+.account-advanced-details[open] > summary::before {
+    transform: rotate(90deg);
+}
+.account-advanced-details > summary:hover {
+    color: var(--user-ink, var(--foreground));
+}
+.account-advanced-details-body {
+    margin-top: 8px;
+}
 .account-settings-sidebar {
     display: flex;
     min-height: 0;
@@ -227,6 +264,7 @@
 .account-payment-methods button:hover { background: var(--surface-active); }
 .account-payment-methods button[aria-pressed="true"] { border-color: var(--foreground); background: var(--surface-active); }
 .account-payment-methods button:focus-visible { outline: 2px solid var(--ring); outline-offset: 3px; }
+.account-payment-methods svg,
 .account-payment-methods .anticon { font-size: 20px; flex-shrink: 0; }
 .account-checkout-modal .account-payment-methods { grid-template-columns: minmax(0, 1fr); }
 .account-checkout-modal .account-payment-methods button { justify-content: flex-start; padding-inline: 16px; }
@@ -245,8 +283,22 @@
 .account-checkout-content dt { color: var(--muted-foreground); }
 .account-checkout-content dd { margin: 0; overflow-wrap: anywhere; }
 .account-checkout-method { display: flex; flex-direction: column; gap: 12px; }
+.account-checkout-qr-header { display: flex; flex-direction: column; align-items: center; gap: 6px; margin-bottom: 16px; text-align: center; }
+.account-checkout-qr-header > span { color: var(--muted-foreground); font-size: var(--fs-caption); }
+.account-checkout-qr-header > strong { font-size: 28px; font-weight: 600; letter-spacing: -0.02em; line-height: 1.2; font-variant-numeric: tabular-nums; }
+.account-checkout-qr-stage { display: flex; flex-direction: column; align-items: center; gap: 12px; margin-bottom: 18px; }
+.account-checkout-qr-box { display: inline-flex; align-items: center; justify-content: center; padding: 14px; border-radius: var(--r-lg); background: #ffffff; border: 1px solid rgba(15, 23, 42, 0.1); box-shadow: 0 2px 8px rgba(15, 23, 42, 0.06); line-height: 0; }
+.account-checkout-qr-box svg { display: block; width: 184px; height: 184px; }
+.account-checkout-qr-embed-wrap { position: relative; width: 184px; height: 184px; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+.account-checkout-qr-iframe { width: 184px; height: 184px; border: 0; display: block; overflow: hidden; background: #ffffff; }
+.account-checkout-qr-loading { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; background: #ffffff; color: #4b5563; font-size: var(--fs-caption); line-height: 1.4; pointer-events: none; }
+.account-checkout-qr-form { display: none; }
+.account-checkout-qr-caption { margin: 0; max-width: 300px; color: var(--muted-foreground); font-size: var(--fs-caption); line-height: 1.55; text-align: center; }
+.account-checkout-content dl.account-checkout-qr-meta { display: flex; flex-direction: column; gap: 8px; margin: 0; padding-top: 14px; border-top: 1px solid var(--border); font-size: var(--fs-caption); }
+.account-checkout-content dl.account-checkout-qr-meta dd { font-variant-numeric: tabular-nums; text-align: right; }
 .account-checkout-content > p { margin-top: 20px; color: var(--muted-foreground); line-height: 1.7; }
-.account-checkout-actions { display: flex; justify-content: flex-end; gap: 10px; }
+.account-checkout-content > p.account-checkout-status-note { margin-top: 14px; font-size: var(--fs-caption); line-height: 1.6; }
+.account-checkout-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; }
 .account-checkout-modal .account-checkout-actions > .ant-btn { height: 40px; padding-inline: 16px; border-radius: var(--r-md); }
 .account-checkout-modal .account-checkout-actions > .ant-btn-primary { padding-inline: 22px; }
 :is(.account-settings-modal, .account-checkout-modal) button.ant-btn-primary:not(.ant-btn-dangerous):not(.ant-btn-background-ghost):not(:disabled):not([aria-pressed="true"]) {
@@ -287,9 +339,18 @@
 .account-setting-row { display: flex; align-items: center; justify-content: space-between; gap: 20px; padding: 18px 0; }
 .account-settings-rows > .account-setting-row:first-child { padding-top: 2px; }
 .account-setting-row > div { min-width: 0; }
-.account-setting-row > :is(.ant-btn, .ant-switch, .ant-segmented, .account-sound-controls) { flex-shrink: 0; }
+.account-setting-row > :is(.ant-btn, .ant-switch, .ant-segmented, .account-sound-controls, .account-sound-stack, .account-concurrency-controls) { flex-shrink: 0; }
+.account-concurrency-controls { display: flex; align-items: center; gap: 10px; width: 248px; }
+.account-concurrency-slider.ant-slider { flex: 1 1 auto; min-width: 112px; margin: 4px 2px; }
+.account-concurrency-input.ant-input-number { width: 68px; flex-shrink: 0; font-variant-numeric: tabular-nums; }
+.account-concurrency-unit { flex-shrink: 0; font-size: 12px; line-height: 18px; color: var(--user-ink-muted, var(--muted-foreground)); }
+.account-sound-stack { display: flex; flex-direction: column; align-items: flex-end; gap: 10px; }
 .account-sound-controls { display: flex; align-items: center; gap: 10px; }
 .account-sound-select { width: 124px; }
+.account-sound-volume-row { display: flex; width: 100%; align-items: center; gap: 10px; }
+.account-sound-volume-label { flex-shrink: 0; font-size: 12px; font-weight: 500; line-height: 18px; color: var(--user-ink-muted, var(--muted-foreground)); }
+.account-sound-volume-slider.ant-slider { flex: 1 1 auto; min-width: 112px; margin: 4px 2px; }
+.account-sound-volume-value { min-width: 34px; text-align: right; font-size: 12px; line-height: 18px; color: var(--user-ink-muted, var(--muted-foreground)); font-variant-numeric: tabular-nums; }
 .account-setting-row > p { margin: 0; }
 .account-setting-row .account-setting-error { color: var(--destructive); }
 .account-appearance-control.ant-segmented,
@@ -309,43 +370,6 @@
 .account-settings-content .model-default-setting-row { gap: 16px; }
 .account-settings-content .model-default-setting-control { width: 52%; }
 .account-empty { padding: 40px 0; text-align: center; }
-
-/* Standalone /settings page shares the same visual rhythm */
-.settings-page-nav {
-    display: flex;
-    width: 212px;
-    flex-shrink: 0;
-    flex-direction: column;
-    gap: 4px;
-    padding: 20px 12px;
-    border-right: 1px solid var(--user-border, var(--border));
-}
-.settings-page-nav-button {
-    display: flex;
-    width: 100%;
-    min-height: 36px;
-    align-items: center;
-    gap: 10px;
-    border: 0;
-    border-radius: var(--r-md);
-    padding: 8px 10px;
-    background: transparent;
-    color: var(--user-ink-muted, var(--muted-foreground));
-    cursor: pointer;
-    font-size: var(--fs-body);
-    font-weight: 400;
-    text-align: left;
-    transition: background-color 0.16s ease, color 0.16s ease;
-}
-.settings-page-nav-button:hover {
-    background: var(--user-surface-hover, var(--surface-hover));
-    color: var(--user-ink, var(--foreground));
-}
-.settings-page-nav-button[aria-current="page"] {
-    background: var(--user-surface-muted, var(--surface-active));
-    color: var(--user-ink, var(--foreground));
-    font-weight: 500;
-}
 
 @media (max-width: 760px) {
     .account-settings-layout {
@@ -373,6 +397,9 @@
         padding: 0 14px 12px;
         scrollbar-width: none;
     }
+    .account-settings-nav::-webkit-scrollbar {
+        display: none;
+    }
     .account-settings-nav-group {
         flex-direction: row;
         gap: 4px;
@@ -394,6 +421,7 @@
         display: none;
     }
     .account-settings-content {
+        flex: 1 1 0;
         padding: 18px 20px 24px;
     }
     .account-settings-content-header {
@@ -405,8 +433,15 @@
         flex-wrap: wrap;
         gap: 12px;
     }
+    .account-sound-stack {
+        width: 100%;
+        align-items: flex-start;
+    }
     .account-sound-controls {
         flex-wrap: wrap;
+    }
+    .account-concurrency-controls {
+        width: 100%;
     }
     .account-balance-overview { padding: 18px; gap: 12px; }
     .account-recharge-options { grid-template-columns: repeat(3, minmax(0, 1fr)); }
@@ -415,23 +450,11 @@
     .account-settings-content .model-default-setting-row { flex-direction: column; align-items: stretch; gap: 12px; }
     .account-settings-content .model-default-setting-control { width: 100%; }
     .account-web-search-grid { grid-template-columns: minmax(0, 1fr); }
-    .settings-page-nav {
-        width: 100%;
-        flex-direction: row;
-        overflow-x: auto;
-        border-right: 0;
-        border-bottom: 1px solid var(--user-border, var(--border));
-        padding: 10px 16px;
-    }
-    .settings-page-nav-button {
-        width: auto;
-        white-space: nowrap;
-    }
 }
 @media (max-width: 520px) {
     .account-balance-identity { flex-wrap: wrap; align-items: flex-start; }
 }
 @media (prefers-reduced-motion: reduce) {
     .account-settings-nav button,
-    .settings-page-nav-button { transition: none; }
+    .account-advanced-details > summary::before { transition: none; }
 }

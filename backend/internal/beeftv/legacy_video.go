@@ -14,10 +14,10 @@ var ErrReferencesNotUploaded = errors.New("参考素材尚未上传完成")
 var ErrInvalidVideoReferences = errors.New("已选择的关键帧不在本次参考素材中")
 
 type LegacyVideoInput struct {
-	Model, Prompt, Seconds, Resolution, AspectRatio, DraftTaskID string
-	GenerateAudio, Watermark, Draft, ReturnLastFrame             *bool
-	References                                                   []LegacyVideoReference
-	Metadata                                                     map[string]any
+	Model, Prompt, Seconds, Resolution, AspectRatio, DraftTaskID, ScenePreset string
+	GenerateAudio, Watermark, Draft, ReturnLastFrame                          *bool
+	References                                                                []LegacyVideoReference
+	Metadata                                                                  map[string]any
 }
 
 // This describes the user's requested content. Provider defaults, supported
@@ -67,6 +67,9 @@ func LegacyVideoBody(input LegacyVideoInput) (map[string]any, error) {
 	if value, ok := input.Metadata["videoMiddleFrameTime"]; ok {
 		body["middle_frame_time"] = value
 	}
+	if preset := strings.ToLower(strings.TrimSpace(input.ScenePreset)); preset != "" && preset != "none" {
+		body["scene_preset"] = preset
+	}
 	if controls, ok := input.Metadata["videoH3Options"].(map[string]any); ok {
 		// sync_mode selects result transport, so even a historical value must
 		// never override BeefTV's URL/task delivery contract.
@@ -80,8 +83,20 @@ func LegacyVideoBody(input LegacyVideoInput) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
+	dropUnassignedFrameImages := false
+	if metadata["operation"] == "image_to_video" {
+		for _, ref := range refs {
+			if ref.Kind == "image" && (ref.Role == "first_frame" || ref.Role == "last_frame" || ref.Role == "middle_frame") {
+				dropUnassignedFrameImages = true
+				break
+			}
+		}
+	}
 	content := make([]map[string]any, 0, len(refs))
 	for _, ref := range refs {
+		if dropUnassignedFrameImages && ref.Kind == "image" && ref.Role == "reference_image" {
+			continue
+		}
 		if ref.URL == "" {
 			return nil, ErrReferencesNotUploaded
 		}

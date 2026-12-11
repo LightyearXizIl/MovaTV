@@ -333,3 +333,127 @@ test("BYOK channel secret redaction from backend does not false-positive setting
     persisted.config.channels[0]!.baseUrl = "https://other.example.test/v1";
     expect(await blockedReason(prepareAssistantProposalSnapshot(proposal, () => live, async () => persisted, noWait))).toBe("settings_changed");
 });
+
+test("catalog reload with legacy root baseUrl differing from beeftv channel never triggers false settings_changed", async () => {
+    const { mergeManagedBeefTVCatalog } = await import("@/lib/managed-beeftv-catalog");
+    const { localWorkspaceConfig } = await import("@/lib/user-session");
+    const { normalizeConfigSnapshot, effectiveConfigForCustomChannels } = await import("@/stores/use-config-store");
+
+    const serverConfig = {
+        ...defaultConfig,
+        baseUrl: "https://beeftv.app/v1",
+        apiFormat: "openai" as const,
+        apiKey: "",
+        channels: [
+            {
+                id: "beeftv",
+                name: "BeefTV",
+                pinned: true,
+                apiFormat: "openai" as const,
+                baseUrl: "https://beeftv.cn/v1",
+                apiKey: "",
+                hasApiKey: true,
+                credentialRef: "beeftv",
+                models: ["gpt-5.4", "doubao-seedream-5.0-lite"],
+                modelProfiles: [
+                    { model: "gpt-5.4", capability: "text" as const, protocol: "chat-completion" as const },
+                    { model: "doubao-seedream-5.0-lite", capability: "image" as const, protocol: "volcengine-ark-image" as const },
+                ],
+            },
+        ],
+        imageModel: "beeftv::doubao-seedream-5.0-lite",
+        textModel: "beeftv::gpt-5.4",
+    };
+
+    const persisted = fixture();
+    persisted.config = effectiveConfigForCustomChannels(
+        localWorkspaceConfig(normalizeConfigSnapshot({ config: serverConfig }).config),
+        true,
+    );
+
+    const live = fixture();
+    live.config = effectiveConfigForCustomChannels(
+        localWorkspaceConfig(
+            normalizeConfigSnapshot({
+                config: mergeManagedBeefTVCatalog(persisted.config, serverConfig, false, false),
+            }).config,
+        ),
+        true,
+    );
+
+    expect(live.config.baseUrl).toBe(persisted.config.baseUrl);
+    expect(await blockedReason(prepareAssistantProposalSnapshot(proposal, () => live, async () => persisted, noWait))).toBe("passed");
+});
+
+test("non-generation chat/review/UI preference differences and synced managed beeftv metadata do not trigger false settings_changed", async () => {
+    const { mergeManagedBeefTVCatalog } = await import("@/lib/managed-beeftv-catalog");
+    const { localWorkspaceConfig } = await import("@/lib/user-session");
+    const { normalizeConfigSnapshot, effectiveConfigForCustomChannels } = await import("@/stores/use-config-store");
+
+    const serverConfig = {
+        ...defaultConfig,
+        assistantModel: "beeftv::deepseek-v4.1-flash",
+        mediaReviewModel: "beeftv::qwen3.8-omni-flash",
+        systemPrompt: "director system prompt",
+        userModelPreferences: { pinned: ["beeftv::seedance-2.0"] },
+        channels: [
+            {
+                id: "beeftv",
+                name: "BeefTV 官方算力",
+                publicAlias: "BeefTV",
+                sortOrder: 1,
+                presetVersion: 4,
+                pinned: true,
+                apiFormat: "openai" as const,
+                baseUrl: "https://beeftv.cn/v1",
+                apiKey: "",
+                hasApiKey: true,
+                credentialRef: "beeftv",
+                modelAliases: { "seedance-old": "seedance-2.0" },
+                models: ["deepseek-v4.1-flash", "qwen3.8-omni-flash", "seedance-2.0"],
+                modelProfiles: [
+                    { model: "deepseek-v4.1-flash", capability: "text" as const, protocol: "chat-completion" as const },
+                    { model: "qwen3.8-omni-flash", capability: "text" as const, protocol: "chat-completion" as const },
+                    { model: "seedance-2.0", capability: "video" as const, protocol: "openai-videos" as const, videoPricing: { currency: "CNY" as const, mode: "seconds" as const, rates: { "480p": { output: 0.25, reference_video: 0 } } } },
+                ],
+            },
+        ],
+        videoModel: "beeftv::seedance-2.0",
+    };
+
+    const currentBeforeReload = {
+        ...serverConfig,
+        assistantModel: "",
+        mediaReviewModel: "",
+        systemPrompt: "",
+        userModelPreferences: undefined,
+        channels: [
+            {
+                ...serverConfig.channels[0]!,
+                name: "BeefTV",
+                publicAlias: undefined,
+                sortOrder: undefined,
+                presetVersion: 1,
+                modelAliases: undefined,
+            },
+        ],
+    };
+
+    const persisted = fixture();
+    persisted.config = effectiveConfigForCustomChannels(
+        localWorkspaceConfig(normalizeConfigSnapshot({ config: serverConfig }).config),
+        true,
+    );
+
+    const live = fixture();
+    live.config = effectiveConfigForCustomChannels(
+        localWorkspaceConfig(
+            normalizeConfigSnapshot({
+                config: mergeManagedBeefTVCatalog(currentBeforeReload, serverConfig, false, false),
+            }).config,
+        ),
+        true,
+    );
+
+    expect(await blockedReason(prepareAssistantProposalSnapshot(proposal, () => live, async () => persisted, noWait))).toBe("passed");
+});

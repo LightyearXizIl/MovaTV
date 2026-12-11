@@ -55,6 +55,7 @@ export type PluginProviderContribution = {
     legacyAliases?: string[];
     capabilities: ProtocolCapability[];
     scopes: ProtocolScope[];
+    operations?: string[];
     baseUrl?: string;
     passthroughMediaSchemes?: string[];
     auth?: { type: "bearer" | "api-key" | "custom"; field: string; header?: string };
@@ -753,6 +754,19 @@ export type BeefTVPluginHost = {
         uploadImageBlob?: (blob: Blob) => Promise<{
             url: string;
             storageKey: string;
+            width?: number;
+            height?: number;
+            bytes: number;
+            mimeType: string;
+        }>;
+        uploadResourceBlob?: (
+            blob: Blob,
+            kind: "image" | "video" | "audio" | "file",
+            meta?: { fileName?: string; width?: number; height?: number; durationMs?: number },
+        ) => Promise<{
+            resourceId: string;
+            storageKey: string;
+            url: string;
             width?: number;
             height?: number;
             bytes: number;

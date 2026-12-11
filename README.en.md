@@ -43,12 +43,11 @@
 
 ## Recent updates
 
-- **[v2.8.0](https://github.com/glanderness/BeefTV/releases/tag/v2.8.0)** — Added Seed Audio 1.5 (voice synthesis, stem separation, video dubbing, and 30-language video translation); launched the Agent-first creation page, 3-mode budgeted execution, and Creative Bible visual binding; added a canvas node outline, "/" slash skills, drag-to-chat nodes, and version comparison cards, while fixing Windows right-click black screens and model setup scrolling.
-- **[v2.7.0](https://github.com/glanderness/BeefTV/releases/tag/v2.7.0)** — Upgraded the built-in assistant with director style templates, live canvas follow, 480p trials, and annotation/timestamp rework; added timeline shortcuts, ripple edits, auto-subtitles, FCPXML export, timeline plugin extensions, external asset sources, and 1080P cost confirmation, while fixing 30% render stalls, 3D model crashes, and upload/audio bugs.
-- **[v2.6.3](https://github.com/glanderness/BeefTV/releases/tag/v2.6.3)** — Upgraded canvas model controls and picker with a 4-column aspect ratio grid, custom width/height, pinned favorites and hidden models (preserved across refreshes and restarts), multi-format image output, video web search, and one-click capability templates for custom channels; also fixed blocked retries on failed tasks and repeated stuck checks on missing tasks, with clearer system-clock connection guidance.
-- **[v2.6.2](https://github.com/glanderness/BeefTV/releases/tag/v2.6.2)** — Added built-in assistant web search and web page reading (out of the box with BeefTV official compute, or configurable under Settings → General → Web Search with local and proxy support); also lets the assistant set up third-party channels, plugins, and skills from your API key and docs, and keeps user-installed plugins working across upgrades and storage folder changes.
-- **[v2.6.1](https://github.com/glanderness/BeefTV/releases/tag/v2.6.1)** — Fixed an issue on Mac where external agent edits stopped refreshing the canvas after switching canvases, keeping canvas and asset library changes synced in real time, and fixed storyboard link mismatches; streamlined built-in assistant and external MCP tools with 5 official skills, plus assistant support for media upscaling, smart erase, and focusing canvas nodes or timeline playback.
-
+- **[v2.9.4](https://github.com/glanderness/BeefTV/releases/tag/v2.9.4)** — Added canvas cloud sync (rolling out in beta): sync individual canvases and their original media assets across devices with automatic conflict merging (preserving conflicting edits inside collapsed frames) and cloud revision history rollback. Currently enabled gradually for beta accounts; all other users remain unaffected with local-first storage unchanged.
+- **[v2.9.3](https://github.com/glanderness/BeefTV/releases/tag/v2.9.3)** — Added native 8K image resolution tier support (including Nano Banana 3 with 1K/2K/4K/8K presets across 14 aspect ratios), inline Thinking Level controls, transparent PNG, and layered SVG with accurate 2× live cost estimates; added a configurable "Simultaneous generation tasks" setting with smooth concurrency queueing and major responsiveness improvements during heavy batch generation.
+- **[v2.9.2](https://github.com/glanderness/BeefTV/releases/tag/v2.9.2)** — Upgraded Video Reverse Prompt so one analysis switches instantly across five output formats with one-click downstream video creation; streamlined Prompt Preferences into assistant personalization (`AGENTS.md`) and custom `/command` templates; added model switching for stem separation and video dubbing/translation, BYOK provider support for dedicated media tools (including depth capture), and standalone last-frame video mode; simplified to one canvas per project with download progress bars, in-place image regeneration, and fixes for image downloads, 4K sizes, logo clipping, and concurrent upload retries.
+- **[v2.9.1](https://github.com/glanderness/BeefTV/releases/tag/v2.9.1)** — Added free local one-click Auto Shot Splitting (separate shot clips, keyframes, and a storyboard table) plus Replace Element and Style Transfer entries on canvas videos, and fixed aspect ratio selection under Omni Reference mode; upgraded the Viral Video Clone workflow and cross-language dubbing guidance, added Kling 4.0 image/video BYOK protocol plugins, and fixed assistant proposal false warnings, inline video sample playback, and multi-step generation stalls, with direct Subject Card mentions and one-click Re-propose.
+- **[v2.9.0](https://github.com/glanderness/BeefTV/releases/tag/v2.9.0)** — Added true multi-window parallel creation, native immersive titlebars, and sidebar project archiving with undo; added clip speed and transitions to the multi-track timeline; added inline real-time image color grading under Basic Edit, redesigned lighting, emotion, Markdown text, and native sketchboard tools, made 3D Director an optional built-in plugin, and significantly reduced app size for faster startup.
 [All releases and detailed notes](https://github.com/glanderness/BeefTV/releases)
 
 ## Special thanks
@@ -60,10 +59,6 @@ If you would also like to sponsor the BeefTV open source project and contribute 
 <table>
   <tr><th width="26%" align="center">Acknowledgements</th><th align="center">About</th></tr>
   <tr>
-    <td align="center" valign="middle"><img src="assets/readme/partner-ll2.png" width="32" height="32" alt="ll2.cn icon"><br><strong>ll2.cn</strong></td>
-    <td><a href="https://hub.ll2.cn?p=rw6t">ll2.cn</a> | Self-operated compute infrastructure · Direct official contracts at wholesale rates. MiniMax-H3 at CNY 0.05/second (self-hosted, full-capability 768P); deepseek-v4.1-flash at 40% of the official price; Seedance series from 30% off; super-resolution at CNY 0.018/second; Vega series from 40% off.</td>
-  </tr>
-  <tr>
     <td align="center" valign="middle"><img src="assets/readme/partner-ysdui.png" width="32" height="32" alt="Yinsheng Yunshu Yisuan icon"><br><strong>银盛·云枢壹算</strong></td>
     <td><a href="https://www.ysdui.cn/">Yinsheng Yunshu Yisuan</a> is a one-stop enterprise AI services platform under Yinsheng Communications Co., Ltd., providing compute resources and AI product solutions for businesses. Special thanks to Yinsheng Yunshu Yisuan for its compute resources and ecosystem support for this project.</td>
   </tr>
@@ -71,7 +66,7 @@ If you would also like to sponsor the BeefTV open source project and contribute 
     <td align="center" valign="middle"><img src="assets/readme/partner-infistar.png" width="32" alt="Infistar.cc Infinite Star logo"><br><strong>Infistar.cc 无限星河</strong></td>
     <td>
       Thanks to <a href="https://www.infistar.cc/register?aff=KBR9PG8Z&amp;ref_source=link">Infistar.cc Infinite Star</a> for sponsoring BeefTV! Its multi-model API service supports AI image, video, short drama, and multimedia creation workflows.<br>
-      <strong>⚙ One-click setup:</strong> Select <strong>Infistar AI (无限星河 AI)</strong> under BeefTV Settings → Model Services → Connect Your Model Service → Partners and enter your API key to use 38 built-in text, image, and video presets.<br>
+      <strong>⚙ One-click setup:</strong> Select <strong>Infistar AI (无限星河 AI)</strong> under BeefTV Settings → Models & Providers → Connect Your Model Service → Partners and enter your API key to use 38 built-in text, image, and video presets.<br>
       <strong>✨ Model selection:</strong> Access Claude, GPT, Gemini, DeepSeek, and a range of image and video generation models for scripts, storyboards, assets, and finished productions.<br>
       <strong>🏷 Pricing and service:</strong> Some models are available for as little as 1% of official pricing, with CNY settlement and technical support. Refer to the platform for available models and current pricing.<br>
       <strong>🎁 BeefTV exclusive offer:</strong> <a href="https://www.infistar.cc/register?aff=KBR9PG8Z&amp;ref_source=link">Register through the exclusive referral link</a> to receive CNY 5 in trial credits, subject to the campaign's eligibility terms.
@@ -148,7 +143,7 @@ In the local example **The Last Bottle of Water**, the user specified the produc
 - **Plan:** Define the world, characters, and storyboard, including shot duration, visuals, motion, and sound.
 - **Execute:** Create nodes and reference connections, then generate characters, scenes, shots, and narration after confirmation.
 - **Inspect and continue:** Read actual outputs, check designs and first frames, preserve successful assets and failure states, and continue refining.
-- **Connect external Agents via MCP:** In the sidebar "BeefTV MCP" page, connect Claude Code or Codex to the local canvas in one click, including a canvas usage skill; Claude Desktop, Cursor, and other clients can still generate a connection config. See [External Agent Integration](docs/content/docs/backend/external-agents.mdx) (Chinese).
+- **Connect external Agents via MCP:** In "Settings → External Tools (MCP)" (`⌘,` / `Ctrl+,`), connect Claude Code, Codex, or Antigravity to the local canvas in one click along with the official canvas skill pack; Claude Desktop, Cursor, and other clients can generate a connection config. See [External Agent Integration](docs/content/docs/backend/external-agents.mdx) (Chinese).
 
 ## Skills
 
@@ -156,7 +151,7 @@ In the local example **The Last Bottle of Water**, the user specified the produc
 
 Give the creative assistant methods, steps, and requirements for specific tasks. Browse the skill marketplace, review requirements and files, then install a specific version.
 
-![BeefTV 2.0.1 skill marketplace: browse skills, purposes, and fixed versions](assets/readme/beeftv-2.0.1-skills.webp)
+![BeefTV v2.8.1 skill marketplace: browse official and community creative skills](assets/readme/beeftv-v281-skills.png)
 
 | Official skill | Actual deliverable in this session |
 | --- | --- |
@@ -202,7 +197,7 @@ Extend BeefTV with custom model providers, canvas nodes, timeline toolbar action
 ## Get started
 
 1. [Download the desktop app](https://github.com/glanderness/BeefTV/releases/latest) and follow the [first-launch instructions](QUICKSTART.md#下载与首次打开). Enter your local workspace without signing up.
-2. In model settings, connect your BeefTV account or add your own model provider.
+2. In "Settings → Models & Providers" (`⌘,` / `Ctrl+,`), connect your BeefTV account or add your own model provider.
 3. Create a canvas, add reference media, and describe your goal to the creative assistant. You can also start creating directly with nodes.
 
 See [Quick Start](QUICKSTART.md) for model setup and building from source, and the [desktop release guide](docs/desktop-release.md) for packaging requirements.

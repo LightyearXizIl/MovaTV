@@ -59,7 +59,7 @@ func (s *Service) confirmAssistantProductionWithApprover(userID, turnID string, 
 				ids = append(ids, target.NodeID)
 			}
 		}
-		current, err := operations.GenerationTargetsWithScope(domain, doc, ids, operations.ExternalAssetResolverForTurn(tx, userID, turnID))
+		current, err := operations.GenerationTargetsForUser(domain, userID, doc, ids, operations.ExternalAssetResolverForTurn(tx, userID, turnID))
 		if err != nil {
 			return err
 		}
@@ -90,11 +90,6 @@ func (s *Service) confirmAssistantProductionWithApprover(userID, turnID string, 
 		if err != nil {
 			return err
 		}
-		if shouldRegenerate {
-			if err = domain.releaseUnadmittedEndedTargets(userID, input.CanvasID, plan, batch); err != nil {
-				return err
-			}
-		}
 		result, err = domain.admitProductionTargets(userID, input.CanvasID, plan, batch)
 		if err != nil {
 			return err
@@ -112,10 +107,8 @@ func (s *Service) confirmAssistantProductionWithApprover(userID, turnID string, 
 			if err != nil {
 				return err
 			}
-			for _, target := range batch {
-				if err = turns.RegisterContinuationManifest(userID, continuation.ID, assistantturns.ContinuationManifest{SourceNodeID: target.NodeID, Submissions: []assistantturns.ContinuationSubmission{{OperationID: productionTaskKey(plan, target.NodeID), OutputNodeIDs: []string{target.NodeID}}}}); err != nil {
-					return err
-				}
+			if err = turns.RegisterContinuationManifests(userID, continuation.ID, assistantturns.SingleNodeContinuationManifests(plan.ProposalID, operations.GenerationTargetNodeIDs(batch))); err != nil {
+				return err
 			}
 			continuationID = continuation.ID
 			result.(map[string]any)["continuationId"] = continuation.ID
@@ -123,10 +116,6 @@ func (s *Service) confirmAssistantProductionWithApprover(userID, turnID string, 
 		return operations.MarkGenerationOrderSubmittedInTx(tx, domain, userID, input.CanvasID, turnID, input.ProposalID, input.Kind, input.NodeIDs, current, result, continuationID, approvedBy, shouldRegenerate)
 	})
 	return result, err
-}
-
-func productionTaskKey(plan operations.GenerationAuthorization, nodeID string) string {
-	return "proposal:" + plan.ProposalID + ":" + nodeID
 }
 
 func (s *operationSession) RecordGenerationOrder(userID string, order operations.GenerationOrder) error {
@@ -138,14 +127,14 @@ func (s *operationSession) LookupGenerationOrder(userID, proposalID string) (*op
 }
 
 func (s *Service) ListGenerationOrders(userID, canvasID string) ([]operations.GenerationOrder, error) {
-	return operations.ListGenerationOrdersInDB(s.repo.DB(), userID, canvasID)
+	return operations.ListGenerationOrdersInDB(s.repo.ReadDB(), userID, canvasID)
 }
 
 func (s *Service) ApproveGenerationOrder(userID, proposalID, approvedBy string) (any, error) {
 	if approvedBy == "" {
 		approvedBy = "owner"
 	}
-	existing, err := operations.LookupOrderForApprovalInDB(s.repo.DB(), userID, proposalID)
+	existing, err := operations.LookupOrderForApprovalInDB(s.repo.ReadDB(), userID, proposalID)
 	if err != nil {
 		return nil, err
 	}
@@ -208,11 +197,6 @@ func (s *operationSession) submitAuthorizedGeneration(userID, turnID, canvasID s
 			return nil, operations.PreconditionFailed("production_changed", "素材或参数超出已确认的制作方案，请重新确认", nil)
 		}
 	}
-	if releaseEnded {
-		if err := s.releaseUnadmittedEndedTargets(userID, canvasID, *plan, targets); err != nil {
-			return nil, err
-		}
-	}
 	return s.admitProductionTargets(userID, canvasID, *plan, targets)
 }
 
@@ -220,13 +204,14 @@ func (s *operationSession) submitAuthorizedGeneration(userID, turnID, canvasID s
 // task under this exact plan so confirmation/regenerate retries stay idempotent
 // and never wipe this plan's own running or succeeded outputs.
 func (s *operationSession) releaseUnadmittedEndedTargets(userID, canvasID string, plan operations.GenerationAuthorization, targets []operations.GenerationTarget) error {
+	keys := operations.ProductionTaskKeys(plan, targets)
+	existingByOp, err := assistantturns.LoadTasksByClientOperationsInTx(s.tx, userID, "", keys)
+	if err != nil {
+		return err
+	}
 	pending := make([]operations.GenerationTarget, 0, len(targets))
-	for _, target := range targets {
-		existing, err := s.repo.TaskByClientOperation(userID, productionTaskKey(plan, target.NodeID))
-		if err != nil {
-			return err
-		}
-		if existing == nil {
+	for i, target := range targets {
+		if _, exists := existingByOp[keys[i]]; !exists {
 			pending = append(pending, target)
 		}
 	}
@@ -237,6 +222,11 @@ func (s *operationSession) releaseUnadmittedEndedTargets(userID, canvasID string
 }
 
 func (s *operationSession) admitProductionTargets(userID, canvasID string, plan operations.GenerationAuthorization, targets []operations.GenerationTarget) (any, error) {
+	if plan.Regenerate {
+		if err := s.releaseUnadmittedEndedTargets(userID, canvasID, plan, targets); err != nil {
+			return nil, err
+		}
+	}
 	raw, err := s.canvas.UserCanvasProject(userID, canvasID)
 	if err != nil {
 		return nil, err
@@ -263,16 +253,17 @@ func (s *operationSession) admitProductionTargets(userID, canvasID string, plan 
 	deps.Logs = nil
 	deps.Activity = nil
 	domain := localtask.NewService(localtask.NewStore(s.repo), deps)
+	existingByOp, projBatch, err := assistantturns.LoadTasksAndProjectionBatchInTx(s.tx, userID, "", operations.ProductionTaskKeys(plan, targets))
+	if err != nil {
+		return nil, err
+	}
 	taskIDs := []string{}
 	nodeIDs := []string{}
 	changed := false
 	for _, target := range targets {
-		key := productionTaskKey(plan, target.NodeID)
-		existing, err := s.repo.TaskByClientOperation(userID, key)
-		if err != nil {
-			return nil, err
-		}
-		if existing != nil {
+		key := operations.ProductionTaskKey(plan, target.NodeID)
+		if existingTask, exists := existingByOp[key]; exists {
+			existing := &existingTask
 			// Validate the original admitted request against its hash before
 			// repairing a missing node receipt. Never re-resolve credentials or
 			// references merely to recover an already accepted task.
@@ -295,7 +286,7 @@ func (s *operationSession) admitProductionTargets(userID, canvasID string, plan 
 			if (id != "" && id != existing.ID) || (id == "" && ((opID != "" && opID != key) || meta["generationSubmissionState"] == "submitting" || strings.TrimSpace(storage) != "" || strings.TrimSpace(content) != "")) {
 				return nil, operations.Conflict("production_node_changed", "素材节点已使用其他任务，请先检查当前结果", nil)
 			}
-			proj, _, _, err := assistantturns.ProjectTaskInTx(s.tx, userID, *existing)
+			proj, _, _, err := projBatch.Project(existingTask)
 			if err != nil {
 				return nil, err
 			}
@@ -334,8 +325,8 @@ func (s *operationSession) admitProductionTargets(userID, canvasID string, plan 
 			return nil, err
 		}
 		canvas.ClearGenerationAttemptMetadata(meta)
-		meta["taskId"], meta["taskStatus"], meta["status"] = task.ID, string(task.Status), "loading"
-		meta["taskClientOperationId"], meta["generationSubmissionState"] = key, "accepted"
+		meta["taskId"], meta["taskStatus"], meta["status"], meta["taskClientOperationId"], meta["generationSubmissionState"] = task.ID, string(task.Status), "loading", key, "accepted"
+		operations.ApplySubmittedTargetMetadata(meta, target)
 		changed = true
 		taskIDs = append(taskIDs, task.ID)
 		nodeIDs = append(nodeIDs, target.NodeID)
@@ -366,7 +357,7 @@ func (s *operationSession) productionTaskInput(userID string, target operations.
 			input["metadata"].(map[string]any)[key] = value
 		}
 	}
-	if err := operations.AppendProductionReferenceMedia(input, userID, target, nodes, s.repo.Resource); err != nil {
+	if err := operations.AppendProductionReferenceMedia(input, userID, target, nodes, s.repo.Resource, s); err != nil {
 		return nil, err
 	}
 	return input, nil
