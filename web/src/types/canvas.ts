@@ -369,6 +369,7 @@ export type CanvasNodeMetadata = {
     videoWebSearch?: string;
     videoScenePreset?: string;
     audioVoice?: string;
+    audioEmotion?: string;
     audioFormat?: string;
     audioSampleRate?: string;
     audioSpeed?: string;
@@ -376,6 +377,8 @@ export type CanvasNodeMetadata = {
     audioPitch?: string;
     audioVolume?: string;
     audioInstructions?: string;
+    audioRefText?: string;
+    audioLanguage?: string;
     audioMode?: "dubbing" | "stem_separation" | "video_translation";
     videoTranslationTargetLanguage?: string;
     videoTranslationDialogueEnhancement?: string;
@@ -573,6 +576,10 @@ export type CanvasNodeMetadata = {
     generationResultPlacement?: "replace-node" | "new-version";
     /** 标注等画布中间产物仅随画布保存，不自动入素材库/项目资产（手动点击保存到素材库时再入库）。 */
     skipAutoAssetLibrary?: boolean;
+    directorStage?: import("@/lib/director-v2/types").DirectorStageSpec;
+    directorInspectStorageKey?: string;
+    directorFirstFrameStorageKey?: string;
+    directorClayDraft?: boolean;
     directorSceneId?: string;
     directorShotId?: string;
     directorPreviewNodeId?: string;

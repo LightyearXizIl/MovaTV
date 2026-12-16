@@ -6,8 +6,10 @@ import { WorkspaceRunningCapsule } from "@/components/layout/workspace-running-c
 import { showWorkspaceArchiveToast } from "@/components/layout/workspace-archive-toast";
 import { buildCanvasAgentMentionReferences } from "@/lib/canvas/canvas-resource-references";
 import { isEmbeddedRuntime } from "@/lib/embedded-runtime";
+import { isWebWorkspaceMode } from "@/services/workspace-mode";
 import { navigateToSettings } from "@/lib/settings-navigation";
 import { getActiveUserScope, onStorageNamespaceChange } from "@/lib/user-scope";
+import type { AssistantComposerRequest } from "@/pages/canvas/canvas-assistant-director-actions";
 import { CanvasAssistantSidebar, type AssistantPageStarter } from "@/pages/canvas/canvas-assistant-sidebar";
 import { useCanvasAssistant } from "@/pages/canvas/use-canvas-assistant";
 import { useCanvasAssistantContinuation } from "@/pages/canvas/use-canvas-assistant-continuation";
@@ -27,7 +29,10 @@ import { deriveCanvasTitle as derivePromptCanvasTitle } from "@/lib/canvas/deriv
 import { useAppearanceStore } from "@/stores/use-appearance-store";
 import { useWorkspaceMultiProjectStore } from "@/stores/use-workspace-multi-project-store";
 import type { CanvasConnection, CanvasNodeData } from "@/types/canvas";
+import { useShowcaseCatalog } from "@/services/api/showcase";
 import { CreateAgentTitle } from "./create-agent-title-reel";
+import { CREATE_SHOWCASE_CASES, type CreateShowcaseCase } from "./create-showcase-cases";
+import { buildShowcaseReferenceNode } from "./showcase-canvas-seed";
 import "./create-agent-home.css";
 
 const EMPTY_NODES: CanvasNodeData[] = [];
@@ -39,8 +44,16 @@ export const COMMERCIAL_WORKFLOW_STARTERS: readonly AssistantPageStarter[] = [
         skillId: "viral-video-clone",
         title: "爆款视频复刻",
         shortTitle: "爆款复刻",
-        description: "看画面听原声拆镜建分镜表，选主力模型先试样再出全片",
-        prompt: "请使用爆款视频复刻工作流：先完整拆解我提供的参考爆款视频（自动识别切点、动态画面动作、原声台词与配乐节奏），列出保留/替换清单和素材分工，默认对齐原片时长与节奏生成分镜表，确认路线与主力模型后先试样验收，再精出全片。",
+        description: "一期聚焦 15–45 秒短片：HappyWan / Seedance 2.5 元素换角与风格迁移，先试样再出片",
+        prompt: "请使用爆款视频复刻工作流（第一阶段短视频元素替换）：优先识别 15–45 秒原片能否走 HappyWan / Seedance 2.5 Flash 的 replace_element 保留运镜换主角或换商品（先分离跨语种原声、建替换主体锚点图），先跑 480p 试样验收，再升清交付。",
+    },
+    {
+        id: "short-drama-series",
+        skillId: "14811816970252",
+        title: "短剧连载创作",
+        shortTitle: "短剧连载",
+        description: "Agent 统筹全套短剧管线：剧本分镜、定妆三视图、首帧连线、配音音效、过审角标与成片交付",
+        prompt: "请作为短剧导演使用 BeefTV 纯画布统一制作管线与我共创连载项目：1) 调 project.bible.update 锁定视觉圣经、世界观与含前 3 秒强冲突钩子的本集大纲；2) 调 asset.entity.upsert 建立主角与核心场景主体卡（锁定服装锚点与专属音色，先出定妆三视图并用 canvas.image.split_grid 拆格锁定主参考）；3) 调 canvas.script.prepare 与 canvas.edge.create 在画布铺出「剧本分镜表 → 首帧图 → 视频 → 配音/BGM」完整连线工作流；4) 默认先 480p 低成本试样并用 media.check + media.review + media.transcribe 0 元体检，过关后用 canvas.media.upscale 升清，补齐专属配音/BGM、canvas.video.add_label（「AI生成」角标）与 canvas.timeline.deliver 多轨时间线交付。我的短剧想法如下：",
     },
     {
         id: "product-multilingual-ugc",
@@ -153,20 +166,24 @@ export default function CreatePage() {
     const { prepareHistory } = assistant;
     const historyStarting = !assistant.status || assistant.status.reason === "host_starting";
     useLayoutEffect(() => {
-        function fadePanelTo(opacity: number, duration: number) {
+        function fadePanelTo(opacity: number, duration: number, offsetY = 0) {
             const panel = projectPanelRef.current;
             const previous = projectFadeRef.current;
             const from = previous && panel ? Number(getComputedStyle(panel).opacity) : 1;
             previous?.cancel();
             projectFadeRef.current = null;
-            if (!panel || typeof panel.animate !== "function" || from === opacity || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-            const animation = panel.animate([{ opacity: from }, { opacity }], { duration, easing: "ease-out", fill: "both" });
+            const noMotion = document.documentElement.classList.contains("no-motion") || window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+            if (!panel || typeof panel.animate !== "function" || (from === opacity && offsetY === 0) || noMotion) return;
+            const animation = panel.animate(
+                [{ opacity: from, transform: `translate3d(0, ${offsetY}px, 0)` }, { opacity, transform: "translate3d(0, 0, 0)" }],
+                { duration, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "both" },
+            );
             projectFadeRef.current = animation;
             return animation;
         }
 
-        // After switching or changing targets mid-fade, recover from the current opacity.
-        const fadeIn = fadePanelTo(1, 150);
+        // After switching or changing targets mid-fade, recover smoothly with spring motion.
+        const fadeIn = fadePanelTo(1, 220, 6);
         if (fadeIn) void fadeIn.finished.then(() => {
             if (projectFadeRef.current !== fadeIn) return;
             fadeIn.cancel();
@@ -218,22 +235,63 @@ export default function CreatePage() {
     });
 
     const handleEnsureCanvas = useCallback(
-        async (input: { text: string; starterTitle?: string; mentionLabels?: string[] }) => {
+        async (input: {
+            text: string;
+            starterTitle?: string;
+            mentionLabels?: string[];
+            handoffToCanvas?: boolean;
+            showcaseCase?: CreateShowcaseCase;
+        }) => {
             const startCanvasId = requestedCanvasRef.current;
             const title = deriveCanvasTitle(input.text, input.starterTitle, input.mentionLabels);
-            const { id } = await createLocalCanvasProject(title);
-            if (!mountedRef.current || requestedCanvasRef.current !== startCanvasId) return "";
-            setDisplayedProject({ id, inputDraft: { identity: id, scope: getActiveUserScope(), draft: null } });
-            setSearchParams({ canvasId: id }, { replace: true });
-            return id;
+            const seededNodes = input.showcaseCase ? [buildShowcaseReferenceNode(input.showcaseCase)] : [];
+            const { id } = seededNodes.length
+                ? await createLocalCanvasProject(title, undefined, { nodes: seededNodes, connections: [] })
+                : await createLocalCanvasProject(title);
+            if (!mountedRef.current || requestedCanvasRef.current !== startCanvasId) return { id: "", seededNodeIds: [] };
+            if (!input.handoffToCanvas) {
+                setDisplayedProject({ id, inputDraft: { identity: id, scope: getActiveUserScope(), draft: null } });
+                setSearchParams({ canvasId: id }, { replace: true });
+            }
+            return { id, seededNodeIds: seededNodes.map((node) => node.id) };
         },
         [setSearchParams],
     );
 
-    const handleLocateNodes = useCallback(() => {
+    const handleHandoffToCanvas = useCallback(
+        (
+            targetCanvasId: string,
+            submission: Omit<AssistantComposerRequest, "id">,
+            focusNodeIds?: string[],
+            sourceRect?: { left: number; top: number; width: number; height: number; borderRadius?: number } | null,
+        ) => {
+            if (!targetCanvasId) return;
+            void navigate(`/canvas/${encodeURIComponent(targetCanvasId)}`, {
+                state: {
+                    openAssistant: true,
+                    fromLaunchpad: true,
+                    autoFollow: true,
+                    launchpadSubmission: submission,
+                    ...(focusNodeIds?.length ? { focusNodeIds } : {}),
+                    ...(sourceRect ? { handoffSourceRect: sourceRect } : {}),
+                },
+            });
+        },
+        [navigate],
+    );
+
+    const handleLocateNodes = useCallback((nodeIds?: string[]) => {
         if (!canvasId) return;
-        void navigate(`/canvas/${encodeURIComponent(canvasId)}`);
+        void navigate(`/canvas/${encodeURIComponent(canvasId)}`, {
+            state: {
+                openAssistant: true,
+                fromLaunchpad: true,
+                ...(nodeIds?.length ? { focusNodeIds: nodeIds } : {}),
+            },
+        });
     }, [canvasId, navigate]);
+
+    const { data: showcaseCases = CREATE_SHOWCASE_CASES } = useShowcaseCatalog();
 
     const canvasTitle = resolveCanvasProjectDisplayTitle(activeProject, localProjects, "创作");
     const handleRenameProject = async (title: string) => {
@@ -272,15 +330,35 @@ export default function CreatePage() {
     const pageHeaderActions = canvasId ? (
         <Link
             to={`/canvas/${encodeURIComponent(canvasId)}`}
+            state={{ openAssistant: true, fromLaunchpad: true }}
             className="canvas-assistant-page-primary-btn"
-            aria-label="在画布中打开"
         >
             <ArrowUpRight size={14} aria-hidden="true" />
-            <span className="canvas-assistant-open-canvas-label" aria-hidden="true">
-                <span>在画布中打开</span>
-            </span>
+            <span className="canvas-assistant-open-canvas-label">在画布中打开</span>
         </Link>
     ) : null;
+
+    const webMode = isWebWorkspaceMode();
+    const pageStarters = useMemo(() => {
+        if (!webMode) return COMMERCIAL_WORKFLOW_STARTERS;
+        return COMMERCIAL_WORKFLOW_STARTERS.map((item) => {
+            if (item.id === "talking-head-auto-edit") {
+                return {
+                    ...item,
+                    description: "云端去气口与智能字幕，标出枯燥段一键补 B-Roll",
+                    prompt: "请使用口播视频自动精剪包装工作流：基于云端媒体引擎去除口播素材里的静音气口与卡顿、自动转写高亮字幕，并标记出画面单调的枯燥段给出可一键补充的 B-Roll 方案。",
+                };
+            }
+            if (item.id === "beeftv-drama-precheck") {
+                return {
+                    ...item,
+                    description: "查红线、同质化与画面穿帮，云端转写台词并出整改报告",
+                    prompt: "请使用微短剧过审与精品预检工作流：先云端转写并体检我上传的视频黑场静音与台词，排查违规红线、低质同质化套路、字幕错别字与画面穿帮，并输出分级整改报告。",
+                };
+            }
+            return item;
+        });
+    }, [webMode]);
 
     return (
         <CanvasAssistantSidebar
@@ -292,12 +370,14 @@ export default function CreatePage() {
             canvasTitle={canvasTitle}
             heroEyebrow={heroEyebrow}
             heroTitle={canvasId ? canvasTitle : <CreateAgentTitle brandName={brandName} />}
-            pageStarters={COMMERCIAL_WORKFLOW_STARTERS}
+            pageStarters={pageStarters}
+            pageShowcaseCases={showcaseCases}
             initialPrompt={switchingProject ? undefined : initialPrompt}
             initialSkillId={switchingProject ? undefined : initialSkillId}
             pageHeaderActions={pageHeaderActions}
             onRenameProject={activeProject && !embedded ? handleRenameProject : undefined}
             onEnsureCanvas={handleEnsureCanvas}
+            onHandoffToCanvas={handleHandoffToCanvas}
             onSkillsLoaded={setAddedSkills}
             dockable={false}
             readOnly={embedded}

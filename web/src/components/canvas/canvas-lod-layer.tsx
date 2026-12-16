@@ -6,6 +6,7 @@ import { canvasLodThumbnailKey, clearCanvasLodThumbnails, getCanvasLodThumbnail,
 import { subscribeCanvasGraphicsViewportPreview, subscribeCanvasNodeDragPreview } from "@/lib/canvas/canvas-live-viewport";
 import { sortCanvasNodesByStackOrder, type CanvasNodeStackOrder } from "@/lib/canvas/canvas-node-stack-order";
 import type { CanvasTheme } from "@/lib/canvas-theme";
+import { canvasNodeSupportsTransparency } from "@/lib/media-transparency";
 import { CanvasNodeType, type CanvasNodeData, type ViewportTransform } from "@/types/canvas";
 
 type CanvasLodLayerProps = {
@@ -42,6 +43,34 @@ const NODE_MARKS = new Map<string, string>([
 ]);
 const DEFAULT_NODE_MARK = "M12 3l9 9-9 9-9-9z";
 const nodeMarkPaths = new Map<string, Path2D>();
+const alphaCheckerPatternCache = new WeakMap<CanvasRenderingContext2D, Map<string, CanvasPattern | null>>();
+
+function getLodAlphaCheckerPattern(context: CanvasRenderingContext2D, colorA: string, colorB: string): CanvasPattern | null {
+    if (typeof document === "undefined" || typeof context.createPattern !== "function") return null;
+    const key = `${colorA}|${colorB}`;
+    let byKey = alphaCheckerPatternCache.get(context);
+    if (!byKey) {
+        byKey = new Map();
+        alphaCheckerPatternCache.set(context, byKey);
+    }
+    if (byKey.has(key)) return byKey.get(key) ?? null;
+    const tile = document.createElement("canvas");
+    tile.width = 16;
+    tile.height = 16;
+    const tileCtx = tile.getContext("2d");
+    if (!tileCtx) {
+        byKey.set(key, null);
+        return null;
+    }
+    tileCtx.fillStyle = colorA;
+    tileCtx.fillRect(0, 0, 16, 16);
+    tileCtx.fillStyle = colorB;
+    tileCtx.fillRect(0, 0, 8, 8);
+    tileCtx.fillRect(8, 8, 8, 8);
+    const pattern = context.createPattern(tile, "repeat");
+    byKey.set(key, pattern);
+    return pattern;
+}
 
 function lodPixelRatio() {
     return Math.min(2, Math.max(1, window.devicePixelRatio || 1));
@@ -128,6 +157,11 @@ export function CanvasLodLayer(props: CanvasLodLayerProps) {
                 const thumbnail = getCanvasLodThumbnail(node, requestRedraw, allowQueue);
                 if (thumbnail && thumbnail !== "failed") {
                     const rect = canvasLodContainRect(box, thumbnail.width, thumbnail.height, Boolean(node.metadata?.freeResize));
+                    if (node.type === CanvasNodeType.Image && canvasNodeSupportsTransparency(node)) {
+                        const pattern = getLodAlphaCheckerPattern(context, theme.canvas.alphaCheckerA, theme.canvas.alphaCheckerB);
+                        context.fillStyle = pattern || theme.canvas.alphaCheckerA;
+                        fillBox(context, rect, radius);
+                    }
                     context.drawImage(thumbnail.source, rect.x, rect.y, rect.width, rect.height);
                 } else {
                     context.fillStyle = theme.node.stroke;
@@ -154,7 +188,8 @@ export function CanvasLodLayer(props: CanvasLodLayerProps) {
                 strokeBox(context, { x: x - 2 * pixel, y: y - 2 * pixel, width: w + 4 * pixel, height: h + 4 * pixel }, radius);
             }
             if (node.type !== CanvasNodeType.Upscale && !propsRef.current.pinnedNodeIds?.has(node.id) && !node.metadata?.reusableWorkflow) {
-                drawNodeTitle(context, node.title, box, k, selectedNodeIds.has(node.id) ? theme.node.text : theme.node.label);
+                const isSelected = selectedNodeIds.has(node.id);
+                drawNodeTitle(context, node.title, box, k, isSelected ? theme.node.text : theme.node.label, isSelected);
             }
         }
     }, []);
@@ -462,19 +497,41 @@ function drawNodeMark(context: CanvasRenderingContext2D, box: { x: number; y: nu
     context.restore();
 }
 
-function drawNodeTitle(context: CanvasRenderingContext2D, title: string, box: { x: number; y: number; width: number; height: number }, k: number, color: string) {
+function drawNodeTitle(
+    context: CanvasRenderingContext2D,
+    title: string,
+    box: { x: number; y: number; width: number; height: number },
+    k: number,
+    color: string,
+    selected = false,
+) {
     const trimmed = title?.trim();
-    if (!trimmed || box.width * k < 28 || typeof context.fillText !== "function") return;
+    const screenWidth = box.width * k;
+    if (!trimmed || (!selected && screenWidth < 64) || screenWidth < 20 || typeof context.fillText !== "function") return;
     const fontPx = 11 / k;
-    const maxWidth = Math.max(box.width, Math.min(180 / k, box.width * 1.35));
+    const maxWidth = selected
+        ? Math.max(box.width, Math.min(200 / k, box.width * 1.45))
+        : Math.max(0, box.width - 4 / k);
+    if (maxWidth <= 0) return;
     context.save();
     context.font = `500 ${fontPx}px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif`;
     context.fillStyle = color;
     context.textBaseline = "bottom";
     let label = trimmed;
     if (typeof context.measureText === "function" && context.measureText(label).width > maxWidth) {
-        const approxChars = Math.max(4, Math.floor((maxWidth / Math.max(1, context.measureText(label).width)) * label.length) - 1);
-        label = `${label.slice(0, approxChars)}…`;
+        const ellipsisWidth = context.measureText("…").width;
+        if (ellipsisWidth >= maxWidth) {
+            context.restore();
+            return;
+        }
+        let end = Math.min(
+            label.length - 1,
+            Math.max(1, Math.floor(((maxWidth - ellipsisWidth) / Math.max(1, context.measureText(label).width)) * label.length)),
+        );
+        while (end > 1 && context.measureText(`${label.slice(0, end)}…`).width > maxWidth) {
+            end -= 1;
+        }
+        label = `${label.slice(0, end)}…`;
     }
     context.fillText(label, box.x, box.y - 5 / k, maxWidth);
     context.restore();

@@ -9,8 +9,10 @@ import (
 	"gorm.io/gorm"
 	"infinite-canvas/backend/internal/agentops"
 	"infinite-canvas/backend/internal/appearance"
+	"infinite-canvas/backend/internal/asset"
 	"infinite-canvas/backend/internal/assistantruntime"
 	"infinite-canvas/backend/internal/beeftv"
+	"infinite-canvas/backend/internal/cloudspace"
 	"infinite-canvas/backend/internal/cloudsync"
 	"infinite-canvas/backend/internal/conversation"
 	"infinite-canvas/backend/internal/diagnostics"
@@ -20,7 +22,9 @@ import (
 	"infinite-canvas/backend/internal/model"
 	"infinite-canvas/backend/internal/modelcatalog"
 	localtask "infinite-canvas/backend/internal/task"
+	"infinite-canvas/backend/internal/storagecleanup"
 	"infinite-canvas/backend/internal/textreplay"
+	"infinite-canvas/backend/internal/webauth"
 	"infinite-canvas/backend/internal/websearch"
 	"infinite-canvas/backend/internal/workspace"
 	"infinite-canvas/backend/internal/workspacesettings"
@@ -63,6 +67,9 @@ type RuntimeDependencies struct {
 	TextReplay  textreplay.API
 	BeefTV            *beeftv.Service
 	CloudSync         *cloudsync.Service
+	CloudSpace        *cloudspace.Service
+	CloudMedia        asset.CloudMediaBackend
+	StorageCleanup    *storagecleanup.Service
 	WebSearch         *websearch.Service
 	WorkspaceSettings *workspacesettings.Service
 	Eagle             *eagle.Client
@@ -78,6 +85,9 @@ type RuntimeDependencies struct {
 	// DesktopTrust verifies both the launch token and the separate Wails UI bootstrap credential.
 	// 桌面形态用它代替开发引导开关签发 UI 会话；服务端形态为 nil。
 	DesktopTrust func(*http.Request) bool
+	// WebMode and WebAuth configure multi-tenant ProfileWeb cookie + OAuth session handling.
+	WebMode bool
+	WebAuth *webauth.Service
 	// OnAgentOpsRegistry receives the registered ops registry so bootstrap can
 	// attach the mounted BusinessGateway after all API routes are registered.
 	OnAgentOpsRegistry func(*agentops.Registry)

@@ -1,12 +1,13 @@
 import { useRef, useState } from "react";
 import { Button, Dropdown, Popover, type MenuProps } from "antd";
-import { AudioLines, Box, CheckCheck, Copy, Download, FileText, FileX2, FolderOpen, Lock, MapPin, MoreHorizontal, Package, PencilLine, Play, ShieldCheck, Trash2, UserRound, Volume2 } from "lucide-react";
+import { AudioLines, Box, CheckCheck, Copy, Download, FileText, FileX2, FolderOpen, Lock, MapPin, MoreHorizontal, Package, PencilLine, Play, ShieldCheck, Sparkles, Trash2, UserRound, Volume2 } from "lucide-react";
 
 import { AssetMediaPreview } from "@/components/asset-media-preview";
 import { AssetLibraryCard, AssetLibraryCardMedia } from "@/components/assets/asset-library-card";
 import { formatAssetClock } from "@/components/assets/asset-detail-drawer";
 import { CachedResourceImage } from "@/components/cached-resource-image";
 import { entityCardCover, entityCardHasVoice, entityCardIsLocked, entityCardIsProjectExclusive, entityCardRepresentations, entityCardVersion, entityCardVersionLabel, entityCategoryLabel, normalizeEntityCategory } from "@/lib/entity-card";
+import { assetSupportsTransparency } from "@/lib/media-transparency";
 import { usePluginSlot } from "@/lib/plugins/slot-registry";
 import type { Asset, AssetKind } from "@/stores/use-asset-store";
 import { assetKindIcons, audioWaveBars, formatAssetTime, type LibraryAsset } from "./assets-shared";
@@ -15,6 +16,7 @@ export function buildAssetCardMenuItems({
     asset,
     folderOptions,
     pluginItemActions,
+    onCreateWithAsset,
     onEditEntity,
     onStartRename,
     onCopy,
@@ -25,6 +27,7 @@ export function buildAssetCardMenuItems({
     asset: LibraryAsset;
     folderOptions: Array<{ label: string; value: string }>;
     pluginItemActions: Array<{ entryId: string; payload: { icon?: React.ReactNode; label: string; onSelect: (asset: Asset) => unknown } }>;
+    onCreateWithAsset?: (asset: LibraryAsset) => void;
     onEditEntity?: () => void;
     onStartRename: () => void;
     onCopy: (asset: LibraryAsset) => void;
@@ -33,6 +36,7 @@ export function buildAssetCardMenuItems({
     onOpenDeleteConfirm: () => void;
 }): NonNullable<MenuProps["items"]> {
     return [
+        ...(onCreateWithAsset ? [{ key: "create-with-asset", icon: <Sparkles className="size-3.5" />, label: "用它去创作", onClick: () => onCreateWithAsset(asset) }] : []),
         ...(asset.kind === "entity" && onEditEntity ? [{ key: "edit-entity", icon: <UserRound className="size-3.5" />, label: "编辑主体卡", onClick: onEditEntity }] : []),
         { key: "rename", icon: <PencilLine className="size-3.5" />, label: "重命名", onClick: onStartRename },
         ...(asset.kind === "text" ? [{ key: "copy", icon: <Copy className="size-3.5" />, label: "复制文本", onClick: () => void onCopy(asset) }] : []),
@@ -57,6 +61,7 @@ export function AssetCard({
     deletePending,
     onSelect,
     onOpen,
+    onCreateWithAsset,
     onRename,
     onCopy,
     onDownload,
@@ -72,6 +77,7 @@ export function AssetCard({
     deletePending: boolean;
     onSelect: (selected: boolean) => void;
     onOpen: () => void;
+    onCreateWithAsset?: (asset: LibraryAsset) => void;
     onRename: (title: string) => Promise<void>;
     onCopy: (asset: LibraryAsset) => void;
     onDownload: (asset: LibraryAsset) => void;
@@ -105,6 +111,7 @@ export function AssetCard({
         asset,
         folderOptions,
         pluginItemActions,
+        onCreateWithAsset,
         onEditEntity: asset.kind === "entity" ? onOpen : undefined,
         onStartRename: () => { setRenameDraft(asset.title); setRenaming(true); },
         onCopy,
@@ -143,6 +150,7 @@ export function AssetCard({
                 selected={selected}
                 onSelect={onSelect}
                 onOpen={onOpen}
+                onCreateWithAsset={onCreateWithAsset}
                 menuItems={menuItems}
                 menuOpen={menuOpen}
                 onMenuOpenChange={(open) => {
@@ -175,6 +183,7 @@ function AssetCover({
     selected,
     onSelect,
     onOpen,
+    onCreateWithAsset,
     menuItems,
     menuOpen,
     onMenuOpenChange,
@@ -184,6 +193,7 @@ function AssetCover({
     selected: boolean;
     onSelect: (selected: boolean) => void;
     onOpen: () => void;
+    onCreateWithAsset?: (asset: LibraryAsset) => void;
     menuItems: MenuProps["items"];
     menuOpen: boolean;
     onMenuOpenChange: (open: boolean) => void;
@@ -194,6 +204,7 @@ function AssetCover({
     const clock = asset.kind === "video" || asset.kind === "audio" ? formatAssetClock(asset.data.durationMs) : null;
     const showPlay = asset.kind === "video";
     const isLight = asset.kind === "audio" || asset.kind === "text" || asset.kind === "model";
+    const transparentImage = assetSupportsTransparency(asset);
     return (
         <AssetLibraryCardMedia className={isLight ? "assets-cover is-light" : "assets-cover"}>
             <button type="button" className="assets-cover-link" onClick={onOpen} aria-label={`查看素材：${asset.title}`}>
@@ -209,7 +220,7 @@ function AssetCover({
                     <AssetMediaPreview
                         asset={asset}
                         alt={asset.title}
-                        className="assets-cover-media"
+                        className={transparentImage ? "assets-cover-media media-alpha-checker" : "assets-cover-media"}
                         fallback={
                             <div className="assets-cover-fallback">
                                 <KindIcon className="size-7" />
@@ -225,6 +236,21 @@ function AssetCover({
                 ) : null}
             </button>
             {clock ? <span className="assets-cover-clock">{clock}</span> : null}
+            {onCreateWithAsset ? (
+                <button
+                    type="button"
+                    className="assets-cover-create-btn"
+                    aria-label={`用「${asset.title}」去创作`}
+                    title="带着这个素材直接去创作（画布里打 @ 也能随时引用）"
+                    onClick={(event) => {
+                        event.stopPropagation();
+                        onCreateWithAsset(asset);
+                    }}
+                >
+                    <Sparkles className="size-3" />
+                    <span>去创作</span>
+                </button>
+            ) : null}
             <input type="checkbox" checked={selected} onClick={(event) => event.stopPropagation()} onChange={(event) => onSelect(event.target.checked)} className="assets-select-check" aria-label={`选择 ${asset.title}`} />
             <Dropdown overlayClassName="asset-actions-menu" trigger={["click"]} open={menuOpen} onOpenChange={onMenuOpenChange} menu={{ items: menuItems, onClick: ({ key }) => onMenuAction(key) }}>
                 <button
@@ -297,32 +323,32 @@ function EntityCardCover({ asset }: { asset: LibraryAsset & { kind: "entity" } }
                 </div>
             )}
             <div className="pointer-events-none absolute bottom-2 left-2 right-2 z-10 flex flex-wrap items-center gap-1">
-                <span className="inline-flex items-center gap-1 rounded bg-black/70 px-1.5 py-0.5 text-[11px] font-medium text-white backdrop-blur-sm">
+                <span className="inline-flex items-center gap-1 rounded bg-black/80 px-1.5 py-0.5 text-[11px] font-medium text-white">
                     <FallbackIcon className="size-3" />
                     <span>{entityCategoryLabel(category)}</span>
                 </span>
-                <span className="rounded bg-black/65 px-1.5 py-0.5 text-[11px] font-semibold tabular-nums text-white backdrop-blur-sm">
+                <span className="rounded bg-black/78 px-1.5 py-0.5 text-[11px] font-semibold tabular-nums text-white">
                     {entityCardVersionLabel(entityCardVersion(asset))}
                 </span>
                 {entityCardIsLocked(asset) ? (
-                    <span className="inline-flex items-center gap-0.5 rounded bg-amber-600/85 px-1.5 py-0.5 text-[11px] font-medium text-white backdrop-blur-sm">
+                    <span className="inline-flex items-center gap-0.5 rounded bg-amber-600/95 px-1.5 py-0.5 text-[11px] font-medium text-white">
                         <Lock className="size-3" />
                         <span>已锁</span>
                     </span>
                 ) : null}
                 {entityCardIsProjectExclusive(asset) ? (
-                    <span className="inline-flex items-center gap-0.5 rounded bg-sky-600/85 px-1.5 py-0.5 text-[11px] font-medium text-white backdrop-blur-sm">
+                    <span className="inline-flex items-center gap-0.5 rounded bg-sky-600/95 px-1.5 py-0.5 text-[11px] font-medium text-white">
                         <ShieldCheck className="size-3" />
                         <span>专属</span>
                     </span>
                 ) : null}
                 {repCount > 1 ? (
-                    <span className="rounded bg-black/65 px-1.5 py-0.5 text-[11px] text-white/90 tabular-nums backdrop-blur-sm">
+                    <span className="rounded bg-black/78 px-1.5 py-0.5 text-[11px] text-white/95 tabular-nums">
                         {repCount} 图
                     </span>
                 ) : null}
                 {hasVoice ? (
-                    <span className="inline-flex items-center gap-0.5 rounded bg-emerald-600/85 px-1.5 py-0.5 text-[11px] font-medium text-white backdrop-blur-sm">
+                    <span className="inline-flex items-center gap-0.5 rounded bg-emerald-600/95 px-1.5 py-0.5 text-[11px] font-medium text-white">
                         <Volume2 className="size-3" />
                         <span>音色</span>
                     </span>
@@ -337,6 +363,7 @@ export function AssetsBatchBar({
     allSelected,
     onSelectAll,
     onClear,
+    onOrganizeWithAgent,
     onExport,
     onDelete,
     folderOptions,
@@ -346,6 +373,7 @@ export function AssetsBatchBar({
     allSelected: boolean;
     onSelectAll: () => void;
     onClear: () => void;
+    onOrganizeWithAgent?: () => void;
     onExport: () => void;
     onDelete: () => void;
     folderOptions: Array<{ label: string; value: string }>;
@@ -363,6 +391,11 @@ export function AssetsBatchBar({
                 <Button size="small" onClick={onClear}>
                     取消选择
                 </Button>
+                {onOrganizeWithAgent ? (
+                    <Button size="small" icon={<Sparkles className="size-3.5" />} onClick={onOrganizeWithAgent}>
+                        让 Agent 整理
+                    </Button>
+                ) : null}
                 <Button size="small" icon={<Download className="size-3.5" />} onClick={onExport}>
                     导出
                 </Button>

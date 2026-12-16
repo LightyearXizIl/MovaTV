@@ -313,3 +313,87 @@ func TestServiceTaskWorkerConcurrencyValidationAndPersistence(t *testing.T) {
 		t.Fatalf("reloaded TaskWorkerConcurrency = %d, want 50", got)
 	}
 }
+
+func TestServiceCloudSyncConcurrencyDefaultValidationAndPersistence(t *testing.T) {
+	dataDir := t.TempDir()
+	svc := NewService(dataDir)
+	if got := svc.CloudSyncConcurrency(); got != DefaultCloudSyncConcurrency {
+		t.Fatalf("default CloudSyncConcurrency = %d, want %d", got, DefaultCloudSyncConcurrency)
+	}
+	for _, bad := range []int{0, -1, 13, 100} {
+		v := bad
+		if _, err := svc.Update(Patch{CloudSyncConcurrency: &v}); !errors.Is(err, ErrValidation) {
+			t.Fatalf("CloudSyncConcurrency=%d should be rejected, got %v", bad, err)
+		}
+	}
+	if svc.CloudSyncConcurrency() != DefaultCloudSyncConcurrency {
+		t.Fatalf("rejected updates must not change the value, got %d", svc.CloudSyncConcurrency())
+	}
+	v := 10
+	snap, err := svc.Update(Patch{CloudSyncConcurrency: &v})
+	if err != nil {
+		t.Fatalf("update CloudSyncConcurrency=10 failed: %v", err)
+	}
+	if snap.Preferences.CloudSyncConcurrency != 10 || svc.CloudSyncConcurrency() != 10 {
+		t.Fatalf("persisted CloudSyncConcurrency = %d / %d, want 10", snap.Preferences.CloudSyncConcurrency, svc.CloudSyncConcurrency())
+	}
+	if got := NewService(dataDir).CloudSyncConcurrency(); got != 10 {
+		t.Fatalf("reloaded CloudSyncConcurrency = %d, want 10", got)
+	}
+}
+
+func TestServiceAutoDownloadUpdatesDefaultAndPersistence(t *testing.T) {
+	dataDir := t.TempDir()
+	// Legacy preference files missing autoDownloadUpdates must inherit default true.
+	raw := `{"revision":3,"preferences":{"theme":"dark","taskCompletionSound":false}}`
+	if err := os.WriteFile(filepath.Join(dataDir, PreferencesFileName), []byte(raw), 0o600); err != nil {
+		t.Fatalf("write legacy prefs: %v", err)
+	}
+	svc := NewService(dataDir)
+	snap, err := svc.Get()
+	if err != nil {
+		t.Fatalf("Get() err = %v", err)
+	}
+	if !snap.Preferences.AutoDownloadUpdates {
+		t.Fatal("expected missing autoDownloadUpdates to inherit default true")
+	}
+
+	off := false
+	updated, err := svc.Update(Patch{AutoDownloadUpdates: &off})
+	if err != nil {
+		t.Fatalf("Update(AutoDownloadUpdates=false) err = %v", err)
+	}
+	if updated.Preferences.AutoDownloadUpdates {
+		t.Fatal("expected AutoDownloadUpdates to persist false")
+	}
+	reloaded, err := NewService(dataDir).Get()
+	if err != nil {
+		t.Fatalf("reloaded Get() err = %v", err)
+	}
+	if reloaded.Preferences.AutoDownloadUpdates {
+		t.Fatal("expected reloaded AutoDownloadUpdates to remain false")
+	}
+}
+
+func TestServiceCloseWindowBehaviorDefaultValidationAndPersistence(t *testing.T) {
+	dataDir := t.TempDir()
+	svc := NewService(dataDir)
+	if got := svc.CloseWindowBehavior(); got != CloseWindowBehaviorTray {
+		t.Fatalf("default CloseWindowBehavior = %q, want %q", got, CloseWindowBehaviorTray)
+	}
+	bad := "minimize_invalid"
+	if _, err := svc.Update(Patch{CloseWindowBehavior: &bad}); !errors.Is(err, ErrValidation) {
+		t.Fatalf("expected ErrValidation for invalid closeWindowBehavior, got %v", err)
+	}
+	quit := "QUIT"
+	snap, err := svc.Update(Patch{CloseWindowBehavior: &quit})
+	if err != nil {
+		t.Fatalf("Update(CloseWindowBehavior=quit) err = %v", err)
+	}
+	if snap.Preferences.CloseWindowBehavior != CloseWindowBehaviorQuit || svc.CloseWindowBehavior() != CloseWindowBehaviorQuit {
+		t.Fatalf("persisted CloseWindowBehavior = %q / %q, want %q", snap.Preferences.CloseWindowBehavior, svc.CloseWindowBehavior(), CloseWindowBehaviorQuit)
+	}
+	if got := NewService(dataDir).CloseWindowBehavior(); got != CloseWindowBehaviorQuit {
+		t.Fatalf("reloaded CloseWindowBehavior = %q, want %q", got, CloseWindowBehaviorQuit)
+	}
+}

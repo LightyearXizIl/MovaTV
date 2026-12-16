@@ -60,6 +60,7 @@ beforeAll(async () => {
             if (path === "/api/assistant/active-summary") {
                 return ok({
                     hostReachable: true,
+                    conversationCanvasIds: ["proj-agent", "proj-gpu", "proj-approval", "proj-idle"],
                     sessions: [
                         { canvasId: "proj-agent", sessionId: "durable:s-agent", turnId: "turn-agent-1", busy: true, phase: "running" },
                         { canvasId: "proj-approval", sessionId: "durable:s-approval", turnId: "turn-approval-1", busy: true, phase: "approval", pendingApprovalCount: 1 },
@@ -332,7 +333,7 @@ test("switching between empty projects keeps the animated prompt mounted", async
     }
 });
 
-test("the first prompt appears in the newly created project's conversation", async () => {
+test("the first prompt hands off into the newly created canvas with auto-follow enabled", async () => {
     const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
     const reply = (data: unknown) => ({ json: { code: 0, data } });
     const created: string[] = [];
@@ -349,12 +350,13 @@ test("the first prompt appears in the newly created project's conversation", asy
         const prompt = "给新项目写一段预告";
         await page.getByRole("textbox", { name: "给助手的消息" }).fill(prompt);
         await page.getByRole("button", { name: "发送", exact: true }).click();
-        const sentPrompt = page.getByRole("region", { name: "对话消息" }).getByText(prompt, { exact: true });
-        await sentPrompt.waitFor({ timeout: 5000 });
-        const canvasId = new URL(await page.getByRole("link", { name: "在画布中打开" }).getAttribute("href") ?? "", page.url()).pathname.split("/").at(-1);
+        const stage = page.locator('[data-testid="canvas-stage"][data-handoff-from-launchpad="true"]');
+        await stage.waitFor({ timeout: 5000 });
+        const canvasId = await stage.getAttribute("data-canvas-id");
         expect(canvasId).toBeTruthy();
         expect(created).toEqual([canvasId]);
-        expect(await sentPrompt.count()).toBe(1);
+        expect(await stage.getAttribute("data-handoff-prompt")).toBe(prompt);
+        expect(await stage.getAttribute("data-handoff-auto-follow")).toBe("true");
     } finally {
         await page.close();
     }
@@ -511,6 +513,41 @@ test("Agent title can rename the current project in place and stays aligned with
         await header.getByRole("button", { name: "雨夜分镜 · 最终版", exact: true }).waitFor();
         await page.waitForFunction(() => !document.querySelector(".canvas-assistant-project-title-button")?.hasAttribute("aria-disabled"));
         expect(savedTitles.at(-1)).toEqual({ id: "proj-gpu", title: "雨夜分镜 · 最终版" });
+    } finally {
+        await page.close();
+    }
+});
+
+test("Plan A: canvas-only project opens directly in canvas from home, while Agent project shows visible open-canvas label and opens canvas on second click", async () => {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, reducedMotion: "reduce" });
+    const reply = (data: unknown) => ({ json: { code: 0, data } });
+    try {
+        await page.route("**/api/assistant/status", route => route.fulfill(reply({ available: true })));
+        await page.route("**/api/assistant/sessions?*", route => route.fulfill(reply({ currentSessionId: null, sessions: [] })));
+        await page.route("**/api/assistant/history?*", route => route.fulfill(reply({ sessionId: null, turns: [] })));
+        await page.goto(`${server.url}?route=/&agentSwitchFixture`);
+
+        // 1. Clicking a project with no Agent conversation from "/" navigates straight to /canvas/<id>.
+        await page.getByRole("button", { name: "未命名画布项目", exact: true }).click();
+        await page.locator('[data-testid="canvas-stage"][data-canvas-id="proj-canvas-only"]').waitFor({ timeout: 5000 });
+
+        // Return to "/" and click a project that HAS Agent conversation history -> stays on /?canvasId=proj-gpu with visible label.
+        await page.goto(`${server.url}?route=/&agentSwitchFixture`);
+        await page.getByRole("heading", { name: /一起创作/ }).waitFor();
+        await page.getByRole("button", { name: "赛博雨夜分镜批量生成", exact: true }).click();
+        const openCanvasLink = page.locator(".canvas-assistant-header").getByRole("link", { name: "在画布中打开" });
+        await openCanvasLink.waitFor({ timeout: 5000 });
+        const labelMetrics = await openCanvasLink.locator(".canvas-assistant-open-canvas-label").evaluate((el) => {
+            const rect = el.getBoundingClientRect();
+            const style = getComputedStyle(el);
+            return { width: rect.width, opacity: Number(style.opacity) };
+        });
+        expect(labelMetrics.width).toBeGreaterThan(40);
+        expect(labelMetrics.opacity).toBe(1);
+
+        // 2. Clicking the already-selected Agent project a second time enters its canvas directly.
+        await page.getByRole("region", { name: "项目列表" }).getByRole("button", { name: "赛博雨夜分镜批量生成", exact: true }).click();
+        await page.locator('[data-testid="canvas-stage"][data-canvas-id="proj-gpu"]').waitFor({ timeout: 5000 });
     } finally {
         await page.close();
     }
@@ -881,7 +918,7 @@ test("canvas route supports pinnable multi-project left sidebar, displays GPU ge
         await sidebar.waitFor({ state: "visible" });
         const gpuRow = sidebar.locator(".workspace-active-project-row").filter({ hasText: "赛博雨夜分镜批量生成" });
         await gpuRow.hover();
-        const archiveBtn = sidebar.getByRole("button", { name: "归档项目 赛博雨夜分镜批量生成" });
+        const archiveBtn = sidebar.getByRole("button", { name: "归档画布 赛博雨夜分镜批量生成" });
         expect(await archiveBtn.count()).toBe(1);
         expect(await archiveBtn.isDisabled()).toBe(true);
         const moreBtn = sidebar.getByRole("button", { name: "更多选项 赛博雨夜分镜批量生成" });
@@ -894,9 +931,9 @@ test("canvas route supports pinnable multi-project left sidebar, displays GPU ge
         expect(moreMenuText).toContain("重命名");
         expect(moreMenuText).toContain("创建副本");
         expect(moreMenuText).toContain("下载全部素材");
-        expect(moreMenuText).toContain("导出项目");
-        expect(moreMenuText).toContain("归档项目（运行中不可归档）");
-        expect(moreMenuText).toContain("删除项目");
+        expect(moreMenuText).toContain("导出画布");
+        expect(moreMenuText).toContain("归档画布（运行中不可归档）");
+        expect(moreMenuText).toContain("删除画布");
         await page.keyboard.press("Escape");
         await rowDropdown.waitFor({ state: "hidden" });
 
@@ -909,9 +946,9 @@ test("canvas route supports pinnable multi-project left sidebar, displays GPU ge
         expect(ctxMenuText).toContain("切到 Agent 对话");
         expect(ctxMenuText).toContain("重命名");
         expect(ctxMenuText).toContain("创建副本");
-        expect(ctxMenuText).toContain("导出项目");
-        expect(ctxMenuText).toContain("归档项目");
-        expect(ctxMenuText).toContain("删除项目");
+        expect(ctxMenuText).toContain("导出画布");
+        expect(ctxMenuText).toContain("归档画布");
+        expect(ctxMenuText).toContain("删除画布");
         await page.keyboard.press("Escape");
         await rowDropdown.waitFor({ state: "hidden" });
 

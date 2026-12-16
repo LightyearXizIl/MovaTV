@@ -52,6 +52,10 @@ export let apiBaseURL = import.meta.env.VITE_CANVAS_BACKEND_URL || "/api";
 // 没有超时会让启动水合一直停留在 loading，Playwright 和用户都看不到页面。
 export const apiClient = axios.create({ baseURL: apiBaseURL, withCredentials: true, timeout: 4_000 });
 
+export function configureWebApiRuntime(webMode: boolean) {
+    apiClient.defaults.timeout = webMode ? 20_000 : 4_000;
+}
+
 export function configureApiRuntime(baseURL: string, launchToken?: string, uiBootstrapToken?: string) {
     apiBaseURL = baseURL;
     apiClient.defaults.baseURL = baseURL;
@@ -160,9 +164,13 @@ const STANDARD_WORKSPACE_OP_TIMEOUT_MS = 15_000;
 const LONG_WORKSPACE_OPS = new Set([
     "canvas.video.add_label",
     "canvas.video.extract_frames",
+    "canvas.video.proof_reel",
     "canvas.video.separate_audio",
     "canvas.video.split_shots",
     "canvas.video.smart_erase",
+    "canvas.timeline.render",
+    "canvas.timeline.render_adhoc",
+    "canvas.timeline.deliver",
     "canvas.image.split_grid",
     "canvas.media.upscale",
     "canvas.project.export",
@@ -172,6 +180,10 @@ const LONG_WORKSPACE_OPS = new Set([
     "media.review",
     "media.analyze_facts",
     "media.transcribe",
+    "director.stage.create",
+    "director.stage.inspect",
+    "director.export.pack",
+    "director.prop.generate_3d",
     "task.wait",
 ]);
 
@@ -200,7 +212,7 @@ function isResourceUploadRequest(method: string, url: string) {
     // can stream megabytes to disk or wait behind concurrent SQLite autosave writes;
     // they must never inherit the 4s startup probe timeout.
     if (method === "post") {
-        return /^\/resources(?:\/(?:import|uploads(?:\/[^/?#]+\/complete)?))?(?:[?#]|$)/.test(url);
+        return /^\/resources(?:\/(?:cloud\/(?:presign-upload|confirm)|import|uploads(?:\/[^/?#]+\/complete)?))?(?:[?#]|$)/.test(url);
     }
     return method === "put" && /^\/resources\/uploads\/[^/?#]+\/chunks\/\d+(?:[?#]|$)/.test(url);
 }

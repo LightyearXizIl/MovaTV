@@ -58,13 +58,59 @@ type canvasChangeHub struct {
 	fn func(userID, canvasID string, revision int64)
 }
 
+type cloudAdmissionHub struct {
+	mu          sync.RWMutex
+	scopeCheck  func(ctx context.Context, userID, canvasOrProjectID string) error
+	spaceKeyFor func(ctx context.Context, userID string) (string, error)
+}
+
 type Repository struct {
 	db             *gorm.DB
 	readDB         *gorm.DB
 	singleProcess  bool
 	taskHooks      *taskChangeHub
 	canvasHooks    *canvasChangeHub
+	cloudAdmission *cloudAdmissionHub
 	txCanvasEvents *[]canvasChangeEvent
+}
+
+// SetCloudTaskAdmission configures pre-transaction Cloud-Space canvas scope and
+// space-key resolution hooks used by ProfileWeb task admission and retries.
+func (r *Repository) SetCloudTaskAdmission(
+	scopeCheck func(ctx context.Context, userID, canvasOrProjectID string) error,
+	spaceKeyFor func(ctx context.Context, userID string) (string, error),
+) {
+	if r == nil {
+		return
+	}
+	if r.cloudAdmission == nil {
+		r.cloudAdmission = &cloudAdmissionHub{}
+	}
+	r.cloudAdmission.mu.Lock()
+	r.cloudAdmission.scopeCheck = scopeCheck
+	r.cloudAdmission.spaceKeyFor = spaceKeyFor
+	r.cloudAdmission.mu.Unlock()
+}
+
+func (r *Repository) HasCloudTaskAdmission() bool {
+	scopeCheck, spaceKeyFor := r.cloudAdmissionHooks()
+	return scopeCheck != nil || spaceKeyFor != nil
+}
+
+func (r *Repository) cloudAdmissionHooks() (func(context.Context, string, string) error, func(context.Context, string) (string, error)) {
+	if r == nil || r.cloudAdmission == nil {
+		return nil, nil
+	}
+	r.cloudAdmission.mu.RLock()
+	defer r.cloudAdmission.mu.RUnlock()
+	return r.cloudAdmission.scopeCheck, r.cloudAdmission.spaceKeyFor
+}
+
+func (r *Repository) stmtContext() context.Context {
+	if r != nil && r.db != nil && r.db.Statement != nil && r.db.Statement.Context != nil {
+		return r.db.Statement.Context
+	}
+	return context.Background()
 }
 
 func (r *Repository) SetOnCanvasChanged(fn func(userID, canvasID string, revision int64)) {
@@ -181,6 +227,7 @@ func (r *Repository) WithTx(tx *gorm.DB) *Repository {
 		db:             tx,
 		singleProcess:  r.SingleProcess(),
 		canvasHooks:    r.canvasHooks,
+		cloudAdmission: r.cloudAdmission,
 		txCanvasEvents: r.txCanvasEvents,
 	}
 }
@@ -207,7 +254,7 @@ type UserStorageUsage struct {
 }
 
 func New(db *gorm.DB) *Repository {
-	return &Repository{db: db, taskHooks: &taskChangeHub{}, canvasHooks: &canvasChangeHub{}}
+	return &Repository{db: db, taskHooks: &taskChangeHub{}, canvasHooks: &canvasChangeHub{}, cloudAdmission: &cloudAdmissionHub{}}
 }
 
 func (r *Repository) WithContext(ctx context.Context) *Repository {
@@ -221,6 +268,7 @@ func (r *Repository) WithContext(ctx context.Context) *Repository {
 		singleProcess:  r.SingleProcess(),
 		taskHooks:      r.taskHooks,
 		canvasHooks:    r.canvasHooks,
+		cloudAdmission: r.cloudAdmission,
 		txCanvasEvents: r.txCanvasEvents,
 	}
 }
@@ -235,6 +283,7 @@ func (r *Repository) Transaction(fn func(*Repository) error) error {
 			db:             tx,
 			singleProcess:  r.SingleProcess(),
 			canvasHooks:    r.canvasHooks,
+			cloudAdmission: r.cloudAdmission,
 			txCanvasEvents: &buffered,
 		}
 		return fn(txRepo)
@@ -284,26 +333,39 @@ func (r *Repository) nextPrefixedID(db *gorm.DB, prefix string) (string, error) 
 
 func (r *Repository) UserStorageUsage(userID string) (UserStorageUsage, error) {
 	var usage UserStorageUsage
-	canvasBytes := `(SELECT COALESCE(SUM(length(CAST(COALESCE(payload_json, '') AS BLOB))), 0) FROM canvas_projects WHERE user_id = ?)`
+	byteLen := func(col string) string {
+		if r.Dialect() != "sqlite" {
+			return fmt.Sprintf("octet_length(COALESCE(%s, ''))", col)
+		}
+		return fmt.Sprintf("length(CAST(COALESCE(%s, '') AS BLOB))", col)
+	}
+	canvasBytes := fmt.Sprintf(`(SELECT COALESCE(SUM(%s), 0) FROM canvas_projects WHERE user_id = ?)`, byteLen("payload_json"))
 	args := []any{userID, userID, userID, userID}
 	if r.db.Migrator().HasTable(&model.CanvasDrawing{}) {
-		canvasBytes += ` + (SELECT COALESCE(SUM(length(CAST(COALESCE(snapshot_json, '') AS BLOB))), 0) FROM canvas_drawings WHERE user_id = ? AND deleted_at IS NULL)`
+		canvasBytes += fmt.Sprintf(` + (SELECT COALESCE(SUM(%s), 0) FROM canvas_drawings WHERE user_id = ? AND deleted_at IS NULL)`, byteLen("snapshot_json"))
 		args = append(args, userID)
 	}
+	taskBytesExpr := fmt.Sprintf(
+		`(SELECT COALESCE(SUM(%s + %s + %s + %s + %s + %s), 0) FROM tasks WHERE user_id = ?)
+		+ (SELECT COALESCE(SUM(%s + %s), 0) FROM task_logs WHERE user_id = ?)
+		+ (SELECT COALESCE(SUM(%s + %s), 0) FROM results WHERE user_id = ?)
+		+ (SELECT COALESCE(SUM(byte_count), 0) FROM task_text_delta WHERE user_id = ?)
+		+ (SELECT COALESCE(SUM(%s + %s + %s + %s + %s + %s + %s + %s), 0) FROM api_call_logs WHERE user_id = ?)`,
+		byteLen("prompt"), byteLen("input_json"), byteLen("workflow_source_cipher"), byteLen("result_json"), byteLen("text_draft"), byteLen("error"),
+		byteLen("message"), byteLen("payload"),
+		byteLen("url"), byteLen("payload"),
+		byteLen("path"), byteLen("model"), byteLen("provider_request_id"), byteLen("error_code"), byteLen("error"), byteLen("upstream_url"), byteLen("request_body"), byteLen("response_body"),
+	)
 	query := fmt.Sprintf(`
 		SELECT
 			(SELECT COUNT(*) FROM assets WHERE user_id = ?) AS asset_count,
-			(SELECT COALESCE(SUM(length(CAST(COALESCE(payload_json, '') AS BLOB))), 0) FROM assets WHERE user_id = ?) AS asset_bytes,
+			(SELECT COALESCE(SUM(%s), 0) FROM assets WHERE user_id = ?) AS asset_bytes,
 			(SELECT COUNT(*) FROM canvas_projects WHERE user_id = ?) AS canvas_count,
 			%s AS canvas_bytes,
 			(SELECT COUNT(*) FROM tasks WHERE user_id = ?) AS task_count,
-			(SELECT COALESCE(SUM(length(CAST(COALESCE(prompt, '') AS BLOB)) + length(CAST(COALESCE(input_json, '') AS BLOB)) + length(CAST(COALESCE(workflow_source_cipher, '') AS BLOB)) + length(CAST(COALESCE(result_json, '') AS BLOB)) + length(CAST(COALESCE(text_draft, '') AS BLOB)) + length(CAST(COALESCE(error, '') AS BLOB))), 0) FROM tasks WHERE user_id = ?)
-			+ (SELECT COALESCE(SUM(length(CAST(COALESCE(message, '') AS BLOB)) + length(CAST(COALESCE(payload, '') AS BLOB))), 0) FROM task_logs WHERE user_id = ?)
-			+ (SELECT COALESCE(SUM(length(CAST(COALESCE(url, '') AS BLOB)) + length(CAST(COALESCE(payload, '') AS BLOB))), 0) FROM results WHERE user_id = ?)
-			+ (SELECT COALESCE(SUM(byte_count), 0) FROM task_text_delta WHERE user_id = ?)
-			+ (SELECT COALESCE(SUM(length(CAST(COALESCE(path, '') AS BLOB)) + length(CAST(COALESCE(model, '') AS BLOB)) + length(CAST(COALESCE(provider_request_id, '') AS BLOB)) + length(CAST(COALESCE(error_code, '') AS BLOB)) + length(CAST(COALESCE(error, '') AS BLOB)) + length(CAST(COALESCE(upstream_url, '') AS BLOB)) + length(CAST(COALESCE(request_body, '') AS BLOB)) + length(CAST(COALESCE(response_body, '') AS BLOB))), 0) FROM api_call_logs WHERE user_id = ?) AS task_bytes,
+			%s AS task_bytes,
 			(SELECT COUNT(*) FROM api_call_logs WHERE user_id = ?) AS api_call_count
-	`, canvasBytes)
+	`, byteLen("payload_json"), canvasBytes, taskBytesExpr)
 	args = append(args, userID, userID, userID, userID, userID, userID, userID)
 	err := r.db.Raw(query, args...).Scan(&usage).Error
 	return usage, err

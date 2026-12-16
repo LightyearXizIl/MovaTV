@@ -43,6 +43,7 @@ type MediaTaskControl struct {
 	Type        string            `json:"type,omitempty"`
 	Enum        []any             `json:"enum,omitempty"`
 	Labels      map[string]string `json:"labels,omitempty"`
+	PreviewURLs map[string]string `json:"preview_urls,omitempty"`
 	Min         *float64          `json:"min,omitempty"`
 	Max         *float64          `json:"max,omitempty"`
 	Step        *float64          `json:"step,omitempty"`
@@ -60,6 +61,14 @@ type MediaCapability struct {
 	PromptMaxChars int                         `json:"prompt_max_chars,omitempty"`
 	OutputFormats  []string                    `json:"output_formats,omitempty"`
 	Controls       map[string]MediaTaskControl `json:"controls,omitempty"`
+}
+
+func (c MediaCapability) SupportsOption(key string) bool {
+	if mediaStringMember(c.Options, key) {
+		return true
+	}
+	_, hasControl := c.Controls[key]
+	return hasControl
 }
 
 type MediaModelCapability struct {
@@ -307,27 +316,28 @@ type MediaProjectionPort interface {
 	Project(context.Context, MediaTask)
 }
 type MediaClient struct {
-	BaseURL            string
-	APIKey             string
-	Headers            http.Header
-	Client             *http.Client
+	BaseURL                     string
+	APIKey                      string
+	TeamID                      string
+	Headers                     http.Header
+	Client                      *http.Client
 	AllowHTTPTest               bool
 	EnforceDeclaredCapabilities bool
-	UploadCache        *UploadCache
-	State              MediaStatePort
-	Open               func(context.Context, string) (io.ReadCloser, string, int64, error)
-	Progress           func(label string, loaded, total int64, phase string)
-	Observe            func(*http.Request, *http.Response, []byte, time.Time, error)
-	StorageObserve     func(UploadObservation)
-	InspectReference   func(context.Context, LocalMediaReference, io.ReaderAt, int64, string) error
-	ReferenceUploaded  func(LocalMediaReference, UploadedMedia)
-	Poll               func(context.Context) error
-	Project            func(context.Context, MediaTask)
-	RefreshCredential  func(ctx context.Context, currentBaseURL, currentAPIKey string) (baseURL, apiKey string, status CredentialRefreshStatus)
-	AuthAccountHint    func(ctx context.Context) (taskAccountEmail, currentAccountEmail string)
-	ExpectedOutputKind string
-	LastTaskID         string
-	discovery          *MediaDiscovery
+	UploadCache                 *UploadCache
+	State                       MediaStatePort
+	Open                        func(context.Context, string) (io.ReadCloser, string, int64, error)
+	Progress                    func(label string, loaded, total int64, phase string)
+	Observe                     func(*http.Request, *http.Response, []byte, time.Time, error)
+	StorageObserve              func(UploadObservation)
+	InspectReference            func(context.Context, LocalMediaReference, io.ReaderAt, int64, string) error
+	ReferenceUploaded           func(LocalMediaReference, UploadedMedia)
+	Poll                        func(context.Context) error
+	Project                     func(context.Context, MediaTask)
+	RefreshCredential           func(ctx context.Context, currentBaseURL, currentAPIKey string) (baseURL, apiKey string, status CredentialRefreshStatus)
+	AuthAccountHint             func(ctx context.Context) (taskAccountEmail, currentAccountEmail string)
+	ExpectedOutputKind          string
+	LastTaskID                  string
+	discovery                   *MediaDiscovery
 }
 
 func (c *MediaClient) endpoint(path string) (string, error) {
@@ -396,10 +406,13 @@ func (c *MediaClient) request(ctx context.Context, method, path string, body any
 			req.Header.Add(name, v)
 		}
 	}
-	for _, key := range []string{"Idempotency-Key", "X-Idempotency-Key", "Content-Length", "Transfer-Encoding"} {
+	for _, key := range []string{"Idempotency-Key", "X-Idempotency-Key", "Content-Length", "Transfer-Encoding", TeamIDHeader} {
 		req.Header.Del(key)
 	}
 	req.Header.Set("Authorization", "Bearer "+c.APIKey)
+	if teamID := strings.TrimSpace(c.TeamID); teamID != "" && shouldAttachMediaTeamHeader(method, path) {
+		req.Header.Set(TeamIDHeader, teamID)
+	}
 	req.Header.Set(MediaProtocolHeader, MediaProtocolVersion)
 	req.Header.Set(PublicMediaProtocolHeader, MediaProtocolVersion)
 	if body != nil {
@@ -407,6 +420,21 @@ func (c *MediaClient) request(ctx context.Context, method, path string, body any
 	}
 	req.GetBody = nil
 	return req, nil
+}
+
+func shouldAttachMediaTeamHeader(method, path string) bool {
+	if method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions {
+		return false
+	}
+	trimmed := strings.TrimSpace(path)
+	if idx := strings.IndexByte(trimmed, '?'); idx >= 0 {
+		trimmed = trimmed[:idx]
+	}
+	trimmed = strings.TrimRight(strings.TrimPrefix(trimmed, "/v1"), "/")
+	if strings.HasSuffix(trimmed, "/estimate") || strings.HasSuffix(trimmed, "/cancel") || strings.HasSuffix(trimmed, "/uploads/abort") {
+		return false
+	}
+	return true
 }
 
 func (c *MediaClient) networkContext(ctx context.Context) context.Context {
@@ -436,6 +464,12 @@ func (c *MediaClient) sendWith(client *http.Client, req *http.Request, limit int
 				Error MediaTaskError `json:"error"`
 			}
 			_ = json.Unmarshal(data, &envelope)
+			if envelope.Error.Code == "" && envelope.Error.Message == "" {
+				var flat MediaTaskError
+				if json.Unmarshal(data, &flat) == nil && (flat.Code != "" || flat.Message != "") {
+					envelope.Error = flat
+				}
+			}
 			if envelope.Error.Message == "" {
 				envelope.Error.Message = fmt.Sprintf("媒体服务请求未能确认（HTTP %d）", resp.StatusCode)
 			}
@@ -589,7 +623,7 @@ func (c *MediaClient) Execute(ctx context.Context, request MediaRequest, refs []
 			return nil, errors.New("当前模型尚未声明所选媒体操作，本次尚未提交")
 		}
 		for key := range request.Options {
-			if !mediaStringMember(capability.Options, key) {
+			if !capability.SupportsOption(key) {
 				return nil, fmt.Errorf("当前模型未声明参数 %s，本次尚未提交", key)
 			}
 		}
@@ -611,10 +645,10 @@ func (c *MediaClient) Execute(ctx context.Context, request MediaRequest, refs []
 						}
 					}
 				}
-				if len(capability.Options) > 0 && len(request.Options) > 0 {
+				if (len(capability.Options) > 0 || len(capability.Controls) > 0) && len(request.Options) > 0 {
 					filtered := make(map[string]any, len(request.Options))
 					for key, val := range request.Options {
-						if mediaStringMember(capability.Options, key) {
+						if capability.SupportsOption(key) {
 							filtered[key] = val
 						}
 					}
@@ -718,6 +752,10 @@ func (c *MediaClient) Query(ctx context.Context, ref, kind string) (MediaTask, e
 		switch httpErr.StatusCode {
 		case http.StatusNotFound:
 			return MediaTask{}, &MediaTaskMissingError{Code: httpErr.TaskError.Code, RequestID: httpErr.RequestID}
+		case http.StatusTooManyRequests:
+			if strings.EqualFold(strings.TrimSpace(httpErr.TaskError.Code), "media_task_poll_rate_limited") {
+				return MediaTask{}, &MediaTaskMissingError{Code: httpErr.TaskError.Code, RequestID: httpErr.RequestID}
+			}
 		case http.StatusUnauthorized, http.StatusForbidden:
 			authErr := &MediaTaskAuthError{StatusCode: httpErr.StatusCode, RequestID: httpErr.RequestID, Cause: err}
 			if c.AuthAccountHint != nil {

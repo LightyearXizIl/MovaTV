@@ -1,6 +1,7 @@
 package asset
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -85,15 +86,20 @@ type ResourceDelivery = assets.ResourceDelivery
 type Service struct {
 	repo         Repository
 	blobs        BlobStore
+	cloud        CloudResourceStore
+	cloudMedia   CloudMediaBackend
+	ctx          context.Context
 	quota        Quota
 	lifecycle    Lifecycle
 	localStorage bool
 	dataDir      string
 	previews     *previewManager
 	tickets      *MediaTicketStore
-	sessionMu    sync.Mutex
+	sessionMu    *sync.Mutex
 	sessions     map[string]*chunkedUploadSession
 	deletionWake chan struct{}
+	busyMu       *sync.RWMutex
+	busyCheck    func() bool
 }
 
 func NewService(deps Dependencies) *Service {
@@ -107,8 +113,10 @@ func NewService(deps Dependencies) *Service {
 		dataDir:      dataDir,
 		previews:     newPreviewManager(dataDir),
 		tickets:      NewMediaTicketStore(),
+		sessionMu:    &sync.Mutex{},
 		sessions:     map[string]*chunkedUploadSession{},
 		deletionWake: make(chan struct{}, 1),
+		busyMu:       &sync.RWMutex{},
 	}
 	if svc.dataDir != "" {
 		svc.abandonStaleSessions()
@@ -153,7 +161,100 @@ func (s *Service) lockWrite(userID string, uploadKey *string, resourceID string)
 	return workspaceWriteLocks.acquire(keys)
 }
 
+// SetCloudResourceStore attaches the ProfileWeb Cloud-Space resource backend.
+func (s *Service) SetCloudResourceStore(store CloudResourceStore) {
+	if s == nil {
+		return
+	}
+	s.cloud = store
+}
+
+// CloudStore returns the optional Cloud-Space resource backend when active.
+func (s *Service) CloudStore() CloudResourceStore {
+	if s == nil {
+		return nil
+	}
+	return s.cloud
+}
+
+// WithContext returns a shallow copy of Service carrying ctx for outbound cloud requests.
+func (s *Service) WithContext(ctx context.Context) *Service {
+	if s == nil || ctx == nil {
+		return s
+	}
+	copied := *s
+	copied.ctx = ctx
+	return &copied
+}
+
+func (s *Service) effectiveContext() context.Context {
+	if s != nil && s.ctx != nil {
+		return s.ctx
+	}
+	return context.Background()
+}
+
+func (s *Service) HasCloudStore() bool {
+	return s != nil && s.CloudStore() != nil
+}
+
+// SetCloudMedia attaches the ProfileWeb Tencent MPS media processing backend.
+func (s *Service) SetCloudMedia(backend CloudMediaBackend) {
+	if s == nil {
+		return
+	}
+	s.cloudMedia = backend
+}
+
+// CloudMedia returns the attached ProfileWeb cloud media backend, if any.
+func (s *Service) CloudMedia() CloudMediaBackend {
+	if s == nil {
+		return nil
+	}
+	return s.cloudMedia
+}
+
+// PrepareCloudPlayback triggers or inspects cloud H.264 playback transcoding for a video resource.
+func (s *Service) PrepareCloudPlayback(ctx context.Context, userID, resourceID string) (*model.Resource, error) {
+	if s == nil || s.cloudMedia == nil {
+		return nil, kernel.NewAppError(503, "网页版云端媒体处理服务未配置")
+	}
+	return s.cloudMedia.PreparePlayback(ctx, userID, resourceID)
+}
+
+func (s *Service) CloudLookupResource(ctx context.Context, userID, id string) (*model.Resource, error) {
+	if s == nil || s.cloud == nil {
+		return nil, ResourceMissing()
+	}
+	return s.cloud.LookupResource(ctx, userID, id)
+}
+
+func (s *Service) CloudPresignInlineURL(ctx context.Context, userID, id string) (*model.Resource, string, error) {
+	if s == nil || s.cloud == nil {
+		return nil, "", ResourceMissing()
+	}
+	return s.cloud.PresignDownloadURL(ctx, userID, id, "inline")
+}
+
+func (s *Service) CloudOpenStream(ctx context.Context, userID, id string, maxBytes int64) (*model.Resource, io.ReadCloser, int64, error) {
+	if s == nil || s.cloud == nil {
+		return nil, nil, 0, ResourceMissing()
+	}
+	return s.cloud.OpenStream(ctx, userID, id, maxBytes)
+}
+
+func (s *Service) CloudStoreVideoFile(ctx context.Context, userID, identity, mimeType, filePath string, width, height int, durationMs int64) (*model.Resource, error) {
+	if s == nil || s.cloud == nil {
+		return nil, ResourceMissing()
+	}
+	fileName := "generated." + ExtensionFromMimeType(mimeType)
+	return s.cloud.StoreFile(ctx, userID, identity, "video", fileName, mimeType, filePath, width, height, durationMs)
+}
+
 func (s *Service) Resources(userID string, limit int) ([]model.Resource, error) {
+	if s != nil && s.cloud != nil {
+		return s.cloud.ListResources(s.effectiveContext(), userID, limit)
+	}
 	if s == nil || s.repo == nil {
 		return nil, ResourceMissing()
 	}
@@ -171,6 +272,9 @@ func (s *Service) Resources(userID string, limit int) ([]model.Resource, error) 
 }
 
 func (s *Service) Resource(userID string, id string) (*model.Resource, error) {
+	if s != nil && s.cloud != nil {
+		return s.cloud.LookupResource(s.effectiveContext(), userID, id)
+	}
 	if s == nil || s.repo == nil {
 		return nil, ResourceMissing()
 	}
@@ -179,6 +283,10 @@ func (s *Service) Resource(userID string, id string) (*model.Resource, error) {
 		resource.PublicURL = ""
 	}
 	return resource, err
+}
+
+func (s *Service) ResourceContext(ctx context.Context, userID, id string) (*model.Resource, error) {
+	return s.WithContext(ctx).Resource(userID, id)
 }
 
 func (s *Service) validateListedResource(resource *model.Resource) error {
@@ -211,6 +319,20 @@ func (s *Service) UploadLocal(userID string, header *multipart.FileHeader, kind 
 func (s *Service) upload(userID string, header *multipart.FileHeader, kind string, width int, height int, durationMs int64, uploadIdentity ...string) (*model.Resource, error) {
 	if header == nil {
 		return nil, MissingUpload()
+	}
+	if s != nil && s.cloud != nil {
+		file, err := header.Open()
+		if err != nil {
+			return nil, err
+		}
+		defer file.Close()
+		mimeType := DetectUploadedMimeType(file, header.Filename, header.Header.Get("Content-Type"))
+		if _, err := file.Seek(0, io.SeekStart); err != nil {
+			return nil, err
+		}
+		uploadKey := NormalizedUploadKey(EnsureUploadIdentity(uploadIdentity))
+		res, _, err := s.cloud.StoreStream(s.effectiveContext(), userID, kind, header.Filename, mimeType, header.Size, width, height, durationMs, file, uploadKey)
+		return res, err
 	}
 	uploadIdentity = EnsureUploadIdentity(uploadIdentity)
 	uploadKey := NormalizedUploadKey(uploadIdentity)
@@ -254,6 +376,17 @@ func (s *Service) UploadLocalFile(userID string, fileName string, size int64, ki
 func (s *Service) StoreLocalFileWithUploadKey(userID, kind, fileName, mimeType string, size int64, width, height int, durationMs int64, file io.ReadSeeker, uploadIdentity string) (*model.Resource, bool, error) {
 	if file == nil || size <= 0 {
 		return nil, false, MissingUpload()
+	}
+	if s != nil && s.cloud != nil {
+		resolvedMime := strings.TrimSpace(mimeType)
+		if resolvedMime == "" || resolvedMime == "application/octet-stream" {
+			resolvedMime = DetectUploadedMimeType(file, fileName, resolvedMime)
+		}
+		if _, err := file.Seek(0, io.SeekStart); err != nil {
+			return nil, false, err
+		}
+		uploadKey := NormalizedUploadKey(EnsureUploadIdentity([]string{uploadIdentity}))
+		return s.cloud.StoreStream(s.effectiveContext(), userID, kind, fileName, resolvedMime, size, width, height, durationMs, file, uploadKey)
 	}
 	identities := EnsureUploadIdentity([]string{uploadIdentity})
 	uploadKey := NormalizedUploadKey(identities)
@@ -305,6 +438,15 @@ func (s *Service) uploadFile(userID string, fileName string, size int64, kind st
 	if file == nil || size <= 0 {
 		return nil, MissingUpload()
 	}
+	if s != nil && s.cloud != nil {
+		mimeType := DetectUploadedMimeType(file, fileName, "")
+		if _, err := file.Seek(0, io.SeekStart); err != nil {
+			return nil, err
+		}
+		uploadKey := NormalizedUploadKey(EnsureUploadIdentity(uploadIdentity))
+		res, _, err := s.cloud.StoreStream(s.effectiveContext(), userID, kind, fileName, mimeType, size, width, height, durationMs, file, uploadKey)
+		return res, err
+	}
 	uploadIdentity = EnsureUploadIdentity(uploadIdentity)
 	uploadKey := NormalizedUploadKey(uploadIdentity)
 	existing, err := s.resourceForUploadKey(userID, uploadKey)
@@ -332,6 +474,10 @@ func (s *Service) uploadFile(userID string, fileName string, size int64, kind st
 // operation identity so concurrent inlines do not share a pending bucket.
 func (s *Service) StoreGenerated(userID string, kind string, fileName string, mimeType string, size int64, width int, height int, durationMs int64, body io.Reader) (*model.Resource, error) {
 	uploadKey := NormalizedUploadKey(EnsureUploadIdentity(nil))
+	if s != nil && s.cloud != nil {
+		res, _, err := s.cloud.StoreStream(s.effectiveContext(), userID, kind, fileName, mimeType, size, width, height, durationMs, body, uploadKey)
+		return res, err
+	}
 	identity := quotaIdentity(uploadKey, "")
 	day, err := s.reserveGenerated(userID, size, identity)
 	if err != nil {
@@ -347,6 +493,11 @@ func (s *Service) StoreGenerated(userID string, kind string, fileName string, mi
 func (s *Service) IngestUpload(userID string, kind string, fileName string, mimeType string, size int64, width int, height int, durationMs int64, body io.Reader, uploadIdentity ...string) (*model.Resource, error) {
 	if body == nil || size <= 0 {
 		return nil, MissingUpload()
+	}
+	if s != nil && s.cloud != nil {
+		uploadKey := NormalizedUploadKey(EnsureUploadIdentity(uploadIdentity))
+		res, _, err := s.cloud.StoreStream(s.effectiveContext(), userID, kind, fileName, mimeType, size, width, height, durationMs, body, uploadKey)
+		return res, err
 	}
 	uploadIdentity = EnsureUploadIdentity(uploadIdentity)
 	uploadKey := NormalizedUploadKey(uploadIdentity)
@@ -494,4 +645,57 @@ func (s *Service) runBackground(fn func()) {
 		return
 	}
 	s.lifecycle.RunBackground(fn)
+}
+
+// SetCleanupBusyChecker registers a runtime predicate (e.g. active Cloud Sync
+// transfer) that defers automatic detached-resource cleanup until idle.
+func (s *Service) SetCleanupBusyChecker(fn func() bool) {
+	if s == nil {
+		return
+	}
+	s.busyMu.Lock()
+	s.busyCheck = fn
+	s.busyMu.Unlock()
+}
+
+func (s *Service) isCleanupBusy() bool {
+	if s == nil {
+		return false
+	}
+	s.busyMu.RLock()
+	check := s.busyCheck
+	s.busyMu.RUnlock()
+	return check != nil && check()
+}
+
+// WithStorageLock runs fn under the workspace storage mutex shared with canvas,
+// asset, and background GC mutations.
+func (s *Service) WithStorageLock(fn func() error) error {
+	if fn == nil {
+		return nil
+	}
+	if s != nil && s.lifecycle != nil {
+		return s.lifecycle.WithStorageLock(fn)
+	}
+	return fn()
+}
+
+// AppearanceReferencedIDs returns the subset of resourceIDs currently pinned by
+// workspace appearance settings (logo / dark logo / welcome video).
+func (s *Service) AppearanceReferencedIDs(resourceIDs []string) map[string]struct{} {
+	if s == nil || s.lifecycle == nil || len(resourceIDs) == 0 {
+		return nil
+	}
+	return s.lifecycle.AppearanceReferencedIDs(resourceIDs)
+}
+
+// HasActiveChunkSession reports whether an in-memory chunked upload session is
+// currently active for sessionID.
+func (s *Service) HasActiveChunkSession(sessionID string) bool {
+	if s == nil || strings.TrimSpace(sessionID) == "" {
+		return false
+	}
+	s.sessionMu.Lock()
+	defer s.sessionMu.Unlock()
+	return s.sessions[strings.TrimSpace(sessionID)] != nil
 }

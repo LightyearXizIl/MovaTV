@@ -144,7 +144,8 @@ type CompileHostConfig struct {
 	EncryptSetting     func(string) (string, error)
 	DecryptTaskInput   func(string) (string, error)
 	ProtectTaskSecrets func(any) error
-	ManagedCredential  func() (string, string, error)
+	ManagedCredential   func() (string, string, error)
+	ManagedActiveTeamID func() string
 	UpscaleAvailable   func(string) error
 	ValidateCapability func(map[string]any) error
 	DecodeShape        func([]byte) (modelcatalog.TaskInput, error)
@@ -166,6 +167,12 @@ func (h compileHost) ProviderConfig() (map[string]any, error) {
 }
 func (h compileHost) LocalMode() bool                            { return h.cfg.LocalMode }
 func (h compileHost) ManagedCredential() (string, string, error) { return h.cfg.ManagedCredential() }
+func (h compileHost) ManagedActiveTeamID() string {
+	if h.cfg.ManagedActiveTeamID == nil {
+		return ""
+	}
+	return h.cfg.ManagedActiveTeamID()
+}
 func (h compileHost) ManagedCredentialRef() string               { return h.cfg.ManagedCredRef }
 func (h compileHost) UpscaleAvailable(name string) error         { return h.cfg.UpscaleAvailable(name) }
 func (h compileHost) ValidateTaskShape(in map[string]any) (string, bool, error) {
@@ -209,7 +216,7 @@ type RunHostConfig struct {
 	RetryRefresh   func(string, string, string, string) (*model.Task, error)
 	RetryTask      func(string, string) (*model.Task, error)
 	CancelTask     func(context.Context, string, string) error
-	Outputs        func(*model.Task) ([]TaskOutput, []TaskOutput)
+	Outputs        func(*model.Task) []TaskOutput
 	FailureMessage func(string, string, string) string
 	Draining       func() bool
 	RunLoop        func(func(context.Context)) bool
@@ -245,7 +252,7 @@ func (h runHost) RetryStep(row model.CanvasWorkflowRun, nodeID string, task *mod
 func (h runHost) CancelTask(ctx context.Context, u, id string) error {
 	return h.cfg.CancelTask(ctx, u, id)
 }
-func (h runHost) Outputs(task *model.Task) ([]TaskOutput, []TaskOutput) { return h.cfg.Outputs(task) }
+func (h runHost) Outputs(task *model.Task) []TaskOutput { return h.cfg.Outputs(task) }
 func (h runHost) FailureMessage(m, s, code string) string               { return h.cfg.FailureMessage(m, s, code) }
 func (h runHost) Draining() bool                                        { return h.cfg.Draining() }
 func (h runHost) RunLoop(fn func(context.Context)) bool                 { return h.cfg.RunLoop(fn) }

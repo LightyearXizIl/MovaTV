@@ -112,7 +112,7 @@ func (s *Store) Run(ctx context.Context, req RunRequest, fn func(tx *gorm.DB) ([
 		out, err := fn(db)
 		return RunOutcome{Result: out}, err
 	}
-	if req.Op == "skill.script.run" || runsOutsideOperationTx(req.Op) {
+	if req.Op == "skill.script.run" || runsOutsideOperationTx(req.Op) || (IsWebMode() && strings.HasPrefix(req.Op, "canvas.") && req.Op != "canvas.generation.submit" && req.Op != "canvas.generation.regenerate") {
 		return s.runOutOfTx(db, req, fn)
 	}
 	var outcome RunOutcome
@@ -188,12 +188,16 @@ func runsOutsideOperationTx(op string) bool {
 	switch op {
 	case "task.cancel", "canvas.external.write.undo", "business.call",
 		"canvas.video.extract_frames", "canvas.video.separate_audio", "canvas.video.add_label",
-		"canvas.video.split_shots", "canvas.image.split_grid",
+		"canvas.video.proof_reel", "canvas.video.split_shots", "canvas.image.split_grid",
 		"canvas.media.upscale", "canvas.video.smart_erase",
 		"workspace.channel.upsert", "workspace.web_search.configure", "workspace.settings.update",
+		"workspace.storage.cleanup",
+		"workspace.cloud_sync.push", "workspace.cloud_sync.pull", "workspace.cloud_sync.restore",
+		"workspace.cloud_sync.remove", "workspace.cloud_sync.purge_trash", "workspace.cloud_sync.preferences", "workspace.cloud_sync.set_space",
 		"plugin.protocol.install", "plugin.install",
 		"skill.market.install", "skill.github.install", "skill.draft",
-		"localmount.materialize":
+		"localmount.materialize",
+		"director.stage.create", "director.stage.inspect", "director.export.pack", "director.prop.generate_3d":
 		return true
 	default:
 		return false
@@ -207,8 +211,16 @@ func runningReceiptLease(op string) time.Duration {
 	switch op {
 	case "skill.script.run":
 		return 45 * time.Minute
-	case "canvas.video.extract_frames", "canvas.video.separate_audio", "canvas.video.add_label",
-		"canvas.video.split_shots", "canvas.image.split_grid",
+	case "workspace.cloud_sync.push", "workspace.cloud_sync.pull", "workspace.cloud_sync.restore":
+		return 10 * time.Minute
+	case "workspace.storage.cleanup", "director.prop.generate_3d":
+		return 5 * time.Minute
+	case "canvas.video.separate_audio", "canvas.video.add_label", "canvas.video.split_shots":
+		if IsWebMode() {
+			return 16 * time.Minute
+		}
+		return 4 * time.Minute
+	case "canvas.video.extract_frames", "canvas.video.proof_reel", "canvas.image.split_grid",
 		"canvas.media.upscale", "canvas.video.smart_erase", "localmount.materialize":
 		return 4 * time.Minute
 	default:

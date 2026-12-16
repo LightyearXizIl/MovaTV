@@ -14,6 +14,9 @@ import { useDesktopUpdate } from "@/hooks/use-desktop-update";
 import "@/lib/plugins/builtin";
 import { syncActiveClientPlugins } from "@/lib/plugins/plugin-client-loader";
 import { usePluginSlot } from "@/lib/plugins/slot-registry";
+import { filterVisiblePluginSlotEntries } from "@/lib/plugins/plugin-surface-visibility";
+import { useCreatorModeStore } from "@/stores/use-creator-mode-store";
+import { usePluginStore } from "@/stores/use-plugin-store";
 import { getSettingsShortcutLabel, navigateToSettings } from "@/lib/settings-navigation";
 import { cn } from "@/lib/utils";
 import { preloadWorkspaceRoute } from "@/lib/workspace-route-modules";
@@ -22,6 +25,7 @@ import { shouldShowDesktopUpdaterControls } from "@/services/desktop-update";
 import { useSettingsModalStore } from "@/stores/use-settings-modal-store";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { useUserStore, type FeatureAvailability } from "@/stores/use-user-store";
+import { useWorkspaceSettingsStore } from "@/stores/use-workspace-settings-store";
 import { WorkspaceSidebarTooltip } from "./workspace-sidebar-tooltip";
 
 export type WorkspaceNavItem = {
@@ -232,13 +236,30 @@ export function WorkspaceSidebarNav({ collapsed, onNavigate, onOpenSearch, onExp
     const { pathname } = useLocation();
     const features = useUserStore((state) => state.features);
     const settingsOpen = useSettingsModalStore((state) => state.open);
+    const autoDownloadUpdates = useWorkspaceSettingsStore((state) => state.preferences.autoDownloadUpdates !== false);
     const updater = useDesktopUpdate();
-    const hasPendingUpdate = shouldShowDesktopUpdaterControls(updater.snapshot);
+    const hasPendingUpdate = updater.runtime === "desktop" && (
+        updater.state.status === "ready"
+        || (!autoDownloadUpdates && updater.state.status === "available")
+        || (updater.state.status === "error" && shouldShowDesktopUpdaterControls(updater.snapshot))
+    );
 
     useEffect(() => {
         syncActiveClientPlugins();
     }, []);
-    const pluginSidebarEntries = usePluginSlot("app.sidebar");
+    const rawPluginSidebarEntries = usePluginSlot("app.sidebar");
+    const pluginSurfaceVisibility = usePluginStore((state) => state.surfaceVisibility);
+    const allowPluginSidebarByDefault = useCreatorModeStore((state) => state.allowPluginSidebarByDefault);
+    const pluginSidebarEntries = useMemo(
+        () =>
+            filterVisiblePluginSlotEntries(
+                rawPluginSidebarEntries,
+                "app.sidebar",
+                pluginSurfaceVisibility,
+                allowPluginSidebarByDefault,
+            ),
+        [rawPluginSidebarEntries, pluginSurfaceVisibility, allowPluginSidebarByDefault],
+    );
     const { groups: baseGroups } = useMemo(() => buildNav(features), [features]);
     const groups = useMemo(() => {
         if (!pluginSidebarEntries.length) return baseGroups;
@@ -257,7 +278,11 @@ export function WorkspaceSidebarNav({ collapsed, onNavigate, onOpenSearch, onExp
     }, [baseGroups, pluginSidebarEntries]);
 
     const rawSlug = pathname.split("/").filter(Boolean)[0] || "new";
-    const slug = rawSlug === "project" || rawSlug === "projects" ? "canvas" : ["launch", "home", "create"].includes(rawSlug) ? "new" : rawSlug;
+    const slug = rawSlug === "project" || rawSlug === "projects"
+        ? "canvas"
+        : ["launch", "home", "create"].includes(rawSlug)
+            ? "new"
+            : rawSlug;
     const matchedPluginNav = pluginSidebarEntries.find((entry) => pathname === entry.payload.path || pathname.startsWith(`${entry.payload.path}/`));
     const activeId = matchedPluginNav ? matchedPluginNav.payload.id : isCanvasEditorPath(pathname) ? "" : slug;
     const settingsActive = settingsOpen || slug === "settings" || slug === "agents";
@@ -327,11 +352,11 @@ export function WorkspaceSidebarNav({ collapsed, onNavigate, onOpenSearch, onExp
             </div>
 
             <div className="app-workspace-sidebar-footer shrink-0">
-                <div className="app-workspace-sidebar-settings-row">
-                    {collapsed ? <WorkspaceSidebarTooltip title={`设置（${settingsShortcut}）`}>{settingsButton}</WorkspaceSidebarTooltip> : settingsButton}
-                </div>
+                <WorkspaceSidebarUpdate collapsed={collapsed} />
                 <div className={cn("app-workspace-sidebar-utility-row", collapsed && "is-collapsed")}>
-                    <WorkspaceSidebarUpdate collapsed={collapsed} leading={<WorkspaceSidebarAccount collapsed={collapsed} />} />
+                    <div className="app-workspace-sidebar-settings-row">
+                        {collapsed ? <WorkspaceSidebarTooltip title={`设置（${settingsShortcut}）`}>{settingsButton}</WorkspaceSidebarTooltip> : settingsButton}
+                    </div>
                     <WorkspaceSidebarHelp collapsed={collapsed} />
                     <WorkspaceSidebarTooltip title={themeActionLabel}>
                         <span className="app-workspace-theme-trigger">
@@ -340,6 +365,9 @@ export function WorkspaceSidebarNav({ collapsed, onNavigate, onOpenSearch, onExp
                             </AnimatedThemeToggler>
                         </span>
                     </WorkspaceSidebarTooltip>
+                </div>
+                <div className={cn("app-workspace-sidebar-account-row", collapsed && "is-collapsed")}>
+                    <WorkspaceSidebarAccount collapsed={collapsed} />
                 </div>
             </div>
         </div>

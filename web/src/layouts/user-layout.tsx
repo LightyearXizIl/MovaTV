@@ -19,10 +19,12 @@ import { getWorkspaceAntThemeConfig } from "@/lib/app-theme";
 import { useWorkspaceButtonFeedback } from "@/hooks/use-workspace-button-feedback";
 import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
 import { resolveCanvasProjectDisplayTitle } from "@/lib/canvas/canvas-workspace-project";
+import { isWebWorkspaceMode } from "@/services/workspace-mode";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { resolveActiveCanvasId, useWorkspaceMultiProjectStore } from "@/stores/use-workspace-multi-project-store";
 import { syncDesktopWindowState } from "@/services/desktop-window";
 import { notifyExternalCanvasEvent } from "@/services/canvas-external-writes";
+import { hydrateCanvasLibraryFolders } from "@/lib/canvas/canvas-folder-storage";
 import { hydrateLocalCanvasProjectsFromBackend, openLocalCanvasProjectFromBackend, refreshLocalCanvasProjectIfChanged } from "@/services/local-workspace-repository";
 import {
     getBuiltinPresetsVersion,
@@ -63,6 +65,7 @@ export default function UserLayout({ children }: { children: ReactNode }) {
     const partnerPresetsRev = useSyncExternalStore(subscribeBuiltinPresets, getBuiltinPresetsVersion, getBuiltinPresetsVersion);
 
     useEffect(() => {
+        if (isWebWorkspaceMode()) return;
         let lastSyncedAt = Date.now();
         const runFullSync = () => {
             lastSyncedAt = Date.now();
@@ -119,6 +122,7 @@ export default function UserLayout({ children }: { children: ReactNode }) {
     }, [activeCanvasIdForWindow, pathname, search]);
 
     useEffect(() => {
+        if (isWebWorkspaceMode()) return;
         let cancelled = false;
         void syncDesktopWindowState({
             canvasId: activeCanvasIdForWindow,
@@ -199,11 +203,13 @@ export default function UserLayout({ children }: { children: ReactNode }) {
     }, []);
 
     useEffect(() => {
+        void hydrateCanvasLibraryFolders().catch(() => undefined);
         const refreshProjects = () => {
             // The mounted canvas owns its revision stream and refresh. Reading
             // every project here competes with the first drag after activation.
             if (!shouldHydrateCanvasLibraryOnResume(appPathname(), document.hidden)) return;
             void hydrateLocalCanvasProjectsFromBackend();
+            void hydrateCanvasLibraryFolders().catch(() => undefined);
         };
         return subscribeWorkspaceResume(refreshProjects);
     }, []);
@@ -212,7 +218,10 @@ export default function UserLayout({ children }: { children: ReactNode }) {
         if (!isEmbeddedRuntime()) return;
         const onMessage = createEmbeddedWorkspaceSyncHandler({
             getPathname: () => appPathname(),
-            hydrateProjects: () => { void hydrateLocalCanvasProjectsFromBackend(); },
+            hydrateProjects: () => {
+                void hydrateLocalCanvasProjectsFromBackend();
+                void hydrateCanvasLibraryFolders().catch(() => undefined);
+            },
             syncExtensions: () => {
                 void syncPluginsFromBackend().catch(() => undefined);
                 void hydrateLocalModelConfig().catch(() => undefined);

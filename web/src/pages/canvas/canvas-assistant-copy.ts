@@ -48,6 +48,7 @@ export function assistantStatusNotice(reason: string | undefined): AssistantStat
 /** 工具名是内部标识，用户只该看到「做了什么」。 */
 export function assistantActionLabel(tool: string | undefined): string {
     const name = (tool || "").trim();
+    if (name === "asset.organize" || name === "asset_organize") return "整理素材库";
     if (name.startsWith("asset.")) return "读取素材";
     if (name.startsWith("mcp__cua_driver__")) {
         const sub = name.slice("mcp__cua_driver__".length);
@@ -141,11 +142,80 @@ export function assistantActionLabel(tool: string | undefined): string {
         case "canvas.video.split_shots":
         case "canvas_video_split_shots":
             return "自动拆解视频分镜";
+        case "canvas.video.proof_reel":
+        case "canvas_video_proof_reel":
+            return "生成制作过程证明视频";
+        case "media.quota":
+        case "media_quota":
+            return "查询云端媒体处理额度";
         case "canvas.project.export":
             return "导出工程";
         case "skill.script.run":
         case "skill_script_run":
             return "运行技能脚本";
+        case "workspace.settings.get":
+        case "workspace_settings_get":
+            return "读取工作区设置";
+        case "workspace.settings.update":
+        case "workspace_settings_update":
+            return "修改工作区设置";
+        case "workspace.diagnose":
+        case "workspace_diagnose":
+            return "诊断工作区环境与报错";
+        case "workspace.storage.inspect":
+        case "workspace_storage_inspect":
+            return "扫描工作区存储";
+        case "workspace.storage.cleanup":
+        case "workspace_storage_cleanup":
+            return "清理工作区存储";
+        case "workspace.cloud_sync.status":
+        case "workspace_cloud_sync_status":
+            return "查看云同步状态";
+        case "workspace.cloud_sync.list":
+        case "workspace_cloud_sync_list":
+            return "查看云同步画布列表";
+        case "workspace.cloud_sync.push":
+        case "workspace_cloud_sync_push":
+            return "上传画布到云端";
+        case "workspace.cloud_sync.pull":
+        case "workspace_cloud_sync_pull":
+            return "从云端拉取画布";
+        case "workspace.cloud_sync.revisions":
+        case "workspace_cloud_sync_revisions":
+            return "查看云端历史版本";
+        case "workspace.cloud_sync.restore":
+        case "workspace_cloud_sync_restore":
+            return "恢复云端历史版本";
+        case "workspace.cloud_sync.remove":
+        case "workspace_cloud_sync_remove":
+            return "将画布移出云端";
+        case "workspace.cloud_sync.purge_trash":
+        case "workspace_cloud_sync_purge_trash":
+            return "清空云端回收站";
+        case "workspace.cloud_sync.preferences":
+        case "workspace_cloud_sync_preferences":
+            return "同步个人偏好与助手指令";
+        case "workspace.cloud_sync.set_space":
+        case "workspace_cloud_sync_set_space":
+            return "切换工作空间与算力余额池";
+        case "director.stage.create":
+        case "director_stage_create":
+            return "创建或重建 3D 导演片场";
+        case "director.cast.block":
+        case "director_cast_block":
+            return "安排片场角色与道具走位";
+        case "director.camera.direct":
+        case "director_camera_direct":
+            return "调整片场机位与运镜";
+        case "director.stage.inspect":
+        case "director_stage_inspect":
+            return "检查 3D 片场构图与俯视图";
+        case "director.export.pack":
+        case "director_export_pack":
+            return "导出片场首帧与成片草稿";
+        case "director.prop.generate_3d":
+        case "director_prop_generate_3d":
+            return "用混元 3D 生成片场道具";
         default:
             return "改动画布";
     }
@@ -228,9 +298,16 @@ const PROPOSAL_PARAMETER_LABELS: Record<string, string> = {
     videoWebSearch: "联网搜索",
     videoScenePreset: "场景增强",
     audioVoice: "音色",
+    audioEmotion: "情绪",
     audioSpeed: "语速",
+    audioPitch: "声调",
+    audioVolume: "音量",
     audioFormat: "音频格式",
-    audioInstructions: "朗读指令",
+    audioSampleRate: "采样率",
+    audioOperation: "音频模式",
+    audioInstructions: "声音指令",
+    audioRefText: "参考音频原文",
+    audioLanguage: "目标语种",
     transparentBackground: "透明背景",
     watermark: "水印",
     seedreamOutputFormat: "图片格式",
@@ -615,6 +692,8 @@ const ASSISTANT_TOOL_ACTIVITY: Record<string, [string, string]> = {
     canvas_timeline_deliver: ["正在合成视频并保存可编辑工程。", "已完成交付操作"],
     canvas_generation_propose: ["正在准备生成方案。", "已准备生成方案"],
     skill_script_run: ["正在准备技能脚本。", "已完成技能脚本操作"],
+    workspace_storage_inspect: ["正在扫描工作区存储占用。", "已扫描工作区存储占用"],
+    workspace_storage_cleanup: ["正在清理工作区存储空间。", "已完成工作区存储清理"],
 };
 
 /** 只显示官方活动和已核对的操作回执，不把工具完成等同于创作质量验收。 */

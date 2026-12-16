@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 
@@ -18,16 +19,12 @@ const (
 
 type AssistantUnavailableError = assistant.UnavailableError
 type AssistantProvider = assistant.Provider
-
-func assistantUnavailable(reason, message string) error {
-	return modelcatalog.AssistantUnavailable(reason, message)
-}
-
-type assistantModelProfile = modelcatalog.AssistantModelProfile
-type assistantChannel = modelcatalog.AssistantChannel
 type assistantConfigSnapshot = modelcatalog.AssistantConfigSnapshot
 
-func (s *Service) assistantConfig() (assistantConfigSnapshot, error) {
+func (s *Service) assistantConfigForContext(ctx context.Context, userID string) (assistantConfigSnapshot, error) {
+	if s.beefTV != nil && s.beefTV.IsWebMode() {
+		return s.beefTV.WebAssistantConfigSnapshot(ctx, userID, "")
+	}
 	var snapshot assistantConfigSnapshot
 	store, err := workspace.NewProviderConfig(s.dataDir)
 	if err != nil {
@@ -35,24 +32,21 @@ func (s *Service) assistantConfig() (assistantConfigSnapshot, error) {
 	}
 	effective, _, err := store.LoadEffectiveModelConfig()
 	if err != nil {
-		return snapshot, assistantUnavailable(AssistantReasonModelNotConfigured, "本地模型配置不可读")
+		return snapshot, modelcatalog.AssistantUnavailable(AssistantReasonModelNotConfigured, "本地模型配置不可读")
 	}
 	body, err := json.Marshal(effective.Config)
 	if err != nil {
 		return snapshot, err
 	}
-	if len(body) == 0 {
-		return snapshot, assistantUnavailable(AssistantReasonModelNotConfigured, "本地模型配置为空")
-	}
 	if err := json.Unmarshal(body, &snapshot); err != nil {
-		return snapshot, assistantUnavailable(AssistantReasonModelNotConfigured, "本地模型配置无法解析")
+		return snapshot, modelcatalog.AssistantUnavailable(AssistantReasonModelNotConfigured, "本地模型配置无法解析")
 	}
 	snapshot.Revision = effective.Revision
 	return snapshot, nil
 }
 
 func (s *Service) ResolveAssistantProvider() (AssistantProvider, error) {
-	snapshot, err := s.assistantConfig()
+	snapshot, err := s.assistantConfigForContext(context.Background(), "")
 	if err != nil {
 		return AssistantProvider{}, err
 	}
@@ -61,13 +55,24 @@ func (s *Service) ResolveAssistantProvider() (AssistantProvider, error) {
 			snapshot.Channels[index].Name = "BeefTV"
 		}
 	}
-	return modelcatalog.ResolveAssistantProvider(snapshot, s.assistantManagedCredentialLookup())
+	provider, resolveErr := modelcatalog.ResolveAssistantProvider(snapshot, s.assistantManagedCredentialLookup(context.Background(), ""))
+	if resolveErr == nil {
+		provider.Headers = beeftv.WithTeamHeader(provider.Headers, provider.ChannelID, provider.BaseURL, s.beefTV.ActiveTeamID())
+	}
+	return provider, resolveErr
 }
 
-func (s *Service) assistantManagedCredentialLookup() modelcatalog.ManagedCredentialLookup {
+func (s *Service) assistantManagedCredentialLookup(ctx context.Context, userID string) modelcatalog.ManagedCredentialLookup {
 	return func(channelID, credentialRef, baseURL string) (string, string, bool) {
 		if !(beeftv.IsManagedChannel(channelID, credentialRef, baseURL) || channelID == beeftv.ChannelID) {
 			return "", "", false
+		}
+		if s.beefTV != nil && s.beefTV.IsWebMode() {
+			cred, credErr := s.beefTV.ResolveForUser(ctx, userID, "")
+			if credErr != nil || strings.TrimSpace(cred.APIKey) == "" {
+				return "", "", false
+			}
+			return cred.APIKey, beeftv.TokenBaseURL(cred.BaseURL), true
 		}
 		apiKey, resolvedBaseURL, _, _, lookupErr := s.lookupBeefTVCredential()
 		if lookupErr != nil || strings.TrimSpace(apiKey) == "" {
@@ -83,7 +88,11 @@ func (s *Service) AssistantGenerationModel(kind string) (display string, modelKe
 }
 
 func (s *Service) ResolveAssistantGenerationModel(kind, selectedModel string) (display string, modelKey string, revision int64, kindMismatch bool, err error) {
-	snapshot, err := s.assistantConfig()
+	return s.ResolveAssistantGenerationModelContext(context.Background(), "", kind, selectedModel)
+}
+
+func (s *Service) ResolveAssistantGenerationModelContext(ctx context.Context, userID, kind, selectedModel string) (display string, modelKey string, revision int64, kindMismatch bool, err error) {
+	snapshot, err := s.assistantConfigForContext(ctx, userID)
 	if err != nil {
 		return "", "", 0, false, err
 	}

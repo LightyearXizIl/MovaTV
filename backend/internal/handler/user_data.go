@@ -129,12 +129,20 @@ func registerUserDataRoutes(r *gin.RouterGroup, owners workspaceOwners, canvasDa
 			fail(c, http.StatusBadRequest, err)
 			return
 		}
-		resources, err := requestAssetPort(c, workflows).Resources(user.ID, pageSize)
-		if err != nil {
-			failService(c, err)
+		var (
+			resourcesList []model.Resource
+			resErr        error
+		)
+		if resources != nil && resources.CloudStore() != nil {
+			resourcesList, resErr = resources.WithContext(c.Request.Context()).Resources(user.ID, pageSize)
+		} else {
+			resourcesList, resErr = requestAssetPort(c, workflows).Resources(user.ID, pageSize)
+		}
+		if resErr != nil {
+			failService(c, resErr)
 			return
 		}
-		ok(c, gin.H{"resources": resources})
+		ok(c, gin.H{"resources": resourcesList})
 	})
 	r.GET("/resources/storage-usage", func(c *gin.Context) {
 		user, err := currentUser(c, owners)
@@ -211,9 +219,17 @@ func registerUserDataRoutes(r *gin.RouterGroup, owners workspaceOwners, canvasDa
 		width, _ := strconv.Atoi(c.PostForm("width"))
 		height, _ := strconv.Atoi(c.PostForm("height"))
 		durationMs, _ := strconv.ParseInt(c.PostForm("durationMs"), 10, 64)
-		resource, err := requestAssetPort(c, workflows).UploadLocalResource(user.ID, file, c.PostForm("kind"), width, height, durationMs, c.GetHeader("X-Idempotency-Key"))
-		if err != nil {
-			failService(c, err)
+		var (
+			resource *model.Resource
+			upErr    error
+		)
+		if resources != nil && resources.CloudStore() != nil {
+			resource, upErr = resources.WithContext(c.Request.Context()).UploadLocal(user.ID, file, c.PostForm("kind"), width, height, durationMs, c.GetHeader("X-Idempotency-Key"))
+		} else {
+			resource, upErr = requestAssetPort(c, workflows).UploadLocalResource(user.ID, file, c.PostForm("kind"), width, height, durationMs, c.GetHeader("X-Idempotency-Key"))
+		}
+		if upErr != nil {
+			failService(c, upErr)
 			return
 		}
 		ok(c, gin.H{"resource": resource})
@@ -224,9 +240,10 @@ func registerUserDataRoutes(r *gin.RouterGroup, owners workspaceOwners, canvasDa
 			failService(c, err)
 			return
 		}
-		resource, err := resources.Resource(user.ID, c.Param("id"))
+		scopedResources := resources.WithContext(c.Request.Context())
+		resource, err := scopedResources.Resource(user.ID, c.Param("id"))
 		if err == nil && c.Query("metadata") == "ensure" {
-			resource, err = resources.EnsureMediaMetadata(c.Request.Context(), user.ID, c.Param("id"))
+			resource, err = scopedResources.EnsureMediaMetadata(c.Request.Context(), user.ID, c.Param("id"))
 			if err != nil {
 				if errors.Is(err, context.Canceled) {
 					writeFailure(c, 499, 499, "request_cancelled", "检查素材已取消")
@@ -252,7 +269,12 @@ func registerUserDataRoutes(r *gin.RouterGroup, owners workspaceOwners, canvasDa
 			failService(c, err)
 			return
 		}
-		resource, err := usage.PrepareResourcePlayback(user.ID, c.Param("id"))
+		var resource *model.Resource
+		if resources != nil && resources.CloudStore() != nil {
+			resource, err = resources.WithContext(c.Request.Context()).PrepareCloudPlayback(c.Request.Context(), user.ID, c.Param("id"))
+		} else {
+			resource, err = usage.PrepareResourcePlayback(user.ID, c.Param("id"))
+		}
 		if err != nil {
 			failService(c, err)
 			return
@@ -267,9 +289,12 @@ func registerUserDataRoutes(r *gin.RouterGroup, owners workspaceOwners, canvasDa
 			failService(c, err)
 			return
 		}
-		delivery, err := resources.PrepareDelivery(user.ID, c.Param("id"), assets.ResourceDeliveryOptions{
-			ForceDirect: c.Query("direct") == "1",
-			ForceProxy:  c.Query("proxy") == "1",
+		scopedResources := resources.WithContext(c.Request.Context())
+		delivery, err := scopedResources.PrepareDelivery(user.ID, c.Param("id"), assets.ResourceDeliveryOptions{
+			ForceDirect:   c.Query("direct") == "1",
+			ForceProxy:    c.Query("proxy") == "1",
+			ForceDownload: c.Query("download") == "1",
+			Variant:       strings.ToLower(strings.TrimSpace(c.Query("variant"))),
 		})
 		if err != nil {
 			failService(c, err)
@@ -277,7 +302,11 @@ func registerUserDataRoutes(r *gin.RouterGroup, owners workspaceOwners, canvasDa
 		}
 		if delivery.RedirectURL != "" {
 			// CDN 或对象存储直连地址允许安全短期缓存
-			c.Header("Cache-Control", "private, max-age=86400, stale-while-revalidate=3600")
+			if delivery.Resource != nil && delivery.Resource.Provider == model.ResourceProviderCloudSync {
+				c.Header("Cache-Control", "private, max-age=300")
+			} else {
+				c.Header("Cache-Control", "private, max-age=86400, stale-while-revalidate=3600")
+			}
 			c.Header("Referrer-Policy", "no-referrer")
 			c.Header("X-Content-Type-Options", "nosniff")
 			c.Redirect(http.StatusTemporaryRedirect, delivery.RedirectURL)
@@ -311,7 +340,7 @@ func registerUserDataRoutes(r *gin.RouterGroup, owners workspaceOwners, canvasDa
 			rangeHeader = ""
 		}
 		if stream == nil {
-			stream, err = resources.OpenRange(user.ID, resource.ID, rangeHeader)
+			stream, err = scopedResources.OpenRange(user.ID, resource.ID, rangeHeader)
 			if err != nil {
 				failService(c, err)
 				return
@@ -329,7 +358,7 @@ func registerUserDataRoutes(r *gin.RouterGroup, owners workspaceOwners, canvasDa
 		c.Header("ETag", serveETag)
 		c.Header("Accept-Ranges", "bytes")
 		c.Header("X-Content-Type-Options", "nosniff")
-		if resource.Kind == "file" {
+		if resource.Kind == "file" || c.Query("download") == "1" {
 			c.Header("Content-Disposition", "attachment")
 			c.Header("Content-Security-Policy", "sandbox")
 		}
@@ -508,7 +537,7 @@ func registerUserDataRoutes(r *gin.RouterGroup, owners workspaceOwners, canvasDa
 			fail(c, http.StatusBadRequest, kernel.BadAuthRequest("素材 ID 与请求路径不一致"))
 			return
 		}
-		asset, err := canvasData.UpsertUserAsset(user.ID, req.Asset)
+		asset, err := canvasData.WithContext(c.Request.Context()).UpsertUserAsset(user.ID, req.Asset)
 		if err != nil {
 			failService(c, err)
 			return
@@ -521,7 +550,7 @@ func registerUserDataRoutes(r *gin.RouterGroup, owners workspaceOwners, canvasDa
 			failService(c, err)
 			return
 		}
-		if err := canvasData.DeleteUserAsset(user.ID, c.Param("id"), strings.TrimSpace(c.Query("expectedStatus"))); err != nil {
+		if err := canvasData.WithContext(c.Request.Context()).DeleteUserAsset(user.ID, c.Param("id"), strings.TrimSpace(c.Query("expectedStatus"))); err != nil {
 			failService(c, err)
 			return
 		}
@@ -539,7 +568,7 @@ func registerUserDataRoutes(r *gin.RouterGroup, owners workspaceOwners, canvasDa
 				fail(c, http.StatusBadRequest, pageErr)
 				return
 			}
-			result, pageErr := canvasData.UserCanvasProjectsPageFiltered(user.ID, page, pageSize, c.Query("projectId"), c.Query("q"), c.Query("sort"), c.Query("archived"))
+			result, pageErr := canvasData.WithContext(c.Request.Context()).UserCanvasProjectsPageFiltered(user.ID, page, pageSize, c.Query("projectId"), c.Query("q"), c.Query("sort"), c.Query("archived"))
 			if pageErr != nil {
 				failService(c, pageErr)
 				return
@@ -547,7 +576,7 @@ func registerUserDataRoutes(r *gin.RouterGroup, owners workspaceOwners, canvasDa
 			ok(c, result)
 			return
 		}
-		projects, err := canvasData.UserCanvasProjectSummaries(user.ID)
+		projects, err := canvasData.WithContext(c.Request.Context()).UserCanvasProjectSummaries(user.ID)
 		if err != nil {
 			failService(c, err)
 			return
@@ -560,7 +589,7 @@ func registerUserDataRoutes(r *gin.RouterGroup, owners workspaceOwners, canvasDa
 			failService(c, err)
 			return
 		}
-		project, err := canvasData.UserCanvasProject(user.ID, c.Param("id"))
+		project, err := canvasData.WithContext(c.Request.Context()).UserCanvasProject(user.ID, c.Param("id"))
 		if err != nil {
 			fail(c, http.StatusNotFound, err)
 			return
@@ -574,7 +603,7 @@ func registerUserDataRoutes(r *gin.RouterGroup, owners workspaceOwners, canvasDa
 			failService(c, err)
 			return
 		}
-		result, err := canvasData.CanvasHistory(user.ID, c.Param("id"))
+		result, err := canvasData.WithContext(c.Request.Context()).CanvasHistory(user.ID, c.Param("id"))
 		if err != nil {
 			failService(c, err)
 			return
@@ -587,7 +616,7 @@ func registerUserDataRoutes(r *gin.RouterGroup, owners workspaceOwners, canvasDa
 			failService(c, err)
 			return
 		}
-		snapshot, err := canvasData.CanvasHistorySnapshot(user.ID, c.Param("id"), c.Param("snapshotId"))
+		snapshot, err := canvasData.WithContext(c.Request.Context()).CanvasHistorySnapshot(user.ID, c.Param("id"), c.Param("snapshotId"))
 		if err != nil {
 			failService(c, err)
 			return
@@ -612,7 +641,7 @@ func registerUserDataRoutes(r *gin.RouterGroup, owners workspaceOwners, canvasDa
 			fail(c, http.StatusBadRequest, kernel.BadAuthRequest("恢复请求格式错误"))
 			return
 		}
-		project, err := canvasData.RestoreCanvasHistory(user.ID, c.Param("id"), c.Param("snapshotId"), req.Revision)
+		project, err := canvasData.WithContext(c.Request.Context()).RestoreCanvasHistory(user.ID, c.Param("id"), c.Param("snapshotId"), req.Revision)
 		if err != nil {
 			failService(c, err)
 			return
@@ -657,10 +686,11 @@ func registerUserDataRoutes(r *gin.RouterGroup, owners workspaceOwners, canvasDa
 			baseRevision = *audit.Revision
 		}
 		var project canvas.UserDataSummary
+		scopedCanvas := canvasData.WithContext(c.Request.Context())
 		if req.RestoreDeleted {
-			project, err = canvasData.RestoreDeletedUserCanvasProject(user.ID, req.Project)
+			project, err = scopedCanvas.RestoreDeletedUserCanvasProject(user.ID, req.Project)
 		} else {
-			project, err = canvasData.UpsertUserCanvasProject(user.ID, req.Project)
+			project, err = scopedCanvas.UpsertUserCanvasProject(user.ID, req.Project)
 		}
 		defer func() {
 			nodesBefore, nodesAfter := -1, len(audit.Nodes)
@@ -690,7 +720,7 @@ func registerUserDataRoutes(r *gin.RouterGroup, owners workspaceOwners, canvasDa
 			fail(c, http.StatusBadRequest, kernel.BadAuthRequest("请提供有效的 archived 参数"))
 			return
 		}
-		project, archivedIDs, err := canvasData.SetUserCanvasProjectArchived(user.ID, c.Param("id"), *req.Archived)
+		project, archivedIDs, err := canvasData.WithContext(c.Request.Context()).SetUserCanvasProjectArchived(user.ID, c.Param("id"), *req.Archived)
 		if err != nil {
 			failService(c, err)
 			return
@@ -703,7 +733,7 @@ func registerUserDataRoutes(r *gin.RouterGroup, owners workspaceOwners, canvasDa
 			failService(c, err)
 			return
 		}
-		if err := canvasData.DeleteUserCanvasProject(user.ID, c.Param("id")); err != nil {
+		if err := canvasData.WithContext(c.Request.Context()).DeleteUserCanvasProject(user.ID, c.Param("id")); err != nil {
 			failService(c, err)
 			return
 		}

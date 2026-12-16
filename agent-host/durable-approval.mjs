@@ -140,6 +140,11 @@ function readCaseInsensitiveString(obj, key) {
 export const ECOSYSTEM_APPROVAL_OPS = {
   workspace_channel_upsert: 'workspace.channel.upsert',
   workspace_web_search_configure: 'workspace.web_search.configure',
+  workspace_storage_cleanup: 'workspace.storage.cleanup',
+  workspace_cloud_sync_restore: 'workspace.cloud_sync.restore',
+  workspace_cloud_sync_remove: 'workspace.cloud_sync.remove',
+  workspace_cloud_sync_purge_trash: 'workspace.cloud_sync.purge_trash',
+  workspace_cloud_sync_set_space: 'workspace.cloud_sync.set_space',
   plugin_protocol_install: 'plugin.protocol.install',
   plugin_install: 'plugin.install',
   skill_market_install: 'skill.market.install',
@@ -157,6 +162,10 @@ function findPluginTool(entry, toolName) {
   return null;
 }
 
+function isWebMode(entry) {
+  return entry?.webMode === true || process.env.BEEFTV_WEB_MODE === '1' || process.env.CANVAS_WEB_MODE === '1';
+}
+
 export function resolvePaidOpForTool(call, entry = null) {
   const name = String(call?.name || '').trim();
   if (ECOSYSTEM_APPROVAL_OPS[name]) return ECOSYSTEM_APPROVAL_OPS[name];
@@ -165,8 +174,20 @@ export function resolvePaidOpForTool(call, entry = null) {
     const proxyMode = readCaseInsensitiveString(call?.arguments, 'networkProxyMode');
     return customDir !== '' || proxyMode !== '' ? 'workspace.settings.update' : '';
   }
+  if (name === 'workspace_cloud_sync_push') {
+    return readCaseInsensitiveString(call?.arguments, 'teamId').toLowerCase() === 'personal' ? '' : 'workspace.cloud_sync.push';
+  }
+  if (name === 'workspace_cloud_sync_pull') {
+    const args = call?.arguments && typeof call.arguments === 'object' ? call.arguments : {};
+    const force = Object.entries(args).some(([k, v]) => k.toLowerCase() === 'forceoverwrite' && v === true);
+    return force ? 'workspace.cloud_sync.pull' : '';
+  }
+  if (name === 'workspace_cloud_sync_preferences') {
+    return readCaseInsensitiveString(call?.arguments, 'action').toLowerCase() === 'pull' ? 'workspace.cloud_sync.preferences' : '';
+  }
   if (name === 'canvas_generation_submit') return 'canvas.generation.submit';
   if (name === 'canvas_generation_regenerate') return 'canvas.generation.regenerate';
+  if (name === 'director_prop_generate_3d') return 'director.prop.generate_3d';
   if (name === 'canvas_media_upscale') {
     return call?.arguments?.estimateOnly === true ? '' : 'canvas.media.upscale';
   }
@@ -174,7 +195,26 @@ export function resolvePaidOpForTool(call, entry = null) {
     return call?.arguments?.estimateOnly === true ? '' : 'canvas.video.smart_erase';
   }
   if (name === 'media_transcribe') {
-    return readCaseInsensitiveString(call?.arguments, 'model') !== '' ? 'media.transcribe' : '';
+    return isWebMode(entry) || readCaseInsensitiveString(call?.arguments, 'model') !== '' ? 'media.transcribe' : '';
+  }
+  if (
+    isWebMode(entry)
+    && (
+      name === 'canvas_video_separate_audio'
+      || name === 'canvas_video_add_label'
+      || name === 'canvas_video_split_shots'
+      || name === 'canvas_timeline_render'
+      || name === 'canvas_timeline_render_adhoc'
+    )
+  ) {
+    // 内置 canvas_timeline_deliver 是纯 JS 组合工具，内部通过 api.executeTool 调用
+    // canvas_timeline_render；由嵌套 ToolTask 的 beforeTool 统一承载单次审批与
+    // canvas.timeline.render 对账，避免外层与内层双审批或 OpName/CallID 不一致。
+    if (name === 'canvas_video_separate_audio') return 'canvas.video.separate_audio';
+    if (name === 'canvas_video_add_label') return 'canvas.video.add_label';
+    if (name === 'canvas_video_split_shots') return 'canvas.video.split_shots';
+    if (name === 'canvas_timeline_render') return 'canvas.timeline.render';
+    if (name === 'canvas_timeline_render_adhoc') return 'canvas.timeline.render_adhoc';
   }
   if (name === 'business_call') {
     const args = call?.arguments && typeof call.arguments === 'object' ? call.arguments : {};
@@ -240,12 +280,12 @@ export function createDurableApprovalExtension({
         await authorization(entry, turnId);
       }
       const currentMode = entry?.permissionMode || entry?.generation?.permissionMode || 'canvas';
-      if (currentMode === 'read-only' && (!isAllowedInReadOnlyMode(entry, call.name) || (call.name === 'media_transcribe' && readCaseInsensitiveString(call?.arguments, 'model') !== ''))) {
+      if (currentMode === 'read-only' && (!isAllowedInReadOnlyMode(entry, call.name) || (call.name === 'media_transcribe' && (isWebMode(entry) || readCaseInsensitiveString(call?.arguments, 'model') !== '')))) {
         return { block: `scope_denied: 本轮助手只能读取（禁止调用 ${call.name}）` };
       }
       if (
         currentMode === 'canvas' &&
-        call.name.startsWith('canvas_') &&
+        (call.name.startsWith('canvas_') || call.name.startsWith('workspace_cloud_sync_')) &&
         !CANVAS_MULTI_READ_TOOLS.has(call.name) &&
         call.arguments &&
         typeof call.arguments === 'object' &&

@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"infinite-canvas/backend/internal/desktopnet"
@@ -30,9 +31,18 @@ type OutboundHeader struct {
 	Value string `json:"value"`
 }
 
+type strictWebOrigin struct {
+	scheme string
+	host   string
+	port   string
+}
+
 var (
-	outboundTransport          = newOutboundTransport(resolveOutboundHost)
-	customRelayTransport       = newOutboundTransport(resolveCustomRelayHost)
+	outboundTransport      = newOutboundTransport(resolveOutboundHost)
+	customRelayTransport   = newOutboundTransport(resolveCustomRelayHost)
+	strictWebMode          atomic.Bool
+	strictWebAllowedOrigin atomic.Value
+
 	blockedCustomRelayPrefixes = []netip.Prefix{
 		netip.MustParsePrefix("0.0.0.0/8"),
 		netip.MustParsePrefix("100.64.0.0/10"),
@@ -70,11 +80,17 @@ func ValidateOutboundURLContext(ctx context.Context, rawURL string) (*url.URL, e
 	if parsed.User != nil {
 		return nil, BadAuthRequest("外部服务地址不允许包含认证信息")
 	}
-	if _, err := resolveOutboundHost(ctx, parsed.Hostname()); err != nil {
+	var resolveErr error
+	if isStrictWebAllowedURL(parsed) {
+		_, resolveErr = resolveOutboundHostWithPolicy(ctx, normalizeOutboundHost(parsed.Hostname()), true)
+	} else {
+		_, resolveErr = resolveOutboundHost(ctx, parsed.Hostname())
+	}
+	if resolveErr != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nil, err
+		return nil, resolveErr
 	}
 	return parsed, nil
 }
@@ -256,7 +272,12 @@ func blockedOutboundHeader(name string) bool {
 func newOutboundTransport(resolveHost func(context.Context, string) ([]net.IP, error)) *http.Transport {
 	dialer := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
 	return &http.Transport{
-		Proxy: desktopnet.Proxy,
+		Proxy: func(req *http.Request) (*url.URL, error) {
+			if strictWebMode.Load() {
+				return nil, nil
+			}
+			return desktopnet.Proxy(req)
+		},
 		DialContext: func(ctx context.Context, network string, address string) (net.Conn, error) {
 			host, port, err := net.SplitHostPort(address)
 			if err != nil {
@@ -267,9 +288,15 @@ func newOutboundTransport(resolveHost func(context.Context, string) ([]net.IP, e
 			if configuredProxyAddress(address) {
 				return dialer.DialContext(ctx, network, address)
 			}
-			addresses, err := resolveHost(ctx, host)
-			if err != nil {
-				return nil, err
+			var addresses []net.IP
+			var resolveErr error
+			if isStrictWebAllowedDialTarget(host, port) {
+				addresses, resolveErr = resolveOutboundHostWithPolicy(ctx, normalizeOutboundHost(host), true)
+			} else {
+				addresses, resolveErr = resolveHost(ctx, host)
+			}
+			if resolveErr != nil {
+				return nil, resolveErr
 			}
 			return dialValidatedAddresses(ctx, network, port, addresses, dialer.DialContext)
 		},
@@ -346,6 +373,9 @@ func dialValidatedAddresses(ctx context.Context, network, port string, addresses
 }
 
 func configuredProxyAddress(address string) bool {
+	if strictWebMode.Load() {
+		return false
+	}
 	return desktopnet.ConfiguredProxyAddress(address)
 }
 
@@ -475,7 +505,76 @@ func HostAllowsLocalHTTP(ctx context.Context, host string) bool {
 	return addressesAllowLocalHTTP(addresses, true)
 }
 
+// SetStrictWebMode locks outbound transports into strict ProfileWeb SSRF mode,
+// rejecting private/loopback/metadata IPs, ignoring private host allowlists, and
+// bypassing system/env proxy routing.
+func SetStrictWebMode(enabled bool) {
+	strictWebMode.Store(enabled)
+	if !enabled {
+		strictWebAllowedOrigin.Store(strictWebOrigin{})
+	}
+}
+
+// SetStrictWebAllowedOrigin scopes ProfileWeb dev/E2E loopback HTTP access to
+// a single explicit loopback host:port (for example BEEFTV_ORIGIN in E2E) while
+// keeping general private/metadata SSRF blocking intact.
+func SetStrictWebAllowedOrigin(rawOrigin string) {
+	trimmed := strings.TrimSpace(rawOrigin)
+	if trimmed == "" {
+		strictWebAllowedOrigin.Store(strictWebOrigin{})
+		return
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.User != nil || !strings.EqualFold(u.Scheme, "http") {
+		strictWebAllowedOrigin.Store(strictWebOrigin{})
+		return
+	}
+	host := normalizeOutboundHost(u.Hostname())
+	port := strings.TrimSpace(u.Port())
+	if port == "" || (host != "127.0.0.1" && host != "localhost" && host != "::1") {
+		strictWebAllowedOrigin.Store(strictWebOrigin{})
+		return
+	}
+	strictWebAllowedOrigin.Store(strictWebOrigin{
+		scheme: "http",
+		host:   host,
+		port:   port,
+	})
+}
+
+func currentStrictWebAllowedOrigin() strictWebOrigin {
+	if !strictWebMode.Load() {
+		return strictWebOrigin{}
+	}
+	origin, _ := strictWebAllowedOrigin.Load().(strictWebOrigin)
+	return origin
+}
+
+func isStrictWebAllowedURL(parsed *url.URL) bool {
+	if parsed == nil || parsed.User != nil {
+		return false
+	}
+	allowed := currentStrictWebAllowedOrigin()
+	if allowed.host == "" || allowed.port == "" {
+		return false
+	}
+	return strings.EqualFold(parsed.Scheme, allowed.scheme) &&
+		normalizeOutboundHost(parsed.Hostname()) == allowed.host &&
+		strings.TrimSpace(parsed.Port()) == allowed.port
+}
+
+func isStrictWebAllowedDialTarget(host, port string) bool {
+	allowed := currentStrictWebAllowedOrigin()
+	if allowed.host == "" || allowed.port == "" {
+		return false
+	}
+	return normalizeOutboundHost(host) == allowed.host && strings.TrimSpace(port) == allowed.port
+}
+
 func allowPrivateUpstreams() bool {
+	if strictWebMode.Load() {
+		return false
+	}
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("CANVAS_ALLOW_PRIVATE_UPSTREAMS"))) {
 	case "0", "false", "no":
 		return false
@@ -487,6 +586,9 @@ func allowPrivateUpstreams() bool {
 // allowedPrivateUpstreamHost lets operators pin only explicitly trusted upstream
 // hostnames to an internal route without disabling SSRF protection for every URL.
 func AllowedPrivateUpstreamHost(host string) bool {
+	if strictWebMode.Load() {
+		return false
+	}
 	host = normalizeOutboundHost(host)
 	if host == "" {
 		return false

@@ -35,6 +35,12 @@ describe("asset library category sidebar", () => {
             useUserStore.setState(prevUser);
         }
         expect(html).toContain("assets-collection-layout");
+        expect(html).not.toContain("assets-collection-layout is-filters-open");
+        expect(html).toContain("assets-source-switcher");
+        expect(html).toContain("个人资产库");
+        expect(html).toContain("生成历史");
+        expect(html).not.toContain("assets-library-source-rail");
+        expect(html).toContain("角色与主体");
         expect(html).toContain('aria-label="素材分类"');
         expect(html).toContain('aria-label="新建分类"');
         expect(html).not.toContain("默认标签");
@@ -93,7 +99,7 @@ describe("project card actions", () => {
         const canvasCard = readFileSync(resolve(import.meta.dir, "../src/components/canvas/canvas-folder-card.tsx"), "utf8");
         expect(canvasCard).toContain('label: "打开"');
         expect(canvasCard).toContain('label: "重命名"');
-        expect(canvasCard).toContain('label: "移动至文件夹"');
+        expect(canvasCard).toContain('label: project.folderId ? "移至其他项目" : "移入项目"');
         expect(canvasCard).toContain("<LibraryCardShell");
         expect(canvasCard).toContain('label: "创建副本"');
         expect(canvasCard).toContain('label: "修改封面"');
@@ -106,12 +112,13 @@ describe("project card actions", () => {
         expect(previewCard).toContain("projectPreviewMediaCandidates(project.nodes, preferLatestImage).find");
         expect(previewCard).toContain("<Workflow className=\"canvas-project-empty-icon\"");
         const canvasPage = readFileSync(resolve(import.meta.dir, "../src/pages/canvas/index.tsx"), "utf8");
-        expect(canvasPage).toContain("<LibraryCardShell");
+        const folderTile = readFileSync(resolve(import.meta.dir, "../src/components/canvas/canvas-library-folder-tile.tsx"), "utf8");
+        expect(folderTile).toContain("<LibraryCardShell");
         expect(canvasPage).toContain("onOpen={() => setFolderFilter(folder.id)}");
-        expect(canvasPage).toContain('label: "更换封面"');
-        expect(canvasPage).not.toContain('icon: <ImageIcon className="size-3.5" />');
-        expect(canvasPage).toContain('label: "删除文件夹"');
-        expect(canvasPage).not.toContain('icon: <Pencil className="size-3.5" />');
+        expect(folderTile).toContain('label: "更换封面"');
+        expect(folderTile).not.toContain('icon: <ImageIcon className="size-3.5" />');
+        expect(folderTile).toContain('label: "删除项目"');
+        expect(folderTile).not.toContain('icon: <Pencil className="size-3.5" />');
         const recycleBin = readFileSync(resolve(import.meta.dir, "../src/components/canvas/recycle-bin-dialog.tsx"), "utf8");
         expect(recycleBin).toContain("恢复到项目列表");
         expect(recycleBin).toContain("彻底删除");
@@ -181,17 +188,19 @@ describe("asset card actions", () => {
         metadata: { favorite: true },
     };
 
-    test("asset overflow menu supports rename, categorization, download and deletion", () => {
+    test("asset overflow menu supports create-with-asset, rename, categorization, download and deletion", () => {
         const labels = (buildAssetCardMenuItems({
             asset: sampleImageAsset,
             folderOptions: [{ label: "未分类", value: "" }],
             pluginItemActions: [],
+            onCreateWithAsset: () => undefined,
             onStartRename: () => undefined,
             onCopy: () => undefined,
             onDownload: () => undefined,
             onMoveToFolder: () => undefined,
             onOpenDeleteConfirm: () => undefined,
         }) || []).map((item) => (item && "label" in item ? String(item.label) : ""));
+        expect(labels).toContain("用它去创作");
         expect(labels).toContain("重命名");
         expect(labels).toContain("移动到分类");
         expect(labels).toContain("下载");

@@ -81,10 +81,8 @@ function PluginHostPageRoute() {
  * 若把 lazy 提到模块顶层，动态 import 会被静态分析成真实 chunk 并打进 dist。
  */
 function devRoutes() {
-    const DirectorReproLab = lazy(() => import("@/pages/dev/director-repro-lab"));
     const AssistantPanelLab = lazy(() => import("@/pages/dev/assistant-panel-lab"));
     return [
-        { path: "/dev/director-repro", element: fullScreenDeferred(<DirectorReproLab />), errorElement: <RouteErrorPage /> },
         { path: "/dev/assistant-panel", element: fullScreenDeferred(<AssistantPanelLab />), errorElement: <RouteErrorPage /> },
     ];
 }
@@ -105,6 +103,8 @@ export const router = createWorkspaceRouter([
                 element: <Navigate to="/" replace />,
             },
             { path: "/assets", element: deferred(<AssetsPage />) },
+            { path: "/studio/drama", element: <Navigate to="/project" replace /> },
+            { path: "/studio/drama/:projectId", element: <Navigate to="/project" replace /> },
             { path: "/skills", element: deferred(<SkillsPage />) },
             { path: "/skill", element: <Navigate to="/skills" replace /> },
             { path: "/skills/reference", element: <Navigate to="/" replace /> },

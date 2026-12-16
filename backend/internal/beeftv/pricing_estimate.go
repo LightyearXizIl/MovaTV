@@ -14,18 +14,19 @@ import (
 const pricingEstimateTimeout = 3 * time.Second
 
 type PricingEstimateTarget struct {
-	Model           string  `json:"model"`
-	Kind            string  `json:"kind"`
-	Size            string  `json:"size"`
-	Quality         string  `json:"quality"`
-	OutputFormat    string  `json:"outputFormat,omitempty"`
-	Layers          bool    `json:"layers"`
-	Count           int     `json:"count"`
-	ReferenceImages int     `json:"referenceImages"`
-	ReferenceVideos int     `json:"referenceVideos"`
-	Resolution      string  `json:"resolution"`
-	Seconds         float64 `json:"seconds"`
-	Characters      int     `json:"characters"`
+	Model              string  `json:"model"`
+	Kind               string  `json:"kind"`
+	Size               string  `json:"size"`
+	Quality            string  `json:"quality"`
+	OutputFormat       string  `json:"outputFormat,omitempty"`
+	Layers             bool    `json:"layers"`
+	Count              int     `json:"count"`
+	ReferenceImages    int     `json:"referenceImages"`
+	ReferenceVideos    int     `json:"referenceVideos"`
+	Resolution         string  `json:"resolution"`
+	Seconds            float64 `json:"seconds"`
+	Characters         int     `json:"characters"`
+	WeightedCharacters int     `json:"weightedCharacters,omitempty"`
 }
 
 type PricingEstimateRequest struct {
@@ -76,17 +77,17 @@ func (s *Service) EstimatePricing(ctx context.Context, req PricingEstimateReques
 	if len(req.Targets) == 0 {
 		return PricingEstimateResponse{}, errors.New("估价目标不能为空")
 	}
-	cred, err := s.Resolve()
-	if err != nil {
-		return PricingEstimateResponse{}, err
-	}
 	reqCtx := ctx
 	if reqCtx == nil {
 		reqCtx = s.lifecycle
 	}
+	cred, err := s.ResolveContext(reqCtx)
+	if err != nil {
+		return PricingEstimateResponse{}, err
+	}
 	boundedCtx, cancel := context.WithTimeout(reqCtx, pricingEstimateTimeout)
 	defer cancel()
-	origin := s.Origin()
+	origin := firstNonEmpty(cred.BaseURL, s.Origin())
 	client := &MediaClient{
 		BaseURL:       TokenBaseURL(origin),
 		APIKey:        cred.APIKey,

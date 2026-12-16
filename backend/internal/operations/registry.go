@@ -7,7 +7,14 @@ import (
 	"strings"
 
 	"gorm.io/gorm"
+
+	"infinite-canvas/backend/internal/director"
 )
+
+type DirectorReconstructor interface {
+	Reconstruct(ctx context.Context, req director.ReconstructRequest) (director.ReconstructResult, error)
+	GenerateCloud3DProp(ctx context.Context, req director.GenerateCloud3DPropRequest) (director.GenerateCloud3DPropResult, error)
+}
 
 // Scope 声明操作触及的数据范围：读范围不等于写范围，默认不放大到全工作区批量写。
 type Scope string
@@ -34,12 +41,17 @@ type Context struct {
 	TaskControl     TaskController
 	BusinessGateway BusinessGateway
 	MediaDeriver    MediaDeriver
-	MediaProcessor  MediaProcessor
-	CanvasUIBridge  *CanvasUIBridge
-	Ecosystem         EcosystemHost
-	WebSearch         WebSearchHost
-	LocalMount        LocalMountHost
-	WorkspaceSettings WorkspaceSettingsHost
+	MediaProcessor        MediaProcessor
+	CanvasUIBridge        *CanvasUIBridge
+	Ecosystem             EcosystemHost
+	WebSearch             WebSearchHost
+	LocalMount            LocalMountHost
+	WorkspaceSettings     WorkspaceSettingsHost
+	StorageCleanup        StorageCleanupHost
+	CloudSync             CloudSyncHost
+	Diagnostics           DiagnosticsHost
+	DirectorReconstructor DirectorReconstructor
+	DirectorResources     director.ResourceStore
 }
 
 // DB returns the active transaction DB when executing inside a write operation,
@@ -116,7 +128,12 @@ type Registry struct {
 	ecosystem         EcosystemHost
 	webSearch         WebSearchHost
 	localMount        LocalMountHost
-	workspaceSettings WorkspaceSettingsHost
+	workspaceSettings     WorkspaceSettingsHost
+	storageCleanup        StorageCleanupHost
+	cloudSync             CloudSyncHost
+	diagnostics           DiagnosticsHost
+	directorReconstructor DirectorReconstructor
+	directorResources     director.ResourceStore
 }
 
 func NewRegistry(binder DomainBinder, store *Store) *Registry {
@@ -159,6 +176,13 @@ func (r *Registry) SetWebSearchHost(host WebSearchHost) {
 	}
 }
 
+func (r *Registry) SetDirectorStageServices(reconstructor DirectorReconstructor, resources director.ResourceStore) {
+	if r != nil {
+		r.directorReconstructor = reconstructor
+		r.directorResources = resources
+	}
+}
+
 func (r *Registry) SetLocalMountHost(host LocalMountHost) {
 	if r != nil {
 		r.localMount = host
@@ -168,6 +192,24 @@ func (r *Registry) SetLocalMountHost(host LocalMountHost) {
 func (r *Registry) SetWorkspaceSettingsHost(host WorkspaceSettingsHost) {
 	if r != nil {
 		r.workspaceSettings = host
+	}
+}
+
+func (r *Registry) SetStorageCleanupHost(host StorageCleanupHost) {
+	if r != nil {
+		r.storageCleanup = host
+	}
+}
+
+func (r *Registry) SetCloudSyncHost(host CloudSyncHost) {
+	if r != nil {
+		r.cloudSync = host
+	}
+}
+
+func (r *Registry) SetDiagnosticsHost(host DiagnosticsHost) {
+	if r != nil {
+		r.diagnostics = host
 	}
 }
 
@@ -195,7 +237,11 @@ func (r *Registry) List(caller Caller) []Descriptor {
 		return nil
 	}
 	out := make([]Descriptor, 0, len(r.ops))
+	webMode := IsWebMode()
 	for _, op := range r.ops {
+		if webMode && IsOpDisabledInWebMode(op.ID) {
+			continue
+		}
 		if op.AssistantOnly && caller.Kind != CallerAssistant {
 			continue
 		}
@@ -308,6 +354,9 @@ func (r *Registry) Execute(req Request) (Result, error) {
 	op, ok := r.ops[strings.TrimSpace(req.Op)]
 	if !ok {
 		return Result{}, NotFound("unknown_operation", "未知操作: "+req.Op)
+	}
+	if IsWebMode() && IsOpDisabledInWebMode(op.ID) {
+		return Result{}, PermissionDenied("web_mode_disabled", "该本地主机操作在网页版中不可用: "+op.ID)
 	}
 	caller := req.resolvedCaller()
 	if !caller.knownKind() {
@@ -477,11 +526,11 @@ func (r *Registry) Execute(req Request) (Result, error) {
 	outcome, err := r.store.runDomainInTx(runCtx, runReq, r.binder, func(tx *gorm.DB, domain Domain) ([]byte, error) {
 		activeDomain = domain
 		// 撤销外部写入本身是回退动作，不能再记成一次新的外部写入。
-		trackCanvasWrite := !op.ReadOnly && op.ID != "skill.script.run" && op.ID != "canvas.external.write.undo" && strings.TrimSpace(target.CanvasID) != ""
+		trackCanvasWrite := !op.ReadOnly && op.ID != "skill.script.run" && op.ID != "canvas.external.write.undo" && !strings.HasPrefix(op.ID, "workspace.cloud_sync.") && !strings.HasPrefix(op.ID, "workspace.storage.") && strings.TrimSpace(target.CanvasID) != ""
 		if trackCanvasWrite {
 			beforeCanvasRaw, _ = domain.UserCanvasProject(req.UserID, target.CanvasID)
 		}
-		execCtx := &Context{Context: runCtx, UserID: req.UserID, Caller: caller, Domain: domain, OperationID: opID, TurnID: req.TurnID, TurnCanvasID: req.TurnCanvasID, Store: r.store, Tx: tx, Binder: r.binder, BusinessGateway: r.businessGateway, MediaDeriver: r.mediaDeriver, MediaProcessor: r.mediaProcessor, CanvasUIBridge: r.canvasUIBridge, Ecosystem: r.ecosystem, WebSearch: r.webSearch, LocalMount: r.localMount, WorkspaceSettings: r.workspaceSettings}
+		execCtx := &Context{Context: runCtx, UserID: req.UserID, Caller: caller, Domain: domain, OperationID: opID, TurnID: req.TurnID, TurnCanvasID: req.TurnCanvasID, Store: r.store, Tx: tx, Binder: r.binder, BusinessGateway: r.businessGateway, MediaDeriver: r.mediaDeriver, MediaProcessor: r.mediaProcessor, CanvasUIBridge: r.canvasUIBridge, Ecosystem: r.ecosystem, WebSearch: r.webSearch, LocalMount: r.localMount, WorkspaceSettings: r.workspaceSettings, StorageCleanup: r.storageCleanup, CloudSync: r.cloudSync, Diagnostics: r.diagnostics, DirectorReconstructor: r.directorReconstructor, DirectorResources: r.directorResources}
 		if controller, ok := r.binder.(TaskController); ok {
 			execCtx.TaskControl = controller
 		}

@@ -26,8 +26,19 @@ func TestBuildDirectorGuidanceDerivesCostTierSampleResolutionAndSkills(t *testin
 	if gImg.CostTier != "low" {
 		t.Fatalf("expected low image tier, got %q", gImg.CostTier)
 	}
-	if gImg.RecommendedSkillID != "ai-drama-reference-art" {
-		t.Fatalf("expected ai-drama-reference-art skill, got %q", gImg.RecommendedSkillID)
+	if gImg.RecommendedSkillID != "beeftv-seedream-prompt" {
+		t.Fatalf("expected beeftv-seedream-prompt skill for seedream-5.5, got %q", gImg.RecommendedSkillID)
+	}
+	gRefImg := BuildDirectorGuidance(PublicChannelModel{
+		ModelKey:    "gpt-image-2.6",
+		DisplayName: "GPT Image 2.6",
+		Capability:  "image",
+		CapabilityConfig: map[string]any{
+			"image": map[string]any{"references": map[string]any{"maxImages": 4}},
+		},
+	})
+	if gRefImg == nil || gRefImg.RecommendedSkillID != "ai-drama-reference-art" {
+		t.Fatalf("expected ai-drama-reference-art for gpt-image-2.6, got %#v", gRefImg)
 	}
 
 	h3 := PublicChannelModel{
@@ -107,9 +118,35 @@ func TestBuildDirectorGuidanceDerivesCostTierSampleResolutionAndSkills(t *testin
 	if gWan == nil || gWan.RecommendedSkillID != "beeftv-wan3-prompt" {
 		t.Fatalf("expected beeftv-wan3-prompt for wan3, got %#v", gWan)
 	}
+	gHappyWan := BuildDirectorGuidance(PublicChannelModel{ModelKey: "happywan-prime", DisplayName: "HappyWan Prime", Capability: "video"})
+	if gHappyWan == nil || gHappyWan.RecommendedSkillID != "beeftv-happywan-prompt" {
+		t.Fatalf("expected beeftv-happywan-prompt for happywan, got %#v", gHappyWan)
+	}
+	gSeedance25 := BuildDirectorGuidance(PublicChannelModel{ModelKey: "seedance-2.5", DisplayName: "Seedance 2.5", Capability: "video"})
+	if gSeedance25 == nil || gSeedance25.RecommendedSkillID != "beeftv-seedance25-prompt" {
+		t.Fatalf("expected beeftv-seedance25-prompt for seedance-2.5, got %#v", gSeedance25)
+	}
 	gKling := BuildDirectorGuidance(PublicChannelModel{ModelKey: "kling-video-v3", DisplayName: "Kling Video v3", Capability: "video"})
 	if gKling == nil || gKling.RecommendedSkillID != "beeftv-kling3-prompt" {
 		t.Fatalf("expected beeftv-kling3-prompt for kling v3, got %#v", gKling)
+	}
+	gKling4 := BuildDirectorGuidance(PublicChannelModel{ModelKey: "kling-4.0", DisplayName: "Kling 4.0", Capability: "video"})
+	if gKling4 == nil || gKling4.Role != "hero" || gKling4.RecommendedSkillID != "beeftv-kling4-prompt" || len(gKling4.Cautions) == 0 {
+		t.Fatalf("expected beeftv-kling4-prompt hero guidance with cautions for kling-4.0, got %#v", gKling4)
+	}
+	gKling45 := BuildDirectorGuidance(PublicChannelModel{
+		ModelKey:    "kling-4.5-preview",
+		DisplayName: "Kling 4.5 Preview",
+		Capability:  "video",
+		CapabilityConfig: map[string]any{
+			"video": map[string]any{
+				"resolutions": []string{"1080p", "480p"},
+				"references":  map[string]any{"maxImages": 2},
+			},
+		},
+	})
+	if gKling45 == nil || gKling45.Role != "hero" || gKling45.RecommendedSkillID != "beeftv-kling4-prompt" || gKling45.SampleResolution != "480p" || len(gKling45.Cautions) == 0 {
+		t.Fatalf("expected beeftv-kling4-prompt hero guidance with 480p sample resolution for kling-4.5-preview, got %#v", gKling45)
 	}
 	gSeedAudio := BuildDirectorGuidance(PublicChannelModel{ModelKey: "seed-audio-1.5-video-dubbing", DisplayName: "Seed Audio 1.5 Video Dubbing", Capability: "audio"})
 	if gSeedAudio == nil || gSeedAudio.RecommendedSkillID != "beeftv-seed-audio-prompt" {
@@ -409,5 +446,79 @@ func TestBuildDirectorGuidanceCoversMattingLayersAndSeedAudioSpecialties(t *test
 	})
 	if gTrans == nil || len(gTrans.BestFor) == 0 || gTrans.BestFor[0] != "30语种短剧出海译配" {
 		t.Fatalf("expected video-translation bestFor tag, got %#v", gTrans)
+	}
+	gTransVideo := BuildDirectorGuidance(PublicChannelModel{
+		ModelKey:    "seed-audio-1.5-video-translation",
+		DisplayName: "Seed Audio 1.5 视频翻译",
+		Capability:  "video",
+	})
+	if gTransVideo == nil || gTransVideo.RecommendedSkillID != "beeftv-seed-audio-prompt" || gTransVideo.Role != "auxiliary" || len(gTransVideo.BestFor) == 0 || gTransVideo.BestFor[0] != "30语种短剧出海译配" || len(gTransVideo.Cautions) == 0 {
+		t.Fatalf("expected video capability seed-audio-1.5-video-translation full guidance, got %#v", gTransVideo)
+	}
+}
+
+func TestBuildDirectorGuidanceRecognizesAlwaysOnNativeAudioAndKlingV4Pricing(t *testing.T) {
+	alwaysOnKling := BuildDirectorGuidance(PublicChannelModel{
+		ModelKey:    "kling-4.0",
+		DisplayName: "Kling 4.0",
+		Capability:  "video",
+		VideoPricing: map[string]any{
+			"currency": "CNY",
+			"mode":     "kling_v4_seconds",
+			"rates": map[string]any{
+				"720p":  map[string]any{"output": 1.0, "reference_video": 0.6},
+				"1080p": map[string]any{"output": 1.5, "reference_video": 0.9, "hdr": 0.3},
+			},
+		},
+		CapabilityConfig: map[string]any{
+			"video": map[string]any{
+				"generateAudio": map[string]any{"supported": false, "default": true},
+				"operations":    []string{"text_to_video", "image_to_video"},
+			},
+		},
+	})
+	if alwaysOnKling == nil || alwaysOnKling.CostTier != "high" {
+		t.Fatalf("expected kling-4.0 guidance with high costTier from kling_v4_seconds, got %#v", alwaysOnKling)
+	}
+	hasAudioTag := false
+	for _, tag := range alwaysOnKling.BestFor {
+		if tag == "支持原生声音" {
+			hasAudioTag = true
+		}
+	}
+	if !hasAudioTag {
+		t.Fatalf("expected always-on audio model (supported=false, default=true) to include 支持原生声音, got %#v", alwaysOnKling.BestFor)
+	}
+
+	silentModel := BuildDirectorGuidance(PublicChannelModel{
+		ModelKey:    "kling-4.0-silent",
+		DisplayName: "Silent Video",
+		Capability:  "video",
+		CapabilityConfig: map[string]any{
+			"video": map[string]any{
+				"generateAudio": map[string]any{"supported": false, "default": false},
+				"operations":    []string{"text_to_video"},
+			},
+		},
+	})
+	for _, tag := range silentModel.BestFor {
+		if tag == "支持原生声音" {
+			t.Fatalf("silent model (supported=false, default=false) must not include 支持原生声音: %#v", silentModel.BestFor)
+		}
+	}
+}
+
+func TestBuildDirectorGuidanceDistinguishesDefaultImageAndVideoRoles(t *testing.T) {
+	gpt25 := BuildDirectorGuidance(PublicChannelModel{ModelKey: "gpt-image-2.5", DisplayName: "GPT Image 2.5", Capability: "image"})
+	if gpt25 == nil || len(gpt25.BestFor) < 2 || gpt25.BestFor[1] != "日常首帧与商业场景首选" {
+		t.Fatalf("expected gpt-image-2.5 primary first-frame tag, got %#v", gpt25)
+	}
+	gpt26 := BuildDirectorGuidance(PublicChannelModel{ModelKey: "gpt-image-2.6", DisplayName: "GPT Image 2.6", Capability: "image"})
+	if gpt26 == nil || len(gpt26.BestFor) < 2 || gpt26.BestFor[1] != "角色定妆与精度改图首选" {
+		t.Fatalf("expected gpt-image-2.6 character editing tag, got %#v", gpt26)
+	}
+	happywan := BuildDirectorGuidance(PublicChannelModel{ModelKey: "happywan", DisplayName: "HappyWan", Capability: "video"})
+	if happywan == nil || len(happywan.BestFor) < 2 || happywan.BestFor[1] != "一期爆款换角主力(≤45s)" {
+		t.Fatalf("expected happywan phase-1 tag, got %#v", happywan)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"strings"
 	"sync"
@@ -42,6 +43,8 @@ type CanvasBindDeps struct {
 	RegisterOutput      func(model.Task) error
 	DeliverAndIntents   func(model.Task) []CanvasBindingIntent
 	HasWorkspaceOps     bool
+	CanvasExists        func(task model.Task, canvasID string) (bool, error)
+	CanvasRevision      func(task model.Task) (int64, error)
 	ExecuteCanvasBind   func(task model.Task, nodeID string, outputIndex int) error
 	ExecuteMessageBind  func(task model.Task, conversationID, messageID string, outputIndex int) error
 	Refusal             func(error) (string, map[string]any)
@@ -53,7 +56,14 @@ func RecoverCanvasTaskBindings(deps CanvasBindDeps, task model.Task) error {
 		return nil
 	}
 	intents := deps.Intents(task)
-	canvasIDs, missing, err := TaskCanvasState(task, intents, IsOwnedBusinessProjectInRepo(deps.Repo, task.UserID), CanvasExistsInRepo(deps.Repo, task.UserID))
+	canvasExists := deps.CanvasExists
+	if canvasExists == nil {
+		repoCheck := CanvasExistsInRepo(deps.Repo, task.UserID)
+		canvasExists = func(_ model.Task, cid string) (bool, error) { return repoCheck(cid) }
+	}
+	canvasIDs, missing, err := TaskCanvasState(task, intents, IsOwnedBusinessProjectInRepo(deps.Repo, task.UserID), func(cid string) (bool, error) {
+		return canvasExists(task, cid)
+	})
 	if err != nil {
 		return err
 	}
@@ -96,12 +106,16 @@ func RecoverCanvasTaskBindings(deps CanvasBindDeps, task model.Task) error {
 		}
 		if len(canvasIDs) > 0 && deps.HasWorkspaceOps {
 			pass := NewCanvasBindPass(task.RecoveryOutcome)
+			revFn := deps.CanvasRevision
+			if revFn == nil {
+				revFn = func(t model.Task) (int64, error) { return CanvasRevisionFromRepo(deps.Repo, t)() }
+			}
 			for _, target := range canvasTargets {
 				if settled, _ := deps.Repo.IsTaskEffectSettled(task.ID, model.TaskEffectKindCanvasBind, target.NodeID, target.OutputIndex, "", ""); settled {
 					pass.Bound(target.NodeID, target.OutputIndex)
 					continue
 				}
-				if pass.Skip(target.NodeID, target.OutputIndex, CanvasRevisionFromRepo(deps.Repo, task)) {
+				if pass.Skip(target.NodeID, target.OutputIndex, func() (int64, error) { return revFn(task) }) {
 					anyRefused = true
 					continue
 				}
@@ -461,17 +475,27 @@ func ProcessTimelineTranscription(
 	newExecutor func(userID, baseURL string) *transcription.Executor,
 	logInfo func(userID, taskID, msg, extra string),
 	task *model.Task,
+	cloudResources ...*localasset.Service,
 ) error {
 	baseURL := transcription.ResolveLocalWhisperBaseURL()
 	var input TimelineTranscriptionInput
 	if err := json.Unmarshal([]byte(task.InputJSON), &input); err != nil || strings.TrimSpace(input.ResourceID) == "" {
 		return FailTimelineTask(repo, logInfo, task, "转写失败", "任务缺少有效的资源引用")
 	}
-	if input.Model == "" && baseURL == "" {
-		return FailTimelineTask(repo, logInfo, task, "转写失败", transcription.LocalWhisperUnconfiguredMessage)
-	}
 	if err := requireFeature(); err != nil {
 		return FailTimelineTask(repo, logInfo, task, "转写失败", "字幕转写暂未开放")
+	}
+	if input.Model == "" && len(cloudResources) > 0 && cloudResources[0] != nil && cloudResources[0].CloudMedia() != nil {
+		if beef != nil {
+			ctx = beef.WithResolvedUserCredential(ctx, task.UserID, TaskTeamID(*task))
+		}
+		if logInfo != nil {
+			logInfo(task.UserID, task.ID, "云端时间线转写任务开始", "")
+		}
+		return runCloudTimelineTranscription(ctx, repo, cloudResources[0], logInfo, task, input)
+	}
+	if input.Model == "" && baseURL == "" {
+		return FailTimelineTask(repo, logInfo, task, "转写失败", transcription.LocalWhisperUnconfiguredMessage)
 	}
 	logInfo(task.UserID, task.ID, "时间线转写任务开始", "")
 	executor := newExecutor(task.UserID, baseURL)
@@ -481,25 +505,29 @@ func ProcessTimelineTranscription(
 		}
 		channelID, modelID := SplitTranscriptionModelSelection(input.Model)
 		if channelID != "" {
+			if beef != nil && beef.IsWebMode() {
+				return FailTimelineTask(repo, logInfo, task, "转写失败", "网页版不支持自定义第三方转写渠道，请选择 BeefTV 云端模型")
+			}
 			client, err := ResolveCustomTranscriptionChannel(readLocalConfig, registry, channelID, modelID)
 			if err != nil {
 				return FailTimelineTask(repo, logInfo, task, "转写失败", err.Error())
 			}
 			executor.Client = client
+			executor.Client.WordTimestamps = true
 		} else {
 			if beef == nil {
 				return FailTimelineTask(repo, logInfo, task, "转写失败", "请先连接 BeefTV")
 			}
-			cred, err := beef.Resolve()
+			cred, err := beef.ResolveForUser(ctx, task.UserID, input.ManagedTeamID)
 			if err != nil || input.ManagedTokenID == "" || cred.TokenID != input.ManagedTokenID {
 				return FailTimelineTask(repo, logInfo, task, "转写失败", "BeefTV 连接已改变，请重新提交转写")
 			}
-			executor.Client = transcription.NewClient(cred.BaseURL)
-			if _, err := outbound.ValidateOutboundURL(cred.BaseURL); err != nil {
-				return FailTimelineTask(repo, logInfo, task, "转写失败", "云端转写地址不可用，请重新连接 BeefTV")
+			client, err := newManagedTranscriptionClient(cred, modelID, input.ManagedTeamID)
+			if err != nil {
+				return FailTimelineTask(repo, logInfo, task, "转写失败", err.Error())
 			}
-			executor.Client.HTTP = outbound.OutboundHTTPClient(20 * time.Minute)
-			executor.Client.Model, executor.Client.APIKey = modelID, cred.APIKey
+			executor.Client = client
+			executor.Client.WordTimestamps = true
 		}
 	}
 	result, err := executor.Run(ctx, input.ResourceID, input.Language, func(stage string, percent int) error {
@@ -525,17 +553,25 @@ func ProcessTimelineTranscription(
 	return nil
 }
 
-func BindTranscriptionModel(beef *beeftv.Service, modelID string) (string, error) {
+func BindTranscriptionModelContext(ctx context.Context, beef *beeftv.Service, modelID string) (string, error) {
 	if beef == nil {
 		return "", kernel.BadAuthRequest("请先连接 BeefTV")
 	}
-	cred, err := beef.Resolve()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cred, err := beef.ResolveContext(ctx)
 	if err != nil {
 		return "", kernel.BadAuthRequest(err.Error())
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	reqCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	models, err := beef.RefreshCatalog(ctx)
+	var models []beeftv.CatalogModel
+	if beef.IsWebMode() {
+		models, cred, err = beef.WebCatalogModels(reqCtx, "", "")
+	} else {
+		models, err = beef.RefreshCatalog(reqCtx)
+	}
 	if err != nil {
 		return "", kernel.BadAuthRequest(err.Error())
 	}
@@ -552,17 +588,33 @@ func BindTranscriptionModel(beef *beeftv.Service, modelID string) (string, error
 	if !available {
 		return "", kernel.BadAuthRequest("该模型不支持音视频转写，请刷新模型列表")
 	}
-	next, err := beef.Resolve()
+	next, err := beef.ResolveContext(ctx)
 	if err != nil || next.TokenID != cred.TokenID || next.AccountID != cred.AccountID {
 		return "", kernel.BadAuthRequest("BeefTV 连接已改变，请重新提交转写")
 	}
 	return cred.TokenID, nil
 }
 
+func newManagedTranscriptionClient(cred beeftv.Credential, modelID, teamID string) (*transcription.Client, error) {
+	if _, err := outbound.ValidateOutboundURL(cred.BaseURL); err != nil {
+		return nil, kernel.BadAuthRequest("云端转写地址不可用，请重新连接 BeefTV")
+	}
+	client := transcription.NewClient(cred.BaseURL)
+	client.HTTP = outbound.OutboundHTTPClient(20 * time.Minute)
+	client.Model = modelID
+	client.APIKey = cred.APIKey
+	if trimmed := strings.TrimSpace(teamID); trimmed != "" {
+		client.Headers = http.Header{beeftv.TeamIDHeader: {trimmed}}
+	}
+	return client, nil
+}
+
 // ResolveTranscriptionClient constructs a transcription.Client for either free
 // local whisper.cpp (modelID == "") or a catalog-verified paid cloud Whisper model.
 func ResolveTranscriptionClient(ctx context.Context, beef *beeftv.Service, modelID string) (*transcription.Client, error) {
-	_ = ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	modelID = strings.TrimSpace(modelID)
 	if modelID == "" {
 		baseURL := transcription.ResolveLocalWhisperBaseURL()
@@ -571,22 +623,15 @@ func ResolveTranscriptionClient(ctx context.Context, beef *beeftv.Service, model
 		}
 		return transcription.NewClient(baseURL), nil
 	}
-	tokenID, err := BindTranscriptionModel(beef, modelID)
+	tokenID, err := BindTranscriptionModelContext(ctx, beef, modelID)
 	if err != nil {
 		return nil, err
 	}
-	cred, err := beef.Resolve()
+	cred, err := beef.ResolveContext(ctx)
 	if err != nil || tokenID == "" || cred.TokenID != tokenID {
 		return nil, kernel.BadAuthRequest("BeefTV 连接已改变，请重新提交转写")
 	}
-	if _, err := outbound.ValidateOutboundURL(cred.BaseURL); err != nil {
-		return nil, kernel.BadAuthRequest("云端转写地址不可用，请重新连接 BeefTV")
-	}
-	client := transcription.NewClient(cred.BaseURL)
-	client.HTTP = outbound.OutboundHTTPClient(20 * time.Minute)
-	client.Model = modelID
-	client.APIKey = cred.APIKey
-	return client, nil
+	return newManagedTranscriptionClient(cred, modelID, cred.ActiveTeamID)
 }
 
 type TimelineRenderPlanRequest struct {
@@ -636,6 +681,9 @@ func ProcessTimelineRender(
 	if err != nil {
 		return FailTimelineTask(repo, logInfo, task, "渲染失败", err.Error())
 	}
+	if resources != nil && resources.HasCloudStore() {
+		return runCloudTimelineRender(ctx, repo, resources, deliver, logInfo, task, plan)
+	}
 	var (
 		renderCleanup func()
 		renderFile    *os.File
@@ -649,7 +697,7 @@ func ProcessTimelineRender(
 		}
 	}()
 	lastProgress := task.Progress
-	resource, err := resources.RecoverOwned(task.UserID, TimelineRenderArtifactIdentity(task.ID), func() (localasset.RecoveredArtifact, error) {
+	resource, err := resources.WithContext(ctx).RecoverOwned(task.UserID, TimelineRenderArtifactIdentity(task.ID), func() (localasset.RecoveredArtifact, error) {
 		rendered, cleanup, renderErr := renderer(task.UserID).Render(ctx, plan, func(stage string, percent int) error {
 			lastProgress = percent
 			return UpdateTimelineTaskProgress(repo, task, stage, percent)

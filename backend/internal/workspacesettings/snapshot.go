@@ -73,9 +73,12 @@ type FullUpdate struct {
 	TaskCompletionSoundPreset *string             `json:"taskCompletionSoundPreset,omitempty"`
 	TaskCompletionSoundVolume *int                `json:"taskCompletionSoundVolume,omitempty"`
 	TaskWorkerConcurrency     *int                `json:"taskWorkerConcurrency,omitempty"`
+	CloudSyncConcurrency      *int                `json:"cloudSyncConcurrency,omitempty"`
 	VideoDefaultAudio         *string             `json:"videoDefaultAudio,omitempty"`
 	AutoDownloadEnabled       *bool               `json:"autoDownloadEnabled,omitempty"`
 	AutoDownloadDirectory     *string             `json:"autoDownloadDirectory,omitempty"`
+	AutoDownloadUpdates       *bool               `json:"autoDownloadUpdates,omitempty"`
+	CloseWindowBehavior       *string             `json:"closeWindowBehavior,omitempty"`
 	CanvasMinimap             *bool               `json:"canvasMinimap,omitempty"`
 	CanvasSnapToGrid          *bool               `json:"canvasSnapToGrid,omitempty"`
 	CanvasShowConnections     *bool               `json:"canvasShowConnections,omitempty"`
@@ -95,9 +98,12 @@ func (u FullUpdate) HasPreferencePatch() bool {
 		u.TaskCompletionSoundPreset != nil ||
 		u.TaskCompletionSoundVolume != nil ||
 		u.TaskWorkerConcurrency != nil ||
+		u.CloudSyncConcurrency != nil ||
 		u.VideoDefaultAudio != nil ||
 		u.AutoDownloadEnabled != nil ||
 		u.AutoDownloadDirectory != nil ||
+		u.AutoDownloadUpdates != nil ||
+		u.CloseWindowBehavior != nil ||
 		u.CanvasMinimap != nil ||
 		u.CanvasSnapToGrid != nil ||
 		u.CanvasShowConnections != nil ||
@@ -115,9 +121,12 @@ func (u FullUpdate) PreferencePatch() Patch {
 		TaskCompletionSoundPreset: u.TaskCompletionSoundPreset,
 		TaskCompletionSoundVolume: u.TaskCompletionSoundVolume,
 		TaskWorkerConcurrency:     u.TaskWorkerConcurrency,
+		CloudSyncConcurrency:      u.CloudSyncConcurrency,
 		VideoDefaultAudio:         u.VideoDefaultAudio,
 		AutoDownloadEnabled:       u.AutoDownloadEnabled,
 		AutoDownloadCustomDir:     u.AutoDownloadDirectory,
+		AutoDownloadUpdates:       u.AutoDownloadUpdates,
+		CloseWindowBehavior:       u.CloseWindowBehavior,
 		CanvasMinimap:             u.CanvasMinimap,
 		CanvasSnapToGrid:          u.CanvasSnapToGrid,
 		CanvasShowConnections:     u.CanvasShowConnections,

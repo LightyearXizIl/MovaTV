@@ -1,5 +1,5 @@
 import { Dropdown, Popover } from "antd";
-import { ChevronDown, Clapperboard, Film, Palette, Scissors, ShieldCheck, Sparkles } from "lucide-react";
+import { BookOpen, ChevronDown, Clapperboard, Film, Palette, Scissors, ShieldCheck, Sparkles } from "lucide-react";
 import { useRef, useState, type ComponentType, type KeyboardEvent, type ReactNode } from "react";
 
 import { ASSISTANT_STARTER_PROMPTS } from "./canvas-assistant-copy";
@@ -25,14 +25,18 @@ type Props = {
     styleStarters?: readonly DirectorStyleStarter[];
     activeStarterId: string | null;
     startersDisabled?: boolean;
+    launchingToCanvas?: boolean;
     onSelectStarter: (starter: AssistantPageStarter) => void;
     onSelectStyleStarter?: (starter: DirectorStyleStarter) => void;
+    showcaseSection?: ReactNode;
 };
 
 function starterIconFor(id: string): ComponentType<{ size?: number; strokeWidth?: number }> {
     switch (id) {
         case "viral-video-clone":
             return Film;
+        case "short-drama-series":
+            return BookOpen;
         case "product-multilingual-ugc":
             return Clapperboard;
         case "talking-head-auto-edit":
@@ -54,8 +58,10 @@ export function CanvasAssistantPageLaunchpad({
     styleStarters,
     activeStarterId,
     startersDisabled = false,
+    launchingToCanvas = false,
     onSelectStarter,
     onSelectStyleStarter,
+    showcaseSection,
 }: Props) {
     const [styleMenuOpen, setStyleMenuOpen] = useState(false);
     const styleTrigger = useRef<HTMLButtonElement>(null);
@@ -68,7 +74,7 @@ export function CanvasAssistantPageLaunchpad({
     );
 
     return (
-        <div className="canvas-assistant-page-launchpad">
+        <div className="canvas-assistant-page-launchpad" data-launching={launchingToCanvas ? "true" : undefined}>
             <div className="canvas-assistant-launchpad-drag-strip" aria-hidden="true" />
             <div className="canvas-assistant-page-launchpad-inner">
                 <div className="canvas-assistant-page-hero">
@@ -77,7 +83,7 @@ export function CanvasAssistantPageLaunchpad({
                     {heroSubtitle ? <p className="canvas-assistant-page-hero-sub">{heroSubtitle}</p> : null}
                 </div>
 
-                <div className="canvas-assistant-page-composer-stage">{composer}</div>
+                <div className="canvas-assistant-page-composer-stage" data-launchpad-composer-target="true">{composer}</div>
 
                 {error}
 
@@ -161,6 +167,8 @@ export function CanvasAssistantPageLaunchpad({
                         ) : null}
                     </section>
                 ) : null}
+
+                {showcaseSection}
             </div>
         </div>
     );

@@ -19,6 +19,8 @@ mock.module("@/stores/use-config-store", () => ({
     useConfigStore: (select: any) => select({ isAiConfigReady: () => true }),
     resolveModelRequestConfig: () => ({}),
     channelModelProfile: () => undefined,
+    isSystemProxyBaseUrl: () => false,
+    MANAGED_BEEFTV_CREDENTIAL_REF: "beeftv",
     modelOptionName: (model: string) => model,
     resolveModelChannel: () => undefined,
 }));
@@ -30,7 +32,7 @@ mock.module("@/pages/canvas/canvas-assistant-proposal-execution", () => ({ build
 const submission = await import("@/lib/canvas/canvas-generation-submission");
 mock.module("@/lib/canvas/canvas-generation-submission", () => ({ ...submission, canvasGenerationRequestFingerprint: () => "repeat" }));
 mock.module("@/lib/canvas/canvas-project-generation", () => ({ MISSING_GENERATION_TASK_IDENTITY_DETAILS: "missing task identity", isGenerationCanceled: () => false, buildVideoGenerationMetadata: () => ({ videoEditOperation: "text_to_video" }) }));
-mock.module("@/lib/model-selection", () => ({ audioSubmissionCompatibilityError: () => "", imageModelAllowsEmptyPrompt: () => false, modelCompatibilityError: () => "", modelGroupReferenceLimits: () => undefined, modelRequestOptions: () => ({}) }));
+mock.module("@/lib/model-selection", () => ({ audioSubmissionCompatibilityError: () => "", imageModelAllowsEmptyPrompt: () => false, modelCompatibilityError: () => "", modelGroupReferenceLimits: () => undefined, modelRequestOptions: () => ({}), resolvedAudioSpeechProfile: () => ({ kind: "declared", voices: [], formats: [], defaultVoice: "", defaultFormat: "mp3", speedMin: 0.5, speedMax: 2, speedOptions: ["1"] }) }));
 mock.module("@/services/skill-runtime", () => ({ skillRuntime: { prepare: async ({ prompt }: any) => ({ prompt, metadata: {} }) } }));
 mock.module("@/lib/canvas/canvas-style-execution", () => ({ resolveCanvasStyleExecution: () => undefined }));
 mock.module("@/pages/canvas/canvas-generation-failure", () => ({ canvasImagePendingResultMessage: () => "", canvasGenerationFailureMetadata: () => ({}) }));

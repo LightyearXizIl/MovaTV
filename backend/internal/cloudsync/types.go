@@ -2,6 +2,7 @@ package cloudsync
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"strconv"
@@ -20,10 +21,15 @@ const (
 	SyncStateLocalOnly = "local_only"
 	SyncStateCloudOnly = "cloud_only"
 
-	ReasonNotConnected     = "cloud_sync_not_connected"
-	ReasonRevisionConflict = "sync_revision_conflict"
-	ReasonIntegrityFailed  = "sync_integrity_failed"
-	ReasonQuotaExceeded    = "sync_quota_exceeded"
+	ReasonNotConnected               = "cloud_sync_not_connected"
+	ReasonRevisionConflict           = "sync_revision_conflict"
+	ReasonIntegrityFailed            = "sync_integrity_failed"
+	ReasonQuotaExceeded              = "sync_quota_exceeded"
+	ReasonMemberStorageQuotaExceeded = "sync_member_storage_quota_exceeded"
+	ReasonDownloadQuotaExceeded      = "sync_download_quota_exceeded"
+	ReasonMembershipExpired          = "sync_membership_expired"
+	ReasonTeamCloudNotActivated      = "sync_team_cloud_not_activated"
+	ReasonTeamSeatUnassigned         = "sync_team_seat_unassigned"
 )
 
 // CanvasApplier routes all local canvas/drawing/snapshot writes through the
@@ -134,6 +140,13 @@ type Credential struct {
 	Origin      string
 	APIKey      string
 	AccountName string
+	TeamID      string
+}
+
+// WithTeam returns a shallow copy scoped to a specific team space ("" = personal).
+func (c Credential) WithTeam(teamID string) Credential {
+	c.TeamID = strings.TrimSpace(teamID)
+	return c
 }
 
 // CredentialProvider resolves active cloud sync credentials.
@@ -169,10 +182,11 @@ func NewBeefTVCredentialProvider(service *beeftv.Service) *BeefTVCredentialProvi
 }
 
 func (p *BeefTVCredentialProvider) ResolveCloudSyncCredential() (Credential, error) {
-	if p == nil || p.service == nil || !p.service.HasManagedCredential() {
+	ctx := context.Background()
+	if p == nil || p.service == nil || !p.service.HasManagedCredentialContext(ctx) {
 		return Credential{}, ErrNotConnected()
 	}
-	cred, err := p.service.Resolve()
+	cred, err := p.service.ResolveContext(ctx)
 	if err != nil {
 		return Credential{}, err
 	}
@@ -187,25 +201,140 @@ func (p *BeefTVCredentialProvider) ResolveCloudSyncCredential() (Credential, err
 		Origin:      origin,
 		APIKey:      strings.TrimSpace(cred.APIKey),
 		AccountName: strings.TrimSpace(cred.AccountEmail),
+		TeamID:      strings.TrimSpace(cred.ActiveTeamID),
 	}, nil
+}
+
+// ActiveSpaceSummary reports the unified active workspace & official compute billing pool.
+type ActiveSpaceSummary struct {
+	Mode                        string                    `json:"mode"` // "personal" | "team"
+	ActiveTeamID                string                    `json:"activeTeamId,omitempty"`
+	ActiveTeamName              string                    `json:"activeTeamName,omitempty"`
+	InvalidReason               string                    `json:"invalidReason,omitempty"`
+	PersonalBalanceCNY          string                    `json:"personalBalanceCny,omitempty"`
+	ActiveTeamBalanceCNY        string                    `json:"activeTeamBalanceCny,omitempty"`
+	ActiveTeamRemainingLimitCNY string                    `json:"activeTeamRemainingLimitCny,omitempty"`
+	Teams                       []beeftv.TeamSpaceSummary `json:"teams,omitempty"`
+}
+
+// SpaceSwitcher is optionally implemented by CredentialProvider (BeefTVCredentialProvider)
+// so CloudSync / operations can inspect and switch the active workspace & billing pool.
+type SpaceSwitcher interface {
+	ActiveSpaceSummary() ActiveSpaceSummary
+	SetActiveSpace(ctx context.Context, teamID string) (ActiveSpaceSummary, error)
+}
+
+func activeSpaceSummaryFromBeefTV(summary beeftv.Summary) ActiveSpaceSummary {
+	activeTeamID := strings.TrimSpace(summary.ActiveTeamID)
+	mode := "personal"
+	activeTeamBalance := ""
+	activeTeamRemaining := ""
+	if activeTeamID != "" {
+		mode = "team"
+		for _, team := range summary.Teams {
+			if strings.TrimSpace(team.ID) != activeTeamID {
+				continue
+			}
+			activeTeamBalance = strings.TrimSpace(team.BalanceCNY)
+			if team.HasLimit {
+				activeTeamRemaining = strings.TrimSpace(team.RemainingLimitCNY)
+			}
+			break
+		}
+	}
+	return ActiveSpaceSummary{
+		Mode:                        mode,
+		ActiveTeamID:                activeTeamID,
+		ActiveTeamName:              strings.TrimSpace(summary.ActiveTeamName),
+		InvalidReason:               strings.TrimSpace(summary.ActiveTeamInvalidReason),
+		PersonalBalanceCNY:          strings.TrimSpace(summary.BalanceCNY),
+		ActiveTeamBalanceCNY:        activeTeamBalance,
+		ActiveTeamRemainingLimitCNY: activeTeamRemaining,
+		Teams:                       summary.Teams,
+	}
+}
+
+func (p *BeefTVCredentialProvider) ActiveSpaceSummary() ActiveSpaceSummary {
+	if p == nil || p.service == nil {
+		return ActiveSpaceSummary{Mode: "personal"}
+	}
+	return activeSpaceSummaryFromBeefTV(p.service.Status())
+}
+
+func (p *BeefTVCredentialProvider) SetActiveSpace(ctx context.Context, teamID string) (ActiveSpaceSummary, error) {
+	if p == nil || p.service == nil || !p.service.HasManagedCredential() {
+		return ActiveSpaceSummary{Mode: "personal"}, ErrNotConnected()
+	}
+	summary, err := p.service.SetActiveSpace(ctx, teamID)
+	if err != nil {
+		return activeSpaceSummaryFromBeefTV(summary), err
+	}
+	return activeSpaceSummaryFromBeefTV(summary), nil
+}
+
+// SyncSpaceSummary describes one accessible personal or team cloud sync space.
+type SyncSpaceSummary struct {
+	SpaceType                 string `json:"space_type"`
+	TeamID                    string `json:"team_id"`
+	Name                      string `json:"name"`
+	Role                      string `json:"role"`
+	PlanCode                  string `json:"plan_code"`
+	PlanName                  string `json:"plan_name"`
+	PlanStatus                string `json:"plan_status"`
+	QuotaBytes                int64  `json:"quota_bytes"`
+	UsedBytes                 int64  `json:"used_bytes"`
+	MemberStorageLimitBytes   int64  `json:"member_storage_limit_bytes,omitempty"`
+	MemberStorageUsedBytes    int64  `json:"member_storage_used_bytes,omitempty"`
+	MonthlyDownloadLimitBytes int64  `json:"monthly_download_limit_bytes"`
+	MonthlyDownloadUsedBytes  int64  `json:"monthly_download_used_bytes"`
+	CanvasCount               int64  `json:"canvas_count"`
+	CanWrite                  bool   `json:"can_write"`
+	CanPurgeTrash             bool   `json:"can_purge_trash"`
+	CloudSyncSeatAssigned     bool   `json:"cloud_sync_seat_assigned,omitempty"`
 }
 
 // SyncStatus combines remote /v1/beeftv/sync/status with local state counts.
 type SyncStatus struct {
-	Connected        bool     `json:"connected"`
-	Enabled          bool     `json:"enabled"`
-	UserID           FlexID   `json:"user_id"`
-	Username         string   `json:"username"`
-	QuotaBytes       int64    `json:"quota_bytes"`
-	UsedBytes        int64    `json:"used_bytes"`
-	PendingBytes     int64    `json:"pending_bytes"`
-	RemainingBytes   int64    `json:"remaining_bytes"`
-	MaxBlobBytes     int64    `json:"max_blob_bytes"`
-	BlobCount        int      `json:"blob_count"`
-	CanvasCount      int      `json:"canvas_count"`
-	ServerTime       FlexTime `json:"server_time,omitempty"`
-	DeviceName       string   `json:"device_name"`
-	LocalSyncedCount int      `json:"local_synced_count"`
+	Connected                 bool               `json:"connected"`
+	Enabled                   bool               `json:"enabled"`
+	UserID                    FlexID             `json:"user_id"`
+	Username                  string             `json:"username"`
+	SpaceType                 string             `json:"space_type,omitempty"`
+	TeamID                    string             `json:"team_id,omitempty"`
+	SpaceName                 string             `json:"space_name,omitempty"`
+	Role                      string             `json:"role,omitempty"`
+	PlanCode                  string             `json:"plan_code,omitempty"`
+	PlanName                  string             `json:"plan_name,omitempty"`
+	PlanStatus                string             `json:"plan_status,omitempty"`
+	QuotaBytes                int64              `json:"quota_bytes"`
+	UsedBytes                 int64              `json:"used_bytes"`
+	PendingBytes              int64              `json:"pending_bytes"`
+	RemainingBytes            int64              `json:"remaining_bytes"`
+	MemberStorageLimitBytes   int64              `json:"member_storage_limit_bytes,omitempty"`
+	MemberStorageUsedBytes    int64              `json:"member_storage_used_bytes,omitempty"`
+	MonthlyDownloadLimitBytes int64              `json:"monthly_download_limit_bytes,omitempty"`
+	MonthlyDownloadUsedBytes  int64              `json:"monthly_download_used_bytes,omitempty"`
+	UsageMonth                string             `json:"usage_month,omitempty"`
+	CanWrite                  *bool              `json:"can_write,omitempty"`
+	CanPurgeTrash             *bool              `json:"can_purge_trash,omitempty"`
+	CloudSyncSeatAssigned     *bool              `json:"cloud_sync_seat_assigned,omitempty"`
+	MaxBlobBytes              int64              `json:"max_blob_bytes"`
+	BlobCount                 int                `json:"blob_count"`
+	CanvasCount               int                `json:"canvas_count"`
+	TrashCanvasCount          int                `json:"trash_canvas_count"`
+	TrashRetentionHours       int                `json:"trash_retention_hours"`
+	ServerTime                FlexTime           `json:"server_time,omitempty"`
+	DeviceName                string             `json:"device_name"`
+	LocalSyncedCount          int                `json:"local_synced_count"`
+	Spaces                    []SyncSpaceSummary `json:"spaces,omitempty"`
+}
+
+type TrashPurgeResult struct {
+	PurgedCanvases int   `json:"purged_canvases"`
+	FreedBlobs     int   `json:"freed_blobs"`
+	FreedBytes     int64 `json:"freed_bytes"`
+	UsedBytes      int64 `json:"used_bytes"`
+	QuotaBytes     int64 `json:"quota_bytes"`
 }
 
 type PresignUploadItem struct {
@@ -251,6 +380,7 @@ type ConfirmBlobsResponse struct {
 
 type PresignDownloadRequest struct {
 	SHA256s []string `json:"sha256s"`
+	Mode    string   `json:"mode,omitempty"`
 }
 
 type PresignDownloadItem struct {
@@ -301,6 +431,8 @@ type SyncResourceRef struct {
 type CloudCanvasSummary struct {
 	CanvasID         string   `json:"canvas_id"`
 	Title            string   `json:"title"`
+	FolderID         string   `json:"folder_id,omitempty"`
+	FolderName       string   `json:"folder_name,omitempty"`
 	CloudRevision    int64    `json:"cloud_revision"`
 	ContentHash      string   `json:"content_hash"`
 	LastEditorUserID FlexID   `json:"last_editor_user_id"`
@@ -315,6 +447,8 @@ type CloudCanvasSummary struct {
 type CloudCanvasDetail struct {
 	CanvasID         string            `json:"canvas_id"`
 	Title            string            `json:"title"`
+	FolderID         string            `json:"folder_id,omitempty"`
+	FolderName       string            `json:"folder_name,omitempty"`
 	CloudRevision    int64             `json:"cloud_revision"`
 	ContentHash      string            `json:"content_hash"`
 	PayloadJSON      string            `json:"payload_json"`
@@ -329,13 +463,16 @@ type CloudCanvasDetail struct {
 }
 
 type PutCanvasRequest struct {
-	BaseRevision int64             `json:"base_revision"`
-	Title        string            `json:"title"`
-	PayloadJSON  string            `json:"payload_json"`
-	Drawings     []SyncDrawingRef  `json:"drawings"`
-	Resources    []SyncResourceRef `json:"resources"`
-	DeviceName   string            `json:"device_name"`
-	Summary      string            `json:"summary"`
+	BaseRevision        int64             `json:"base_revision"`
+	RestoreFromRevision int64             `json:"restore_from_revision,omitempty"`
+	Title               string            `json:"title"`
+	FolderID            *string           `json:"folder_id,omitempty"`
+	FolderName          *string           `json:"folder_name,omitempty"`
+	PayloadJSON         string            `json:"payload_json"`
+	Drawings            []SyncDrawingRef  `json:"drawings"`
+	Resources           []SyncResourceRef `json:"resources"`
+	DeviceName          string            `json:"device_name"`
+	Summary             string            `json:"summary"`
 }
 
 type PutCanvasResponse struct {
@@ -383,6 +520,8 @@ type SyncRevisionSummary struct {
 type SyncRevisionDetail struct {
 	CloudRevision int64             `json:"cloud_revision"`
 	Title         string            `json:"title"`
+	FolderID      string            `json:"folder_id,omitempty"`
+	FolderName    string            `json:"folder_name,omitempty"`
 	PayloadJSON   string            `json:"payload_json"`
 	Drawings      []SyncDrawingRef  `json:"drawings"`
 	Resources     []SyncResourceRef `json:"resources"`
@@ -397,6 +536,8 @@ type SyncRevisionDetail struct {
 type MergedCanvasItem struct {
 	CanvasID           string     `json:"canvasId"`
 	Title              string     `json:"title"`
+	FolderID           string     `json:"folderId,omitempty"`
+	FolderName         string     `json:"folderName,omitempty"`
 	SyncState          string     `json:"syncState"`
 	LocalExists        bool       `json:"localExists"`
 	CloudExists        bool       `json:"cloudExists"`
@@ -411,6 +552,9 @@ type MergedCanvasItem struct {
 	LastDeviceName     string     `json:"lastDeviceName,omitempty"`
 	ResourceCount      int        `json:"resourceCount"`
 	LastError          string     `json:"lastError,omitempty"`
+	TeamID             string     `json:"teamId,omitempty"`
+	SyncedElsewhere    bool       `json:"syncedElsewhere,omitempty"`
+	SyncedTeamID       string     `json:"syncedTeamId,omitempty"`
 }
 
 type ConflictNodeInfo struct {
@@ -426,39 +570,45 @@ type PushOptions struct {
 	AutoResolve bool   `json:"autoResolve"`
 	Summary     string `json:"summary,omitempty"`
 	ActorLabel  string `json:"actorLabel,omitempty"`
+	TeamID      string `json:"teamId,omitempty"`
 }
 
 type PushResult struct {
-	CanvasID      string             `json:"canvasId"`
-	Title         string             `json:"title"`
-	CloudRevision int64              `json:"cloudRevision"`
-	LocalRevision int64              `json:"localRevision"`
-	ContentHash   string             `json:"contentHash"`
-	UploadedBlobs int                `json:"uploadedBlobs"`
-	ReusedBlobs   int                `json:"reusedBlobs"`
-	Merged        bool               `json:"merged"`
-	ConflictCount int                `json:"conflictCount"`
-	ConflictNodes []ConflictNodeInfo `json:"conflictNodes,omitempty"`
-	UpdatedAt     time.Time          `json:"updatedAt"`
+	CanvasID           string             `json:"canvasId"`
+	Title              string             `json:"title"`
+	CloudRevision      int64              `json:"cloudRevision"`
+	LocalRevision      int64              `json:"localRevision"`
+	ContentHash        string             `json:"contentHash"`
+	UploadedBlobs      int                `json:"uploadedBlobs"`
+	ReusedBlobs        int                `json:"reusedBlobs"`
+	SyncedSessions     int                `json:"syncedSessions"`
+	SessionSyncWarning string             `json:"sessionSyncWarning,omitempty"`
+	Merged             bool               `json:"merged"`
+	ConflictCount      int                `json:"conflictCount"`
+	ConflictNodes      []ConflictNodeInfo `json:"conflictNodes,omitempty"`
+	UpdatedAt          time.Time          `json:"updatedAt"`
 }
 
 type PullOptions struct {
 	ForceOverwrite bool   `json:"forceOverwrite"`
 	ActorLabel     string `json:"actorLabel,omitempty"`
+	TeamID         string `json:"teamId,omitempty"`
 }
 
 type PullResult struct {
-	CanvasID        string             `json:"canvasId"`
-	Title           string             `json:"title"`
-	CloudRevision   int64              `json:"cloudRevision"`
-	LocalRevision   int64              `json:"localRevision"`
-	ContentHash     string             `json:"contentHash"`
-	DownloadedBlobs int                `json:"downloadedBlobs"`
-	ReusedBlobs     int                `json:"reusedBlobs"`
-	Merged          bool               `json:"merged"`
-	ConflictCount   int                `json:"conflictCount"`
-	ConflictNodes   []ConflictNodeInfo `json:"conflictNodes,omitempty"`
-	UpdatedAt       time.Time          `json:"updatedAt"`
+	CanvasID           string             `json:"canvasId"`
+	Title              string             `json:"title"`
+	CloudRevision      int64              `json:"cloudRevision"`
+	LocalRevision      int64              `json:"localRevision"`
+	ContentHash        string             `json:"contentHash"`
+	DownloadedBlobs    int                `json:"downloadedBlobs"`
+	ReusedBlobs        int                `json:"reusedBlobs"`
+	SyncedSessions     int                `json:"syncedSessions"`
+	SessionSyncWarning string             `json:"sessionSyncWarning,omitempty"`
+	Merged             bool               `json:"merged"`
+	ConflictCount      int                `json:"conflictCount"`
+	ConflictNodes      []ConflictNodeInfo `json:"conflictNodes,omitempty"`
+	UpdatedAt          time.Time          `json:"updatedAt"`
 }
 
 type RestoreResult struct {
@@ -470,4 +620,132 @@ type RestoreResult struct {
 	DownloadedBlobs  int       `json:"downloadedBlobs"`
 	ReusedBlobs      int       `json:"reusedBlobs"`
 	UpdatedAt        time.Time `json:"updatedAt"`
+}
+
+// ---------------------------------------------------------------------------
+// Personal Safe Preferences Sync (strictly UX + assistant personalization only)
+// ---------------------------------------------------------------------------
+
+const SafePreferencesSchemaVersion = 1
+
+type SafeWorkspacePreferences struct {
+	Theme                     string `json:"theme"`
+	TaskCompletionSound       bool   `json:"taskCompletionSound"`
+	TaskCompletionSoundPreset string `json:"taskCompletionSoundPreset"`
+	TaskCompletionSoundVolume int    `json:"taskCompletionSoundVolume"`
+	VideoDefaultAudio         string `json:"videoDefaultAudio"`
+	CanvasMinimap             bool   `json:"canvasMinimap"`
+	CanvasSnapToGrid          bool   `json:"canvasSnapToGrid"`
+	CanvasShowConnections     bool   `json:"canvasShowConnections"`
+	CanvasWheelBehavior       string `json:"canvasWheelBehavior"`
+	CanvasAgentFollow         bool   `json:"canvasAgentFollow"`
+}
+
+type SafeAssistantPrompt struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Content     string `json:"content"`
+}
+
+type SafeAssistantPersonalization struct {
+	Instructions string                `json:"instructions"`
+	Prompts      []SafeAssistantPrompt `json:"prompts"`
+}
+
+// SafePreferencesPayload is the strict allowlist of cross-device client
+// preferences. Credentials, API keys, local paths, proxies, hardware/concurrency
+// settings, and auto-approval relaxations are intentionally excluded.
+type SafePreferencesPayload struct {
+	SchemaVersion int                          `json:"schemaVersion"`
+	Workspace     SafeWorkspacePreferences     `json:"workspace"`
+	Assistant     SafeAssistantPersonalization `json:"assistant"`
+}
+
+type RemotePreferencesResponse struct {
+	Exists         bool            `json:"exists"`
+	Revision       int64           `json:"revision"`
+	ContentHash    string          `json:"content_hash"`
+	Preferences    json.RawMessage `json:"preferences,omitempty"`
+	LastDeviceName string          `json:"last_device_name"`
+	UpdatedAt      FlexTime        `json:"updated_at,omitempty"`
+}
+
+type PutPreferencesRequest struct {
+	BaseRevision int64           `json:"base_revision"`
+	Force        bool            `json:"force"`
+	Preferences  json.RawMessage `json:"preferences"`
+	DeviceName   string          `json:"device_name"`
+}
+
+type PreferencesSyncStatus struct {
+	Connected          bool       `json:"connected"`
+	SyncState          string     `json:"syncState"`
+	LocalHash          string     `json:"localHash"`
+	CloudExists        bool       `json:"cloudExists"`
+	CloudRevision      int64      `json:"cloudRevision"`
+	CloudHash          string     `json:"cloudHash,omitempty"`
+	LastSyncedRevision int64      `json:"lastSyncedRevision"`
+	LastSyncedAt       *time.Time `json:"lastSyncedAt,omitempty"`
+	CloudUpdatedAt     *time.Time `json:"cloudUpdatedAt,omitempty"`
+	LastDeviceName     string     `json:"lastDeviceName,omitempty"`
+	HasInstructions    bool       `json:"hasInstructions"`
+	PromptCount        int        `json:"promptCount"`
+}
+
+// ---------------------------------------------------------------------------
+// Canvas-Scoped Portable Pi Durable Assistant Session Sync
+// ---------------------------------------------------------------------------
+
+type RemoteCanvasSessionItem struct {
+	SessionID      string          `json:"session_id"`
+	IsCurrent      bool            `json:"is_current"`
+	Title          string          `json:"title"`
+	TurnCount      int             `json:"turn_count"`
+	Revision       int64           `json:"revision"`
+	ContentHash    string          `json:"content_hash"`
+	Payload        json.RawMessage `json:"payload,omitempty"`
+	LastDeviceName string          `json:"last_device_name"`
+	CreatedAt      FlexTime        `json:"created_at,omitempty"`
+	UpdatedAt      FlexTime        `json:"updated_at,omitempty"`
+}
+
+type RemoteCanvasSessionListResponse struct {
+	CanvasID string                    `json:"canvas_id"`
+	Items    []RemoteCanvasSessionItem `json:"items"`
+}
+
+type PutCanvasSessionRequest struct {
+	BaseRevision int64           `json:"base_revision"`
+	Force        bool            `json:"force,omitempty"`
+	IsCurrent    bool            `json:"is_current"`
+	Title        string          `json:"title"`
+	TurnCount    int             `json:"turn_count"`
+	DeviceName   string          `json:"device_name"`
+	Payload      json.RawMessage `json:"payload"`
+}
+
+type PortableSessionExport struct {
+	SessionID   string          `json:"sessionId"`
+	IsCurrent   bool            `json:"isCurrent"`
+	Title       string          `json:"title"`
+	TurnCount   int             `json:"turnCount"`
+	ContentHash string          `json:"contentHash"`
+	UpdatedAt   string          `json:"updatedAt,omitempty"`
+	Payload     json.RawMessage `json:"payload"`
+}
+
+type PortableSessionImportResult struct {
+	Imported          int    `json:"imported"`
+	SkippedUnchanged  int    `json:"skippedUnchanged"`
+	SkippedBusy       int    `json:"skippedBusy"`
+	SkippedLocalNewer int    `json:"skippedLocalNewer"`
+	SkippedFailed     int    `json:"skippedFailed"`
+	CurrentSessionID  string `json:"currentSessionId,omitempty"`
+}
+
+// AssistantSessionBridge connects cloudsync to the local Pi Durable agent-host
+// without coupling cloudsync to process management or handler packages.
+type AssistantSessionBridge interface {
+	ExportCanvasSessions(ctx context.Context, canvasID string, limit int) ([]PortableSessionExport, error)
+	ImportCanvasSessions(ctx context.Context, canvasID string, sessions []PortableSessionExport) (PortableSessionImportResult, error)
 }

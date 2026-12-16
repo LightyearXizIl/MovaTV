@@ -21,6 +21,7 @@ import { buildLibTVVideoSourceUrl } from "@/lib/canvas/libtv-import";
 import type { CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
 import type { CanvasTheme } from "@/lib/canvas-theme";
 import { formatBytes } from "@/lib/image-utils";
+import { canvasNodeSupportsTransparency } from "@/lib/media-transparency";
 import { resourceIdFromStorageKey } from "@/services/api/resources";
 import { canvasImagePreviewSize, subscribeDevicePixelRatio } from "@/lib/canvas/canvas-image-preview-blob";
 import { isVideoHoverPreviewAllowed, useCanvasMemoryMode } from "@/lib/canvas/canvas-memory-policy";
@@ -563,12 +564,15 @@ function VideoNodeContent({ node, theme, mediaActive = false, onMediaPlayRequest
         handleLoadedMetadata();
         if (!subtitleEntries.length) return () => video.removeEventListener("loadedmetadata", handleLoadedMetadata);
         const handleTimeUpdate = () => setCurrentTimeMs(Math.round(video.currentTime * 1000));
+        handleTimeUpdate();
         video.addEventListener("timeupdate", handleTimeUpdate);
+        video.addEventListener("seeked", handleTimeUpdate);
         return () => {
             video.removeEventListener("timeupdate", handleTimeUpdate);
+            video.removeEventListener("seeked", handleTimeUpdate);
             video.removeEventListener("loadedmetadata", handleLoadedMetadata);
         };
-    }, [node.id, node.width, node.height, node.metadata?.durationMs, node.metadata?.naturalHeight, node.metadata?.naturalWidth, subtitleEntries.length, updateMediaNode, url, compatible]);
+    }, [mediaActive, retryEpoch, node.id, node.width, node.height, node.metadata?.durationMs, node.metadata?.naturalHeight, node.metadata?.naturalWidth, subtitleEntries.length, updateMediaNode, url, compatible]);
 
     if (!node.metadata?.content) return <EmptyVideoContent theme={theme} />;
 
@@ -810,11 +814,12 @@ function ImageContent({ node, theme, scale = 1, isBatchRoot, batchCount, batchPr
 
     const historyItems = isBatchRoot ? [] : resolveCanvasNodeImageHistory(node);
     const activeHistoryIdx = activeImageHistoryIndex(node, historyItems);
+    const showAlphaChecker = Boolean(url && !error && canvasNodeSupportsTransparency(node));
 
     return (
         <CanvasHistoryStackFrame items={historyItems} activeIndex={activeHistoryIdx} theme={theme}>
             <BatchFrame batchPreviewNodes={batchPreviewNodes} batchCount={isBatchRoot ? batchCount : 0} batchExpanded={batchExpanded} batchOpening={batchOpening} batchRecovering={batchRecovering} theme={theme} onToggleBatch={onToggleBatch}>
-                <div ref={imageContainerRef} className="relative h-full w-full overflow-hidden rounded-[var(--node-radius)]">
+                <div ref={imageContainerRef} data-alpha-checker={showAlphaChecker ? "true" : undefined} className={`relative h-full w-full overflow-hidden rounded-[var(--node-radius)] ${showAlphaChecker ? "media-alpha-checker" : ""}`}>
                     {error ? (
                         <div role="status" aria-label="图片加载失败" className="flex size-full items-center justify-center text-center text-xs" style={{ background: theme.node.fill, color: theme.node.text }}>
                             <div data-canvas-live-scale className="flex flex-col items-center gap-2" style={{ transform: "scale(var(--canvas-live-inverse-scale, 1))", transformOrigin: "center" }}>
@@ -828,7 +833,7 @@ function ImageContent({ node, theme, scale = 1, isBatchRoot, batchCount, batchPr
                     ) : url ? <img src={url} alt={node.title} loading="lazy" decoding="async" draggable={false} onDragStart={(event) => event.preventDefault()} onError={fail} onLoad={(event) => fitToImage(event.currentTarget)} style={liveColorGradeFilter ? { filter: liveColorGradeFilter } : undefined} className={`pointer-events-none block h-full w-full select-none ${node.metadata?.freeResize ? "object-fill" : "object-contain"}`} /> : <div role="status" aria-label="正在加载图片" className="grid size-full place-items-center" style={{ background: theme.node.fill, color: theme.node.muted }}><span data-canvas-live-scale style={{ transform: "scale(var(--canvas-live-inverse-scale, 1))" }}>{loading ? <LoaderCircle className="size-5 animate-spin" /> : <ImageIcon className="size-5" />}</span></div>}
                     {node.metadata?.providerAsset && !compactStatus ? (
                         <span
-                            className="pointer-events-none absolute bottom-2 left-2 max-w-[calc(100%-16px)] truncate rounded-[var(--r-sm)] bg-black/65 px-2 py-0.5 text-[var(--fs-label)] font-medium text-white backdrop-blur-sm"
+                            className="pointer-events-none absolute bottom-2 left-2 max-w-[calc(100%-16px)] truncate rounded-[var(--r-sm)] bg-black/80 px-2 py-0.5 text-[var(--fs-label)] font-medium text-white"
                             title={node.metadata.providerAsset.uri}
                         >
                             {node.metadata.providerAsset.sourceName || "外部素材库"}
@@ -845,14 +850,15 @@ export function CanvasNodeImageInfo({ node }: { node: CanvasNodeData }) {
     const width = Math.round(node.metadata?.naturalWidth || node.width);
     const height = Math.round(node.metadata?.naturalHeight || node.height);
     const size = formatBytes(node.metadata?.bytes || 0);
-    return <span className="ml-auto max-w-full shrink-0 truncate rounded-[var(--r-sm)] bg-black/55 px-2 py-1 text-[var(--fs-label)] font-medium leading-none text-white backdrop-blur-sm">{width} x {height}{size ? ` · ${size}` : ""}</span>;
+    return <span className="ml-auto max-w-full shrink-0 truncate rounded-[var(--r-sm)] bg-black/75 px-2 py-1 text-[var(--fs-label)] font-medium leading-none text-white">{width} x {height}{size ? ` · ${size}` : ""}</span>;
 }
 
 function BatchPreviewImage({ node }: { node: CanvasNodeData }) {
     const ref = useRef<HTMLDivElement>(null);
     const nearViewport = useNearViewport(ref);
     const { url } = useNodeResourceUrl(node, nearViewport, 256);
-    return <div ref={ref} className="h-full w-full overflow-hidden rounded-[inherit]">{url ? <img src={url} alt={`子图预览：${node.title}`} className="h-full w-full object-contain" draggable={false} /> : null}</div>;
+    const showAlphaChecker = Boolean(url && canvasNodeSupportsTransparency(node));
+    return <div ref={ref} className={`h-full w-full overflow-hidden rounded-[inherit] ${showAlphaChecker ? "media-alpha-checker media-alpha-checker-sm" : ""}`}>{url ? <img src={url} alt={`子图预览：${node.title}`} className="h-full w-full object-contain" draggable={false} /> : null}</div>;
 }
 
 function BatchFrame({ batchCount, batchPreviewNodes, batchExpanded, batchOpening, batchRecovering, theme, onToggleBatch, children }: { batchCount: number; batchPreviewNodes?: CanvasNodeData[]; batchExpanded: boolean; batchOpening: boolean; batchRecovering: boolean; theme: CanvasTheme; onToggleBatch?: () => void; children: ReactNode }) {
@@ -864,7 +870,7 @@ function BatchFrame({ batchCount, batchPreviewNodes, batchExpanded, batchOpening
                     {Array.from({ length: Math.min(batchCount - 1, 5) }).map((_, index) => (
                         <div
                             key={index}
-                            className="absolute rounded-[var(--r-lg)] transition-all duration-300 group-hover/batch:translate-x-2"
+                            className="absolute rounded-[var(--r-lg)] transition-[transform,opacity] duration-300 group-hover/batch:translate-x-2"
                             style={{
                                 inset: 0,
                                 background: theme.node.panel,

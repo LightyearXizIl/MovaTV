@@ -77,7 +77,7 @@ export function useAssetsPageController() {
     const [historyPage, setHistoryPage] = useState(1);
     const [historyAssets, setHistoryAssets] = useState<LibraryAsset[]>([]);
     const [assetViewMode, setAssetViewMode] = useState<"grid" | "list">(readAssetViewMode);
-    const [filtersOpen, setFiltersOpen] = useState(() => (typeof window !== "undefined" ? window.innerWidth >= 1024 : true));
+    const [filtersOpen, setFiltersOpen] = useState(false);
     const [sortOrder, setSortOrder] = useState<AssetSortOrder>("updated_desc");
     const [previewAsset, setPreviewAsset] = useState<LibraryAsset | null>(null);
     const [entityModal, setEntityModal] = useState<{ mode: "create"; category: EntityCategory } | { mode: "edit"; asset: EntityAsset } | null>(null);
@@ -179,8 +179,29 @@ export function useAssetsPageController() {
         enabled: canonicalReads && sessionHydrated,
         placeholderData: (previousData) => previousData,
     });
+    // 个人资产库侧栏把「全部 / 角色 / 场景 / 道具 / 自定义文件夹」放进同一互斥单选组；
+    // 仅在切到单个文件夹或内置分类时拉一次不含 folderId/category 的轻量计数，避免同级计数相互归零。
+    const sidebarFacetsQuery = useQuery({
+        queryKey: assetLibraryQueryKey("library-sidebar-facets", kindFilter, projectFilter, debouncedKeyword),
+        queryFn: ({ signal }) => loadAssetLibraryPage({
+            page: 1,
+            pageSize: 1,
+            status: "active",
+            personal: true,
+            kind: kindFilter === "all" ? undefined : kindFilter,
+            query: debouncedKeyword || undefined,
+            project: projectFilter === "all" ? undefined : projectFilter,
+            signal,
+        }),
+        enabled: canonicalReads && sessionHydrated && folderFilter !== "all",
+        placeholderData: (previousData) =>
+            previousData ?? queryClient.getQueryData<Awaited<ReturnType<typeof loadAssetLibraryPage>>>(
+                assetLibraryQueryKey(1, pageSize, "library", kindFilter, categoryFilter, "all", projectFilter, debouncedKeyword),
+            ),
+    });
+    const sidebarFacetData = folderFilter === "all" ? assetPageQuery.data : (sidebarFacetsQuery.data ?? assetPageQuery.data);
     const builtinFolderCounts = canonicalReads
-        ? assetPageQuery.data?.categoryCounts || {}
+        ? sidebarFacetData?.categoryCounts || {}
         : Object.fromEntries((["character", "environment", "prop"] as const).map((category) => [category, validAssets.filter((asset) => asset.category === category).length]));
 
     const historyQuery = useQuery({
@@ -230,13 +251,22 @@ export function useAssetsPageController() {
     const allFilteredSelected = visibleAssetIds.length > 0 && visibleAssetIds.every((id) => selectedIds.includes(id));
     const totalAssets = canonicalReads && assetPageQuery.isError ? 0 : remoteReady ? Math.max(0, assetPageQuery.data?.total ?? 0) : filteredAssets.length;
     const hasNarrowingFilters = kindFilter !== "all" || folderFilter !== "all" || Boolean(debouncedKeyword) || projectFilter !== "all";
+    const hasSecondaryFilters = folderFilter !== "all" || projectFilter !== "all";
+    const clearSecondaryFilters = () => {
+        setFolderFilter("all");
+        setProjectFilter("all");
+        setPage(1);
+    };
     const libraryEmpty = remoteReady
         ? totalAssets === 0 && visibleAssets.length === 0 && !hasNarrowingFilters
         : validAssets.length === 0 && totalAssets === 0;
 
     const kindCounts = useMemo(() => assetCountMap(kindOptions, remoteReady ? assetPageQuery.data?.kindCounts : undefined, validAssets, (asset) => asset.kind), [validAssets, assetPageQuery.data?.kindCounts, remoteReady]);
+    const unfilteredEntityCount = remoteReady
+        ? (sidebarFacetData?.kindCounts?.entity ?? kindCounts.get("entity") ?? 0)
+        : validAssets.filter((asset) => asset.kind === "entity").length;
     const folderCounts = remoteReady
-        ? assetPageQuery.data?.folderCounts || {}
+        ? sidebarFacetData?.folderCounts || {}
         : Object.fromEntries([...new Set(validAssets.map((asset) => asset.folderId).filter((id): id is string => Boolean(id)))].map((folderId) => [folderId, validAssets.filter((asset) => asset.folderId === folderId).length]));
     const allFoldersCount = remoteReady ? workspaceAssetCountSum(folderCounts) : validAssets.length;
     const generationHistoryCount = remoteReady ? assetPageQuery.data?.generatedTotal ?? 0 : localGenerationHistoryCount;
@@ -246,9 +276,10 @@ export function useAssetsPageController() {
     const traversalTotal = remoteReady && assetPageQuery.data ? workspaceAssetTraversalTotal(assetPageQuery.data) : filteredAssets.length;
 
     useEffect(() => {
+        if (canonicalReads && (!assetPageQuery.isSuccess || assetPageQuery.isPlaceholderData)) return;
         const maxPage = Math.max(1, Math.ceil(traversalTotal / pageSize));
         setPage((value) => Math.min(value, maxPage));
-    }, [pageSize, traversalTotal]);
+    }, [assetPageQuery.isPlaceholderData, assetPageQuery.isSuccess, canonicalReads, pageSize, traversalTotal]);
 
     useEffect(() => {
         window.localStorage.setItem(ASSET_VIEW_MODE_KEY, assetViewMode);
@@ -574,6 +605,8 @@ export function useAssetsPageController() {
         setAssetViewMode,
         filtersOpen,
         setFiltersOpen,
+        hasSecondaryFilters,
+        clearSecondaryFilters,
         sortOrder,
         setSortOrder,
         previewAsset,
@@ -623,6 +656,7 @@ export function useAssetsPageController() {
         totalAssets,
         libraryEmpty,
         kindCounts,
+        unfilteredEntityCount,
         folderCounts,
         allFoldersCount,
         generationHistoryCount,

@@ -221,6 +221,95 @@
     "replay": "safe"
   },
   {
+    "id": "asset.organize",
+    "category": "library",
+    "summary": "列出/创建素材文件夹，或批量整理素材的文件夹、分类、标签、标题与入库状态",
+    "readOnly": false,
+    "scope": "workspace_read",
+    "params": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "description": "操作类型：list_folders 列出文件夹；create_folder 创建文件夹；organize 整理素材（默认有 assetIds 时为 organize）",
+          "enum": [
+            "list_folders",
+            "create_folder",
+            "organize"
+          ],
+          "type": "string"
+        },
+        "appendTags": {
+          "description": "是否追加到已有标签（默认 true；false 表示覆盖）",
+          "type": "boolean"
+        },
+        "assetIds": {
+          "description": "待整理的素材 ID 列表（最多 50 个）",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 50,
+          "type": "array"
+        },
+        "category": {
+          "description": "业务分类：character 角色、environment 场景、prop 道具、material 素材",
+          "enum": [
+            "character",
+            "environment",
+            "prop",
+            "material"
+          ],
+          "type": "string"
+        },
+        "createFolderIfMissing": {
+          "description": "按 folderName 整理且目录不存在时自动创建，默认 false",
+          "type": "boolean"
+        },
+        "folderId": {
+          "description": "目标文件夹 ID；传空字符串 \"\" 表示移出文件夹到未分类",
+          "type": "string"
+        },
+        "folderName": {
+          "description": "创建文件夹时的名称，或在 organize 时按名称匹配/创建目标文件夹",
+          "type": "string"
+        },
+        "operationId": {
+          "description": "调用方生成的稳定幂等键；重试同一操作必须复用同一个值，服务端据此回读原结果",
+          "type": "string"
+        },
+        "parentFolderId": {
+          "description": "create_folder 时可选父文件夹 ID",
+          "type": "string"
+        },
+        "saveToLibrary": {
+          "description": "设为 true 可将生成历史正式存入个人资产库",
+          "type": "boolean"
+        },
+        "tags": {
+          "description": "标签列表",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 20,
+          "type": "array"
+        },
+        "title": {
+          "description": "重命名标题（仅传单个 assetId 时可用）",
+          "type": "string"
+        }
+      },
+      "required": [
+        "operationId"
+      ],
+      "type": "object"
+    },
+    "assistantModes": [
+      "full-access",
+      "canvas"
+    ],
+    "replay": "safe",
+    "noTurnCanvas": true
+  },
+  {
     "id": "business.call",
     "category": "workspace",
     "summary": "调用 business_list 列出的工作区底层业务接口（仅完全访问模式；提交计费生成须走 canvas_generation_propose）",
@@ -1107,6 +1196,10 @@
           "additionalProperties": false,
           "minProperties": 1,
           "properties": {
+            "audioEmotion": {
+              "description": "配音情绪（仅支持 emotion 的模型生效，如 happy、sad、calm；空串自动）",
+              "type": "string"
+            },
             "audioFormat": {
               "description": "草稿参数",
               "type": "string"
@@ -1115,8 +1208,29 @@
               "description": "草稿参数",
               "type": "string"
             },
+            "audioLanguage": {
+              "description": "可选：语音合成目标语种（支持 language 的模型生效）",
+              "type": "string"
+            },
+            "audioOperation": {
+              "description": "音频模型工作模式（synthesize 合成/全能音频、video_dubbing 视频配音、stem_separation 音轨分离）",
+              "enum": [
+                "synthesize",
+                "video_dubbing",
+                "stem_separation"
+              ],
+              "type": "string"
+            },
             "audioPitch": {
               "description": "草稿参数",
+              "type": "string"
+            },
+            "audioRefText": {
+              "description": "可选：3 秒克隆参考音频对应的原文文本（支持 ref_text 的模型生效）",
+              "type": "string"
+            },
+            "audioSampleRate": {
+              "description": "音频采样率（Hz，字符串如 24000、44100、48000）",
               "type": "string"
             },
             "audioSpeed": {
@@ -1201,6 +1315,14 @@
                 "null"
               ]
             },
+            "seedreamMode": {
+              "description": "Seedream 输出模式（image 普通出图 / layers 图层拆分，仅 Seedream 5.5 / 5.0 Pro / 5.0 Flash 支持）",
+              "enum": [
+                "image",
+                "layers"
+              ],
+              "type": "string"
+            },
             "seedreamOptimize": {
               "description": "Seedream 提示词优化",
               "enum": [
@@ -1266,6 +1388,60 @@
             "videoStartFrameNodeId": {
               "description": "显式指定首帧参考图片节点 ID（传空字符串清除；与该图片节点连线后生效）",
               "type": "string"
+            },
+            "videoTranslationDialogueEnhancement": {
+              "description": "视频翻译人声对白增强档位（off 关闭 / low 低 / medium 中 / high 高；null 清除）",
+              "enum": [
+                "off",
+                "low",
+                "medium",
+                "high",
+                null
+              ],
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "videoTranslationGlossaries": {
+              "description": "视频翻译专有名词术语表（最多 20 组，与 videoTranslationSubtitleText 互斥；null 清除）",
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "source": {
+                    "maxLength": 50,
+                    "type": "string"
+                  },
+                  "target": {
+                    "maxLength": 50,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "source",
+                  "target"
+                ],
+                "type": "object"
+              },
+              "maxItems": 20,
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "videoTranslationSubtitleText": {
+              "description": "视频翻译外挂 SRT 字幕正文（与 videoTranslationGlossaries 互斥；null 清除）",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "videoTranslationTargetLanguage": {
+              "description": "视频翻译目标语种代码（如 en、zh、ja、ko、es-ES；null 清除）",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "videoWebSearch": {
               "description": "草稿参数",
@@ -1483,6 +1659,10 @@
                 "additionalProperties": false,
                 "minProperties": 1,
                 "properties": {
+                  "audioEmotion": {
+                    "description": "配音情绪（仅支持 emotion 的模型生效，如 happy、sad、calm；空串自动）",
+                    "type": "string"
+                  },
                   "audioFormat": {
                     "description": "草稿参数",
                     "type": "string"
@@ -1491,8 +1671,29 @@
                     "description": "草稿参数",
                     "type": "string"
                   },
+                  "audioLanguage": {
+                    "description": "可选：语音合成目标语种（支持 language 的模型生效）",
+                    "type": "string"
+                  },
+                  "audioOperation": {
+                    "description": "音频模型工作模式（synthesize 合成/全能音频、video_dubbing 视频配音、stem_separation 音轨分离）",
+                    "enum": [
+                      "synthesize",
+                      "video_dubbing",
+                      "stem_separation"
+                    ],
+                    "type": "string"
+                  },
                   "audioPitch": {
                     "description": "草稿参数",
+                    "type": "string"
+                  },
+                  "audioRefText": {
+                    "description": "可选：3 秒克隆参考音频对应的原文文本（支持 ref_text 的模型生效）",
+                    "type": "string"
+                  },
+                  "audioSampleRate": {
+                    "description": "音频采样率（Hz，字符串如 24000、44100、48000）",
                     "type": "string"
                   },
                   "audioSpeed": {
@@ -1577,6 +1778,14 @@
                       "null"
                     ]
                   },
+                  "seedreamMode": {
+                    "description": "Seedream 输出模式（image 普通出图 / layers 图层拆分，仅 Seedream 5.5 / 5.0 Pro / 5.0 Flash 支持）",
+                    "enum": [
+                      "image",
+                      "layers"
+                    ],
+                    "type": "string"
+                  },
                   "seedreamOptimize": {
                     "description": "Seedream 提示词优化",
                     "enum": [
@@ -1642,6 +1851,60 @@
                   "videoStartFrameNodeId": {
                     "description": "显式指定首帧参考图片节点 ID（传空字符串清除；与该图片节点连线后生效）",
                     "type": "string"
+                  },
+                  "videoTranslationDialogueEnhancement": {
+                    "description": "视频翻译人声对白增强档位（off 关闭 / low 低 / medium 中 / high 高；null 清除）",
+                    "enum": [
+                      "off",
+                      "low",
+                      "medium",
+                      "high",
+                      null
+                    ],
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "videoTranslationGlossaries": {
+                    "description": "视频翻译专有名词术语表（最多 20 组，与 videoTranslationSubtitleText 互斥；null 清除）",
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "source": {
+                          "maxLength": 50,
+                          "type": "string"
+                        },
+                        "target": {
+                          "maxLength": 50,
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "source",
+                        "target"
+                      ],
+                      "type": "object"
+                    },
+                    "maxItems": 20,
+                    "type": [
+                      "array",
+                      "null"
+                    ]
+                  },
+                  "videoTranslationSubtitleText": {
+                    "description": "视频翻译外挂 SRT 字幕正文（与 videoTranslationGlossaries 互斥；null 清除）",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "videoTranslationTargetLanguage": {
+                    "description": "视频翻译目标语种代码（如 en、zh、ja、ko、es-ES；null 清除）",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   },
                   "videoWebSearch": {
                     "description": "草稿参数",
@@ -2291,7 +2554,7 @@
   {
     "id": "canvas.timeline.deliver",
     "category": "timeline",
-    "summary": "一次完成保存时间线、开始免费本地渲染并建好自动绑定的成片节点",
+    "summary": "一次完成保存时间线、启动渲染并建好自动绑定的成片节点（桌面端本机免费，网页版走云端合成并计入月额度）",
     "readOnly": false,
     "scope": "canvas",
     "params": {
@@ -2574,7 +2837,7 @@
   {
     "id": "canvas.timeline.render",
     "category": "timeline",
-    "summary": "免费本地渲染已保存的时间线",
+    "summary": "渲染已保存的时间线（桌面端本机免费，网页版走云端合成并计入月额度）",
     "readOnly": false,
     "scope": "canvas",
     "params": {
@@ -2661,7 +2924,7 @@
   {
     "id": "canvas.timeline.render_adhoc",
     "category": "timeline",
-    "summary": "免费本地渲染临时时间线（不覆盖画布已保存时间线）",
+    "summary": "渲染临时时间线（不覆盖画布已保存时间线；桌面端本机免费，网页版走云端合成并计入月额度）",
     "readOnly": false,
     "scope": "canvas",
     "params": {
@@ -3054,9 +3317,10 @@
             "node_search",
             "assistant",
             "workflows",
+            "cloud_sync",
             "all"
           ],
-          "description": "open_panel / close_panel 目标面板（all 仅用于 close_panel）"
+          "description": "open_panel / close_panel 目标面板（cloud_sync 打开画布云同步弹窗；all 仅用于 close_panel）"
         },
         "settingsSection": {
           "type": "string",
@@ -3068,6 +3332,7 @@
             "diagnostics",
             "account",
             "models",
+            "mcp",
             "plugins"
           ],
           "description": "open_settings 要打开的设置分区（默认 storage）"
@@ -3096,7 +3361,7 @@
   {
     "id": "canvas.video.add_label",
     "category": "media",
-    "summary": "给画布视频节点免费添加本地合规标识角标（如「AI生成」「AI创作」「AI辅助制作」），并自动在画布上创建新的就绪视频节点（不修改原视频）",
+    "summary": "给画布视频节点添加合规标识角标（如「AI生成」「AI创作」「AI辅助制作」），并自动在画布上创建新的就绪视频节点（不修改原视频；桌面端本机免费，网页版走云端媒体处理）",
     "readOnly": false,
     "scope": "canvas",
     "params": {
@@ -3240,9 +3505,75 @@
     "replay": "safe"
   },
   {
+    "id": "canvas.video.proof_reel",
+    "category": "media",
+    "summary": "免费本地将画布上的角色定妆、首帧、分镜视频与成片按序拼接成 30–45 秒 AI 制作过程证明视频（微信 12-01 / 平台原创申诉用）",
+    "readOnly": false,
+    "scope": "canvas",
+    "params": {
+      "additionalProperties": false,
+      "properties": {
+        "aspectRatio": {
+          "description": "输出画幅比例；省略时自动按画布成片方向推断，默认 9:16",
+          "enum": [
+            "9:16",
+            "16:9"
+          ],
+          "type": "string"
+        },
+        "canvasId": {
+          "type": "string"
+        },
+        "expectedRevision": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "labelText": {
+          "description": "左上角过程标识文案，默认「AI制作过程证明」",
+          "maxLength": 40,
+          "type": "string"
+        },
+        "nodeIds": {
+          "description": "可选，按展示顺序指定图片/视频节点 ID；省略时自动按「角色定妆→关键帧→分镜视频→终片」挑取画布已就绪节点",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 12,
+          "minItems": 1,
+          "type": "array"
+        },
+        "operationId": {
+          "description": "调用方生成的稳定幂等键；重试同一操作必须复用同一个值，服务端据此回读原结果",
+          "type": "string"
+        },
+        "targetDurationSec": {
+          "description": "目标时长（30–45 秒，默认 36 秒）",
+          "maximum": 45,
+          "minimum": 30,
+          "type": "integer"
+        },
+        "title": {
+          "description": "可选自定义新视频节点标题",
+          "type": "string"
+        }
+      },
+      "required": [
+        "canvasId",
+        "expectedRevision",
+        "operationId"
+      ],
+      "type": "object"
+    },
+    "assistantModes": [
+      "full-access",
+      "canvas"
+    ],
+    "replay": "safe"
+  },
+  {
     "id": "canvas.video.separate_audio",
     "category": "media",
-    "summary": "把画布视频节点免费分离为独立音频节点与静音视频节点并放到画布上",
+    "summary": "把画布视频节点分离为独立音频节点与静音视频节点并放到画布上（桌面端本机免费，网页版走云端媒体处理）",
     "readOnly": false,
     "scope": "canvas",
     "params": {
@@ -3426,7 +3757,7 @@
   {
     "id": "canvas.video.split_shots",
     "category": "media",
-    "summary": "程序化自动拆镜（免费本地 FFmpeg）：按自动去抖切点或显式 cutsMs 把画布视频拆成独立分镜子视频、代表关键帧与结构化分镜表节点（适合爆款复刻拆片、路线 B 动作迁移参考与路线 C 局部换装换人）",
+    "summary": "程序化自动拆镜（桌面端本机 FFmpeg，网页版需提供切点 cutsMs 后走云端切片）：把画布视频拆成独立分镜子视频与结构化分镜表节点（适合爆款复刻拆片、路线 B 动作迁移参考与路线 C 局部换装换人）",
     "readOnly": false,
     "scope": "canvas",
     "params": {
@@ -3542,6 +3873,546 @@
     },
     "assistantModes": [],
     "replay": "unsafe"
+  },
+  {
+    "id": "director.camera.direct",
+    "category": "canvas",
+    "summary": "在 3D 导演片场中设置/新增镜头机位、景别、焦段与 24fps 运镜轨迹，并编译首帧与视频提示词",
+    "readOnly": false,
+    "scope": "canvas",
+    "params": {
+      "properties": {
+        "angle": {
+          "enum": [
+            "eye_level",
+            "low_angle",
+            "high_angle",
+            "over_shoulder",
+            "dutch",
+            "bird_eye",
+            "rear_chase",
+            "low_side_track"
+          ],
+          "type": "string"
+        },
+        "cameraMove": {
+          "enum": [
+            "static",
+            "dolly_in",
+            "dolly_out",
+            "truck_left",
+            "truck_right",
+            "orbit_left",
+            "orbit_right",
+            "orbit_180",
+            "crane_up",
+            "crane_down",
+            "handheld",
+            "push_to_closeup",
+            "rear_chase",
+            "low_side_track"
+          ],
+          "type": "string"
+        },
+        "cameraOverride": {
+          "properties": {
+            "fovDeg": {
+              "type": "number"
+            },
+            "position": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 3,
+              "minItems": 3,
+              "type": "array"
+            },
+            "target": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 3,
+              "minItems": 3,
+              "type": "array"
+            }
+          },
+          "type": "object"
+        },
+        "canvasId": {
+          "type": "string"
+        },
+        "durationSec": {
+          "type": "number"
+        },
+        "expectedRevision": {
+          "type": "integer"
+        },
+        "focalLengthMm": {
+          "type": "number"
+        },
+        "followSubject": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        },
+        "nodeId": {
+          "type": "string"
+        },
+        "notes": {
+          "type": "string"
+        },
+        "operationId": {
+          "description": "调用方生成的稳定幂等键；重试同一操作必须复用同一个值，服务端据此回读原结果",
+          "type": "string"
+        },
+        "overShoulderActorId": {
+          "type": "string"
+        },
+        "shotId": {
+          "description": "镜头 ID（已有则更新，新 ID 则新增；省略则更新当前镜头）",
+          "type": "string"
+        },
+        "shotSize": {
+          "enum": [
+            "extreme_wide",
+            "wide",
+            "full",
+            "medium",
+            "medium_close",
+            "close_up",
+            "extreme_close_up"
+          ],
+          "type": "string"
+        },
+        "subjectId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "canvasId",
+        "nodeId",
+        "expectedRevision",
+        "operationId"
+      ],
+      "type": "object"
+    },
+    "assistantModes": [
+      "full-access",
+      "canvas"
+    ],
+    "replay": "safe"
+  },
+  {
+    "id": "director.cast.block",
+    "category": "canvas",
+    "summary": "在 3D 导演片场内声明式增删/调整角色站位、朝向、动作姿态与道具，自动贴地并防止穿模重叠",
+    "readOnly": false,
+    "scope": "canvas",
+    "params": {
+      "properties": {
+        "actions": {
+          "items": {
+            "properties": {
+              "actorId": {
+                "type": "string"
+              },
+              "bodyPreset": {
+                "type": "string"
+              },
+              "characterNodeId": {
+                "type": "string"
+              },
+              "clearProps": {
+                "type": "boolean"
+              },
+              "color": {
+                "type": "string"
+              },
+              "colorTag": {
+                "enum": [
+                  "red",
+                  "blue",
+                  "amber",
+                  "emerald",
+                  "violet",
+                  "slate"
+                ],
+                "type": "string"
+              },
+              "facing": {
+                "description": "朝向：camera、left、right 或 actor:\u003cid\u003e",
+                "type": "string"
+              },
+              "glbResourceId": {
+                "type": "string"
+              },
+              "moveTo": {
+                "properties": {
+                  "endSec": {
+                    "type": "number"
+                  },
+                  "position": {
+                    "items": {
+                      "type": "number"
+                    },
+                    "maxItems": 3,
+                    "minItems": 3,
+                    "type": "array"
+                  },
+                  "slot": {
+                    "type": "string"
+                  },
+                  "startSec": {
+                    "type": "number"
+                  },
+                  "style": {
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              },
+              "name": {
+                "type": "string"
+              },
+              "op": {
+                "enum": [
+                  "add_actor",
+                  "update_actor",
+                  "remove_actor",
+                  "add_prop",
+                  "remove_prop"
+                ],
+                "type": "string"
+              },
+              "pose": {
+                "type": "string"
+              },
+              "position": {
+                "items": {
+                  "type": "number"
+                },
+                "maxItems": 3,
+                "minItems": 3,
+                "type": "array"
+              },
+              "preset": {
+                "type": "string"
+              },
+              "propId": {
+                "type": "string"
+              },
+              "rotationY": {
+                "type": "number"
+              },
+              "scale": {
+                "items": {
+                  "type": "number"
+                },
+                "maxItems": 3,
+                "minItems": 3,
+                "type": "array"
+              },
+              "shape": {
+                "enum": [
+                  "box",
+                  "cylinder",
+                  "sphere",
+                  "cone",
+                  "plane"
+                ],
+                "type": "string"
+              },
+              "slot": {
+                "description": "语义站位槽：center、left、right、foreground/front_center、left_foreground/front_left、right_foreground/front_right、background/back_center、left_background/back_left、right_background/back_right、over_shoulder_left、over_shoulder_right、left_of:\u003cid\u003e、right_of:\u003cid\u003e、beside:\u003cid\u003e、behind:\u003cid\u003e、in_front_of:\u003cid\u003e、opposite:\u003cid\u003e",
+                "type": "string"
+              }
+            },
+            "required": [
+              "op"
+            ],
+            "type": "object"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "canvasId": {
+          "type": "string"
+        },
+        "expectedRevision": {
+          "type": "integer"
+        },
+        "nodeId": {
+          "description": "目标 3D 导演片场节点 ID",
+          "type": "string"
+        },
+        "operationId": {
+          "description": "调用方生成的稳定幂等键；重试同一操作必须复用同一个值，服务端据此回读原结果",
+          "type": "string"
+        }
+      },
+      "required": [
+        "canvasId",
+        "nodeId",
+        "actions",
+        "expectedRevision",
+        "operationId"
+      ],
+      "type": "object"
+    },
+    "assistantModes": [
+      "full-access",
+      "canvas"
+    ],
+    "replay": "safe"
+  },
+  {
+    "id": "director.export.pack",
+    "category": "canvas",
+    "summary": "从 3D 导演片场导出首帧与 24fps 白模运镜参考，并自动在画布创建「精修高清首帧」与「电影成片」草稿连线（不自动发起付费生成）",
+    "readOnly": false,
+    "scope": "canvas",
+    "params": {
+      "properties": {
+        "canvasId": {
+          "type": "string"
+        },
+        "expectedRevision": {
+          "type": "integer"
+        },
+        "nodeId": {
+          "type": "string"
+        },
+        "operationId": {
+          "description": "调用方生成的稳定幂等键；重试同一操作必须复用同一个值，服务端据此回读原结果",
+          "type": "string"
+        },
+        "sequence": {
+          "type": "boolean"
+        },
+        "shotId": {
+          "description": "镜头 ID，传 all 或配合 sequence=true 可导出多镜头连贯长片",
+          "type": "string"
+        }
+      },
+      "required": [
+        "canvasId",
+        "nodeId",
+        "expectedRevision",
+        "operationId"
+      ],
+      "type": "object"
+    },
+    "assistantModes": [
+      "full-access",
+      "canvas"
+    ],
+    "replay": "safe"
+  },
+  {
+    "id": "director.prop.generate_3d",
+    "category": "canvas",
+    "summary": "调用云端混元 3D（默认 hy-3d-3.6-flash ¥1.20–¥3.60/次，可选 hy-3d-3.6 ¥3.00–¥7.80/次）生成高精度 3D GLB 道具并挂载到导演片场",
+    "readOnly": false,
+    "scope": "canvas",
+    "params": {
+      "properties": {
+        "canvasId": {
+          "type": "string"
+        },
+        "enablePbr": {
+          "description": "是否开启 PBR 材质（默认 false）",
+          "type": "boolean"
+        },
+        "expectedRevision": {
+          "type": "integer"
+        },
+        "imageResourceId": {
+          "description": "可选；直接指定参考图片资源 ID",
+          "type": "string"
+        },
+        "model": {
+          "description": "混元 3D 模型，默认 hy-3d-3.6-flash",
+          "enum": [
+            "hy-3d-3.6-flash",
+            "hy-3d-3.6"
+          ],
+          "type": "string"
+        },
+        "nodeId": {
+          "type": "string"
+        },
+        "operationId": {
+          "description": "调用方生成的稳定幂等键；重试同一操作必须复用同一个值，服务端据此回读原结果",
+          "type": "string"
+        },
+        "position": {
+          "description": "道具落地坐标 [x, y, z]，y 默认贴地",
+          "items": {
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        },
+        "prompt": {
+          "description": "道具文字描述（与 sourceImageNodeId / imageResourceId 至少提供一项）",
+          "type": "string"
+        },
+        "propName": {
+          "description": "道具显示名称",
+          "type": "string"
+        },
+        "rotationY": {
+          "description": "绕 Y 轴旋转角度（度）",
+          "type": "number"
+        },
+        "scale": {
+          "description": "缩放比例 [sx, sy, sz]",
+          "items": {
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        },
+        "sourceImageNodeId": {
+          "description": "可选；引用画布上的图片节点作为参考图",
+          "type": "string"
+        }
+      },
+      "required": [
+        "canvasId",
+        "nodeId",
+        "expectedRevision",
+        "operationId"
+      ],
+      "type": "object"
+    },
+    "assistantModes": [
+      "full-access",
+      "canvas"
+    ],
+    "replay": "unsafe",
+    "submitsGeneration": true
+  },
+  {
+    "id": "director.stage.create",
+    "category": "canvas",
+    "summary": "创建或重置 3D 导演片场节点（支持 7 套内置片场模板，或传参考图用云端 DA3 / 本地免费深度重建 3D 空间）",
+    "readOnly": false,
+    "scope": "canvas",
+    "params": {
+      "properties": {
+        "actorStyle": {
+          "description": "角色白模形态：capsule（默认，中性浅灰头球+分色胶囊，运镜/追逐/群戏/常规预演推荐，不干扰真人肢体力学）或 mannequin（分色高幅人形，需固定手脚肢体轮廓时可选）",
+          "enum": [
+            "capsule",
+            "mannequin"
+          ],
+          "type": "string"
+        },
+        "aspectRatio": {
+          "description": "画幅比例，如 16:9 或 9:16",
+          "type": "string"
+        },
+        "canvasId": {
+          "description": "目标画布 ID",
+          "type": "string"
+        },
+        "engine": {
+          "description": "3D 重建引擎：cloud（默认 BeefTV 云端 DA3）或 local（本机免费深度网格）",
+          "enum": [
+            "cloud",
+            "local"
+          ],
+          "type": "string"
+        },
+        "expectedRevision": {
+          "description": "当前画布 revision",
+          "type": "integer"
+        },
+        "imageResourceId": {
+          "description": "可选；直接指定参考图片资源 ID 重建 3D 空间",
+          "type": "string"
+        },
+        "lightingMood": {
+          "description": "灯光氛围描述",
+          "type": "string"
+        },
+        "nodeId": {
+          "description": "可选；传入已有 director 节点 ID 则原地更新/重建，省略则新建节点",
+          "type": "string"
+        },
+        "operationId": {
+          "description": "调用方生成的稳定幂等键；重试同一操作必须复用同一个值，服务端据此回读原结果",
+          "type": "string"
+        },
+        "sourceImageNodeId": {
+          "description": "可选；引用画布上的图片节点作为实景参考并自动重建 3D 空间",
+          "type": "string"
+        },
+        "templateId": {
+          "description": "内置 3D 片场模板",
+          "enum": [
+            "empty_studio",
+            "living_room",
+            "street_alley",
+            "city_crosswalk",
+            "cafe_interior",
+            "corridor",
+            "rooftop_plaza"
+          ],
+          "type": "string"
+        },
+        "title": {
+          "description": "片场名称（默认：3D 导演片场）",
+          "type": "string"
+        }
+      },
+      "required": [
+        "canvasId",
+        "expectedRevision",
+        "operationId"
+      ],
+      "type": "object"
+    },
+    "assistantModes": [
+      "full-access",
+      "canvas"
+    ],
+    "replay": "safe"
+  },
+  {
+    "id": "director.stage.inspect",
+    "category": "canvas",
+    "summary": "检视 3D 导演片场当前构图与穿模风险，返回 4 宫格视口接触图（无界面时回退俯视 SVG 走位图）与机位自检",
+    "readOnly": true,
+    "scope": "canvas",
+    "params": {
+      "type": "object",
+      "properties": {
+        "canvasId": {
+          "type": "string"
+        },
+        "nodeId": {
+          "type": "string"
+        },
+        "shotId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "canvasId",
+        "nodeId"
+      ]
+    },
+    "assistantModes": [
+      "full-access",
+      "read-only",
+      "canvas"
+    ],
+    "replay": "safe"
   },
   {
     "id": "file.export",
@@ -4170,6 +5041,24 @@
     "replay": "safe"
   },
   {
+    "id": "media.quota",
+    "category": "media",
+    "summary": "查询当前空间本月云端媒体处理赠送分钟数额度、已用时长与超额费率",
+    "readOnly": true,
+    "scope": "workspace_read",
+    "params": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {}
+    },
+    "assistantModes": [
+      "full-access",
+      "read-only",
+      "canvas"
+    ],
+    "replay": "safe"
+  },
+  {
     "id": "media.review",
     "category": "media",
     "summary": "独立多模态审片（可能收费，≤15秒；video 模式优先合看画面与内嵌音轨，若模型未读到音轨或需专门听台词/音效/配乐可对同区间补调 mode=audio）",
@@ -4230,7 +5119,7 @@
   {
     "id": "media.transcribe",
     "category": "media",
-    "summary": "音视频转写字幕与SRT（省略model本地免费，指定model云端付费）",
+    "summary": "音视频转写字幕与SRT（桌面端省略model走本地免费whisper，网页版省略model走云端ASR额度，指定model走云端模型）",
     "readOnly": true,
     "scope": "canvas",
     "params": {
@@ -4405,6 +5294,32 @@
     "replay": "safe"
   },
   {
+    "id": "plugin.protocol.inspect",
+    "category": "workspace",
+    "summary": "查看已安装的官方或自定义协议插件完整声明式 manifest（含 create/poll/response 写法），作编写或修复协议的参考",
+    "readOnly": true,
+    "scope": "workspace_read",
+    "params": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "插件 ID 或协议 provider ID（例如 kling-image、volcengine-jimeng-image 或 custom-...）"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "additionalProperties": false
+    },
+    "assistantModes": [
+      "full-access",
+      "read-only",
+      "canvas"
+    ],
+    "replay": "safe"
+  },
+  {
     "id": "plugin.protocol.install",
     "category": "workspace",
     "summary": "将已校验的自定义声明式协议插件打包安装到工作区并立即热加载生效（要求 ID 以 custom- 开头，升级保留；内置助手需用户确认）",
@@ -4445,7 +5360,7 @@
   {
     "id": "plugin.protocol.try",
     "category": "workspace",
-    "summary": "离线试跑声明式协议插件，预览最终构造出的 HTTP Method/URL/Headers/Body/Auth，核对是否与第三方 API 文档一致",
+    "summary": "离线试跑声明式协议插件：预览 create 与 poll 请求构造，并可传入 sampleCreateResponse / samplePollResponse 验证状态与媒体结果解析",
     "readOnly": true,
     "scope": "workspace_read",
     "params": {
@@ -4470,9 +5385,39 @@
           "type": "string",
           "description": "可选覆盖 baseUrl"
         },
+        "taskId": {
+          "type": "string",
+          "description": "异步协议试跑 poll 时的模拟任务 ID（默认 task-demo-123）"
+        },
+        "aspectRatio": {
+          "type": "string",
+          "description": "可选测试画面比例（如 16:9、1:1）"
+        },
+        "resolution": {
+          "type": "string",
+          "description": "可选测试分辨率（如 1K、2K、720p）"
+        },
+        "quality": {
+          "type": "string",
+          "description": "可选测试画质档位"
+        },
+        "duration": {
+          "type": "integer",
+          "description": "可选测试视频时长（秒）"
+        },
+        "imageCount": {
+          "type": "integer",
+          "description": "可选测试出图张数"
+        },
         "options": {
           "type": "object",
           "description": "可选 providerOptions 参数对象"
+        },
+        "sampleCreateResponse": {
+          "description": "可选：第三方文档中的 create 响应 JSON 样例，用于离线验证 taskId/status/媒体解析"
+        },
+        "samplePollResponse": {
+          "description": "可选：第三方文档中的 poll 完成态（或失败态）响应 JSON 样例，用于离线验证 status 与图片/视频/音频提取"
         }
       },
       "required": [
@@ -5650,9 +6595,378 @@
     "noTurnCanvas": true
   },
   {
+    "id": "workspace.cloud_sync.list",
+    "category": "workspace",
+    "summary": "列出个人空间或指定团队空间中的全部本地与云端画布同步状态（已同步、有本地改动、仅云端、未上传、已在其他空间同步）与所属项目分组",
+    "readOnly": true,
+    "scope": "workspace_read",
+    "params": {
+      "type": "object",
+      "properties": {
+        "teamId": {
+          "type": "string",
+          "description": "可选目标空间 ID；留空跟随当前生效空间，传 personal 强制查个人空间，传团队 ID 查指定团队空间"
+        }
+      },
+      "additionalProperties": false
+    },
+    "assistantModes": [
+      "full-access",
+      "read-only",
+      "canvas"
+    ],
+    "replay": "safe",
+    "noTurnCanvas": true
+  },
+  {
+    "id": "workspace.cloud_sync.preferences",
+    "category": "workspace",
+    "summary": "同步个人安全偏好与助手指令（外观、画布交互偏好、AGENTS.md 与快捷指令，不含密钥和代理）；action=push 上传，action=pull 从云端拉回本机（pull 需用户确认）",
+    "readOnly": false,
+    "scope": "workspace_read",
+    "params": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "description": "push 上传本机偏好到云端；pull 从云端拉取覆盖本机偏好与 AGENTS.md（需用户确认）",
+          "enum": [
+            "push",
+            "pull"
+          ],
+          "type": "string"
+        },
+        "force": {
+          "description": "action=push 时是否覆盖云端较新偏好（默认 true）",
+          "type": "boolean"
+        },
+        "operationId": {
+          "description": "调用方生成的稳定幂等键；重试同一操作必须复用同一个值，服务端据此回读原结果",
+          "type": "string"
+        }
+      },
+      "required": [
+        "action",
+        "operationId"
+      ],
+      "type": "object"
+    },
+    "assistantModes": [
+      "full-access",
+      "canvas"
+    ],
+    "replay": "safe",
+    "noTurnCanvas": true
+  },
+  {
+    "id": "workspace.cloud_sync.pull",
+    "category": "workspace",
+    "summary": "从个人空间或指定团队空间拉取云端画布及引用素材到本地（默认安全合并，不丢未上传改动；forceOverwrite=true 强制覆盖本地时内置助手需先经用户确认）",
+    "readOnly": false,
+    "scope": "workspace_read",
+    "params": {
+      "additionalProperties": false,
+      "properties": {
+        "canvasId": {
+          "description": "要拉取的画布 ID；在画布对话中省略时默认拉取当前画布",
+          "type": "string"
+        },
+        "forceOverwrite": {
+          "description": "是否放弃本地未上传差异直接覆盖为云端最新版（默认 false；设为 true 需用户确认）",
+          "type": "boolean"
+        },
+        "operationId": {
+          "description": "调用方生成的稳定幂等键；重试同一操作必须复用同一个值，服务端据此回读原结果",
+          "type": "string"
+        },
+        "teamId": {
+          "description": "可选目标空间 ID；留空跟随当前生效空间，传 personal 强制从个人空间拉取",
+          "type": "string"
+        }
+      },
+      "required": [
+        "operationId"
+      ],
+      "type": "object"
+    },
+    "assistantModes": [
+      "full-access",
+      "canvas"
+    ],
+    "replay": "safe",
+    "noTurnCanvas": true
+  },
+  {
+    "id": "workspace.cloud_sync.purge_trash",
+    "category": "workspace",
+    "summary": "立即清空个人空间或团队空间的云端回收站释放存储空间（团队空间仅所有者与管理员可操作；内置助手调用需用户确认）",
+    "readOnly": false,
+    "scope": "workspace_read",
+    "params": {
+      "additionalProperties": false,
+      "properties": {
+        "operationId": {
+          "description": "调用方生成的稳定幂等键；重试同一操作必须复用同一个值，服务端据此回读原结果",
+          "type": "string"
+        },
+        "teamId": {
+          "description": "可选目标空间 ID；留空跟随当前生效空间，传 personal 强制清空个人空间回收站",
+          "type": "string"
+        }
+      },
+      "required": [
+        "operationId"
+      ],
+      "type": "object"
+    },
+    "assistantModes": [
+      "full-access",
+      "canvas"
+    ],
+    "replay": "unsafe",
+    "noTurnCanvas": true
+  },
+  {
+    "id": "workspace.cloud_sync.push",
+    "category": "workspace",
+    "summary": "将当前画布或指定画布（含引用原图/视频/音频、时间线与脱敏助手会话）上传到个人空间或指定团队空间；传 teamId 上传到团队空间时内置助手会先经用户确认",
+    "readOnly": false,
+    "scope": "workspace_read",
+    "params": {
+      "additionalProperties": false,
+      "properties": {
+        "autoResolve": {
+          "description": "云端有更新时是否自动按节点合并并保留折叠冲突副本（默认 true）",
+          "type": "boolean"
+        },
+        "canvasId": {
+          "description": "要上传的画布 ID；在画布对话中省略时默认上传当前画布",
+          "type": "string"
+        },
+        "operationId": {
+          "description": "调用方生成的稳定幂等键；重试同一操作必须复用同一个值，服务端据此回读原结果",
+          "type": "string"
+        },
+        "summary": {
+          "description": "可选本次云端版本说明（如：完成第 1 集初剪）",
+          "type": "string"
+        },
+        "teamId": {
+          "description": "可选目标空间 ID；留空跟随当前生效空间，传 personal 强制上传个人空间，传团队 ID 上传对应团队空间（上传到团队空间时内置助手需用户确认）",
+          "type": "string"
+        }
+      },
+      "required": [
+        "operationId"
+      ],
+      "type": "object"
+    },
+    "assistantModes": [
+      "full-access",
+      "canvas"
+    ],
+    "replay": "safe",
+    "noTurnCanvas": true
+  },
+  {
+    "id": "workspace.cloud_sync.remove",
+    "category": "workspace",
+    "summary": "将画布从云端移除进入 1 天回收站（绝不删除本机画布和素材；内置助手调用需用户确认）",
+    "readOnly": false,
+    "scope": "workspace_read",
+    "params": {
+      "additionalProperties": false,
+      "properties": {
+        "canvasId": {
+          "description": "要移出云端的画布 ID；在画布对话中省略时默认当前画布",
+          "type": "string"
+        },
+        "operationId": {
+          "description": "调用方生成的稳定幂等键；重试同一操作必须复用同一个值，服务端据此回读原结果",
+          "type": "string"
+        },
+        "teamId": {
+          "description": "可选目标空间 ID；留空跟随当前生效空间，传 personal 强制操作个人空间",
+          "type": "string"
+        }
+      },
+      "required": [
+        "operationId"
+      ],
+      "type": "object"
+    },
+    "assistantModes": [
+      "full-access",
+      "canvas"
+    ],
+    "replay": "unsafe",
+    "noTurnCanvas": true
+  },
+  {
+    "id": "workspace.cloud_sync.restore",
+    "category": "workspace",
+    "summary": "将画布安全恢复到指定的云端历史版本（先自动备份当前本机画布并发布为新的云端版本号，不删旧历史；内置助手调用需用户确认）",
+    "readOnly": false,
+    "scope": "workspace_read",
+    "params": {
+      "additionalProperties": false,
+      "properties": {
+        "canvasId": {
+          "description": "目标画布 ID；在画布对话中省略时默认恢复当前画布",
+          "type": "string"
+        },
+        "operationId": {
+          "description": "调用方生成的稳定幂等键；重试同一操作必须复用同一个值，服务端据此回读原结果",
+          "type": "string"
+        },
+        "revision": {
+          "description": "要恢复的目标云端版本号（正整数，如 2）",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "teamId": {
+          "description": "可选目标空间 ID；留空跟随当前生效空间，传 personal 强制操作个人空间",
+          "type": "string"
+        }
+      },
+      "required": [
+        "revision",
+        "operationId"
+      ],
+      "type": "object"
+    },
+    "assistantModes": [
+      "full-access",
+      "canvas"
+    ],
+    "replay": "unsafe",
+    "noTurnCanvas": true
+  },
+  {
+    "id": "workspace.cloud_sync.revisions",
+    "category": "workspace",
+    "summary": "查看指定画布的云端历史版本列表（版本号、操作人、设备名、摘要与上传时间）",
+    "readOnly": true,
+    "scope": "workspace_read",
+    "params": {
+      "type": "object",
+      "properties": {
+        "canvasId": {
+          "type": "string",
+          "description": "目标画布 ID；在画布对话中省略时默认查当前画布"
+        },
+        "teamId": {
+          "type": "string",
+          "description": "可选目标空间 ID；留空跟随当前生效空间，传 personal 强制查个人空间"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "description": "返回条数上限（默认 20，最多 100）"
+        }
+      },
+      "additionalProperties": false
+    },
+    "assistantModes": [
+      "full-access",
+      "read-only",
+      "canvas"
+    ],
+    "replay": "safe",
+    "noTurnCanvas": true
+  },
+  {
+    "id": "workspace.cloud_sync.set_space",
+    "category": "workspace",
+    "summary": "切换当前工作空间与官方算力扣费池（个人空间或已加入的 Studio 团队空间）；切换后云同步默认空间与官方生成/助手/搜索扣费池联动变更，内置助手调用需用户确认",
+    "readOnly": false,
+    "scope": "workspace_read",
+    "params": {
+      "additionalProperties": false,
+      "properties": {
+        "operationId": {
+          "description": "调用方生成的稳定幂等键；重试同一操作必须复用同一个值，服务端据此回读原结果",
+          "type": "string"
+        },
+        "teamId": {
+          "description": "目标团队空间 ID（如 team_xxx）；留空表示切回个人空间（消耗个人余额）",
+          "type": "string"
+        }
+      },
+      "required": [
+        "operationId"
+      ],
+      "type": "object"
+    },
+    "assistantModes": [
+      "full-access",
+      "canvas"
+    ],
+    "replay": "safe",
+    "noTurnCanvas": true
+  },
+  {
+    "id": "workspace.cloud_sync.status",
+    "category": "workspace",
+    "summary": "查询画布云同步状态、账号连接、个人/团队空间列表、云存储与月下载流量配额、回收站数量及个人偏好同步状态",
+    "readOnly": true,
+    "scope": "workspace_read",
+    "params": {
+      "type": "object",
+      "properties": {
+        "teamId": {
+          "type": "string",
+          "description": "可选团队空间 ID；留空表示查询个人云空间"
+        }
+      },
+      "additionalProperties": false
+    },
+    "assistantModes": [
+      "full-access",
+      "read-only",
+      "canvas"
+    ],
+    "replay": "safe",
+    "noTurnCanvas": true
+  },
+  {
+    "id": "workspace.diagnose",
+    "category": "workspace",
+    "summary": "只读排查本地运行环境与最近任务报错（检查数据目录写入、磁盘空间、FFmpeg/ffprobe、代理配置，并基于最近诊断证据定位失败任务根因与给出修复建议）",
+    "readOnly": true,
+    "scope": "workspace_read",
+    "params": {
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "type": "string",
+          "description": "可选画布或项目 ID；不传则排查整个工作区最近记录"
+        },
+        "taskId": {
+          "type": "string",
+          "description": "可选任务 ID；传入时重点分析该任务及其关联证据"
+        },
+        "hours": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 168,
+          "description": "排查最近多少小时的诊断记录，默认 24 小时，最长 168 小时（7 天）"
+        }
+      },
+      "additionalProperties": false
+    },
+    "assistantModes": [
+      "full-access",
+      "read-only",
+      "canvas"
+    ],
+    "replay": "safe",
+    "noTurnCanvas": true
+  },
+  {
     "id": "workspace.settings.get",
     "category": "workspace",
-    "summary": "读取当前工作区全部可用设置（自动下载与目录、视频默认声音、外观主题、完成提示音开关/样式/音量、同时生成任务数、画布交互偏好、本地 Whisper 字幕服务、默认模型、单画布容量上限、网络代理与联网搜索摘要，不含任何密钥）",
+    "summary": "读取当前工作区全部可用设置（自动下载与目录、自动下载客户端更新、关闭主窗口行为、视频默认声音、外观主题、完成提示音开关/样式/音量、同时生成任务数、云同步并发数、画布交互偏好、本地 Whisper 字幕服务、默认模型、单画布容量上限、网络代理与联网搜索摘要，不含任何密钥）",
     "readOnly": true,
     "scope": "workspace_read",
     "params": {
@@ -5671,7 +6985,7 @@
   {
     "id": "workspace.settings.update",
     "category": "workspace",
-    "summary": "修改当前工作区设置：支持开启/关闭自动下载、设置视频默认声音、切换外观主题、完成提示音开关/样式/音量、同时生成任务数、画布偏好、本地 Whisper 字幕服务、单画布容量上限、默认模型；内置助手修改自定义自动下载目录、网络代理模式或非空本地 Whisper 地址时需用户确认",
+    "summary": "修改当前工作区设置：支持开启/关闭自动下载、桌面端后台自动下载更新、设置关闭主窗口行为（最小化到后台/托盘或直接退出）、设置视频默认声音、切换外观主题、完成提示音开关/样式/音量、同时生成任务数、云同步并发数、画布偏好、本地 Whisper 字幕服务、单画布容量上限、默认模型；内置助手修改自定义自动下载目录、网络代理模式或非空本地 Whisper 地址时需用户确认",
     "readOnly": false,
     "scope": "workspace_read",
     "params": {
@@ -5683,6 +6997,10 @@
         },
         "autoDownloadEnabled": {
           "description": "生成完成后自动按项目保存图片、视频和音频到本地",
+          "type": "boolean"
+        },
+        "autoDownloadUpdates": {
+          "description": "桌面端发现新版本时在后台静默下载更新包并在就绪后提示重启更新（默认 true）",
           "type": "boolean"
         },
         "canvasAgentFollow": {
@@ -5724,6 +7042,20 @@
             "pan"
           ],
           "type": "string"
+        },
+        "closeWindowBehavior": {
+          "description": "桌面端点击主窗口关闭按钮时的行为：tray 最小化到托盘/保留后台运行（默认）、quit 直接退出应用",
+          "enum": [
+            "tray",
+            "quit"
+          ],
+          "type": "string"
+        },
+        "cloudSyncConcurrency": {
+          "description": "云同步素材上传与下载的同时传输文件数（1-12，默认 6；修改后立即生效，无需重启）",
+          "maximum": 12,
+          "minimum": 1,
+          "type": "integer"
         },
         "defaultModels": {
           "additionalProperties": false,
@@ -5820,6 +7152,66 @@
     },
     "assistantModes": [
       "full-access",
+      "canvas"
+    ],
+    "replay": "safe",
+    "noTurnCanvas": true
+  },
+  {
+    "id": "workspace.storage.cleanup",
+    "category": "workspace",
+    "summary": "按指定分类清理本机工作区可释放文件（仅清理未引用的媒体、旧导出压缩包、可重建缓存或临时残留，绝不删除正在使用的项目、画布、素材或对话；内置助手调用需经用户确认）",
+    "readOnly": false,
+    "scope": "workspace_read",
+    "params": {
+      "additionalProperties": false,
+      "properties": {
+        "categories": {
+          "description": "要清理的分类列表（至少选一项）：unused_resources（未引用的媒体文件）、stale_exports（旧的工程与时间线压缩包）、regenerable_caches（缩略图与视频播放缓存）、temp_files（临时与残留文件）",
+          "items": {
+            "enum": [
+              "unused_resources",
+              "stale_exports",
+              "regenerable_caches",
+              "temp_files"
+            ],
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "operationId": {
+          "description": "调用方生成的稳定幂等键；重试同一操作必须复用同一个值，服务端据此回读原结果",
+          "type": "string"
+        }
+      },
+      "required": [
+        "categories",
+        "operationId"
+      ],
+      "type": "object"
+    },
+    "assistantModes": [
+      "full-access",
+      "canvas"
+    ],
+    "replay": "unsafe",
+    "noTurnCanvas": true
+  },
+  {
+    "id": "workspace.storage.inspect",
+    "category": "workspace",
+    "summary": "只读扫描本机工作区存储占用与可清理空间（按未引用的媒体文件、旧的工程与时间线压缩包、缩略图与视频播放缓存、临时与残留文件四类统计件数与体积）",
+    "readOnly": true,
+    "scope": "workspace_read",
+    "params": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "assistantModes": [
+      "full-access",
+      "read-only",
       "canvas"
     ],
     "replay": "safe",

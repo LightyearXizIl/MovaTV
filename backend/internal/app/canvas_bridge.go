@@ -6,6 +6,7 @@ import (
 
 	"gorm.io/gorm"
 
+	"infinite-canvas/backend/internal/asset"
 	"infinite-canvas/backend/internal/canvas"
 	"infinite-canvas/backend/internal/model"
 	"infinite-canvas/backend/internal/operations"
@@ -44,7 +45,9 @@ func newCanvasHostWithRepo(service *Service, repo *repository.Repository) canvas
 			p, err := service.runtimePolicyWithRepo(r)
 			return p.Resource, err
 		},
-		DeleteUserAssetWithResource: service.deleteUserAssetWithResources, RecordActivity: service.recordActivity,
+		DeleteUserAssetWithResource: func(ctx context.Context, u, aid string, status ...string) error {
+			return service.resourceDomain().WithContext(ctx).DeleteUserAssetWithResources(u, aid, status...)
+		}, RecordActivity: service.recordActivity,
 	})
 }
 
@@ -60,7 +63,11 @@ func (s *Service) canvasDomain() *canvas.Service {
 }
 func (s *Service) canvasDomainWithTx(tx *gorm.DB) *canvas.Service {
 	repo := s.repo.WithTx(tx)
-	return canvas.New(repo, newCanvasHostWithRepo(s, repo))
+	base := s.canvas
+	if base == nil {
+		return canvas.New(repo, newCanvasHostWithRepo(s, repo)).WithGormTxContext(tx)
+	}
+	return base.WithRepository(repo).WithHost(newCanvasHostWithRepo(s, repo)).WithGormTxContext(tx)
 }
 func (s *Service) UserAssets(u string) ([]json.RawMessage, error) {
 	return s.canvasDomain().UserAssets(u)
@@ -122,25 +129,19 @@ func (s *Service) UserCanvasProject(u, id string) (json.RawMessage, error) {
 func validateSyncedPayload(raw json.RawMessage, label string) error {
 	return canvas.ValidateSyncedPayload(raw, label)
 }
-func containsInlineMediaDataURL(value interface{}) bool {
-	return canvas.ContainsInlineMediaDataURL(value)
-}
-func assetFromJSON(userID string, raw json.RawMessage) (model.Asset, error) {
-	return canvas.AssetFromJSON(userID, raw)
-}
+func containsInlineMediaDataURL(value interface{}) bool { return canvas.ContainsInlineMediaDataURL(value) }
+func assetFromJSON(userID string, raw json.RawMessage) (model.Asset, error) { return canvas.AssetFromJSON(userID, raw) }
 
 func (s *Service) BindDomain(tx *gorm.DB) operations.Domain {
 	if tx == nil {
 		return &operationSession{canvas: s.canvasDomain(), service: s, repo: s.repo}
 	}
-	return &operationSession{canvas: s.canvasDomainWithTx(tx), service: s, repo: s.repo.WithTx(tx), tx: tx}
+	r := s.repo.WithTx(tx)
+	return &operationSession{canvas: s.canvasDomainWithTx(tx), service: s, repo: r, tx: tx}
 }
 
 type operationSession struct {
-	canvas  *canvas.Service
-	service *Service
-	repo    *repository.Repository
-	tx      *gorm.DB
+	canvas *canvas.Service; service *Service; repo *repository.Repository; tx *gorm.DB
 }
 
 func (s *operationSession) UserCanvasProject(u, id string) (json.RawMessage, error) {
@@ -160,9 +161,18 @@ func (s *operationSession) UserAssetsPage(u string, p, sz int, f canvas.UserAsse
 }
 func (s *operationSession) UserAsset(u, id string) (json.RawMessage, error) { return s.canvas.UserAsset(u, id) }
 func (s *operationSession) UpsertUserAsset(u string, raw json.RawMessage) (canvas.UserDataSummary, error) { return s.canvas.UpsertUserAsset(u, raw) }
+func (s *operationSession) AssetFolders(u string) ([]model.AssetFolder, error) { return s.canvas.Library().AssetFolders(u) }
+func (s *operationSession) CreateAssetFolder(u string, req asset.CreateAssetFolderRequest) (model.AssetFolder, error) { return s.canvas.Library().CreateAssetFolder(u, req) }
+func (s *operationSession) MoveUserAssetsToFolder(u string, req asset.MoveUserAssetsRequest) error { return s.canvas.Library().MoveUserAssetsToFolder(u, req) }
 func (s *operationSession) Task(u, id string) (*model.Task, error) { return s.service.Task(u, id) }
+func (s *operationSession) ctx() context.Context {
+	if s != nil && s.tx != nil && s.tx.Statement != nil && s.tx.Statement.Context != nil {
+		return s.tx.Statement.Context
+	}
+	return context.Background()
+}
 func (s *operationSession) ResolveAssistantGenerationModel(kind, selectedModel string) (operations.AssistantGenerationModel, error) {
-	display, modelKey, revision, kindMismatch, err := s.service.ResolveAssistantGenerationModel(kind, selectedModel)
+	display, modelKey, revision, kindMismatch, err := s.service.ResolveAssistantGenerationModelContext(s.ctx(), "", kind, selectedModel)
 	return operations.AssistantGenerationModel{Display: display, ModelKey: modelKey, Revision: revision, KindMismatch: kindMismatch}, err
 }
 func (s *operationSession) CreateUserCanvasNodes(u, cid string, d []canvas.NodeDraft, rev int64) (canvas.UserDataSummary, []canvas.CreatedNode, error) {
@@ -199,7 +209,7 @@ func (s *operationSession) GenerationOutputs(taskID string) ([]localtask.Canonic
 	return operations.GenerationOutputs(s.repo, taskID)
 }
 func (s *operationSession) OwnedReadyResource(u, rid string) (*model.Resource, error) {
-	return operations.OwnedReadyResource(s.repo, u, rid)
+	return operations.OwnedReadyResourceWithCanvas(s.repo, s.canvas, u, rid)
 }
 func (s *operationSession) OwnedAsset(u, aid string) (*model.Asset, error) {
 	return operations.OwnedAsset(s.repo, u, aid)
@@ -215,7 +225,25 @@ func (s *operationSession) BindExistingCanvasNode(userID string, patch canvas.Ta
 		_, finishTrace := s.service.SupportTrace().Start(taskSupportContext(context.Background(), *task), "canvas.bind", fields)
 		defer func() { finishTrace(supportFailureReason(err)) }()
 	}
-	return s.canvas.BindTaskOutputToExistingNode(userID, patch)
+	result, err = s.canvas.BindTaskOutputToExistingNode(userID, patch)
+	if err != nil {
+		return result, err
+	}
+	if patch.OutputIndex == 0 && task != nil && task.ProjectID == patch.CanvasID && localtask.SeedreamOutputRoot(*task) != "" {
+		if outputs, loadErr := operations.GenerationOutputs(s.repo, task.ID); loadErr == nil && len(outputs) >= 2 {
+			expandedResult, expanded, prepErr := operations.PrepareVariableImageOutputNodes(s.repo, s.canvas, *task, outputs)
+			if prepErr != nil {
+				return canvas.TaskOutputBindResult{}, prepErr
+			}
+			if expanded {
+				result.Revision = expandedResult.Revision
+				if expandedResult.Node != nil {
+					result.Node = expandedResult.Node
+				}
+			}
+		}
+	}
+	return result, nil
 }
 func (s *operationSession) UserConversation(u, cid string) (taskbinding.ConversationView, error) {
 	return operations.UserConversation(s.repo, s.tx, u, cid)

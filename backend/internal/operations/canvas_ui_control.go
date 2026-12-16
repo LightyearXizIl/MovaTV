@@ -1,9 +1,11 @@
 package operations
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"math"
 	"strings"
 	"sync"
@@ -11,22 +13,55 @@ import (
 	"time"
 )
 
+var ErrDirectorViewportUnavailable = errors.New("当前没有打开该画布的桌面 3D 视口")
+
+type DirectorRenderRequest struct {
+	RequestID   string          `json:"requestId"`
+	CanvasID    string          `json:"canvasId"`
+	NodeID      string          `json:"nodeId"`
+	Kind        string          `json:"kind"` // "inspect_contact_sheet" | "export_pack"
+	ShotID      string          `json:"shotId"`
+	Sequence    bool            `json:"sequence,omitempty"`
+	Spec        json.RawMessage `json:"spec"`
+	SourceImage string          `json:"sourceImageUrl,omitempty"`
+	DepthMapURL string          `json:"depthMapUrl,omitempty"`
+	Resolution  string          `json:"resolution,omitempty"`
+	FPS         int             `json:"fps,omitempty"`
+	DurationSec float64         `json:"durationSec,omitempty"`
+}
+
+type DirectorRenderResult struct {
+	RequestID            string `json:"requestId"`
+	Error                string `json:"error,omitempty"`
+	InspectImageURL      string `json:"inspectImageUrl,omitempty"`
+	InspectResourceID    string `json:"inspectResourceId,omitempty"`
+	FirstFrameURL        string `json:"firstFrameUrl,omitempty"`
+	FirstFrameResourceID string `json:"firstFrameResourceId,omitempty"`
+	EndFrameURL          string `json:"endFrameUrl,omitempty"`
+	EndFrameResourceID   string `json:"endFrameResourceId,omitempty"`
+	ClayVideoURL         string `json:"clayVideoUrl,omitempty"`
+	ClayVideoResourceID  string `json:"clayVideoResourceId,omitempty"`
+	Width                int    `json:"width,omitempty"`
+	Height               int    `json:"height,omitempty"`
+}
+
 // CanvasUICommand 描述后端向正在打开该画布的前端界面推送的一条轻量界面控制指令（仅内存瞬态事件，不改画布文档）。
 type CanvasUICommand struct {
-	ID              string   `json:"id"`
-	CanvasID        string   `json:"canvasId"`
-	Action          string   `json:"action"`
-	NodeID          string   `json:"nodeId,omitempty"`
-	NodeIDs         []string `json:"nodeIds,omitempty"`
-	Scope           string   `json:"scope,omitempty"`
-	Scale           *float64 `json:"scale,omitempty"`
-	TimeMs          *int64   `json:"timeMs,omitempty"`
-	Play            *bool    `json:"play,omitempty"`
-	Panel           string   `json:"panel,omitempty"`
-	SettingsSection string   `json:"settingsSection,omitempty"`
-	OpenPromptPanel *bool    `json:"openPromptPanel,omitempty"`
-	OpenToolbar     *bool    `json:"openToolbar,omitempty"`
-	IssuedAt        string   `json:"issuedAt"`
+	ID              string                 `json:"id"`
+	CanvasID        string                 `json:"canvasId"`
+	Action          string                 `json:"action"`
+	NodeID          string                 `json:"nodeId,omitempty"`
+	NodeIDs         []string               `json:"nodeIds,omitempty"`
+	Scope           string                 `json:"scope,omitempty"`
+	Scale           *float64               `json:"scale,omitempty"`
+	TimeMs          *int64                 `json:"timeMs,omitempty"`
+	Play            *bool                  `json:"play,omitempty"`
+	Panel           string                 `json:"panel,omitempty"`
+	SettingsSection string                 `json:"settingsSection,omitempty"`
+	OpenPromptPanel *bool                  `json:"openPromptPanel,omitempty"`
+	OpenToolbar     *bool                  `json:"openToolbar,omitempty"`
+	DirectorRender  *DirectorRenderRequest `json:"directorRender,omitempty"`
+	IssuedAt        string                 `json:"issuedAt"`
 }
 
 // CanvasAgentActivity 描述内置助手或外部 Agent 在画布上刚执行的一步动作，
@@ -108,18 +143,28 @@ func (s *canvasStreamSub) publishRevision(revision int64) {
 	}
 }
 
+type pendingDirectorRender struct {
+	userID   string
+	canvasID string
+	ch       chan DirectorRenderResult
+}
+
 // CanvasUIBridge 维护按 (userID, canvasID) 隔离的内存 SSE 订阅表，将 canvas.ui.control 指令与
 // 画布版本变更实时送达桌面画布界面，并支持按窗口 clientID 替换旧流防止泄漏占满连接池。
 type CanvasUIBridge struct {
-	mu       sync.RWMutex
-	subs     map[canvasUIKey]map[*canvasStreamSub]struct{}
-	byClient map[canvasClientKey]*canvasStreamSub
+	mu             sync.RWMutex
+	subs           map[canvasUIKey]map[*canvasStreamSub]struct{}
+	byClient       map[canvasClientKey]*canvasStreamSub
+	pendingMu      sync.Mutex
+	pendingRenders map[string]pendingDirectorRender
+	renderTimeout  time.Duration
 }
 
 func NewCanvasUIBridge() *CanvasUIBridge {
 	return &CanvasUIBridge{
-		subs:     map[canvasUIKey]map[*canvasStreamSub]struct{}{},
-		byClient: map[canvasClientKey]*canvasStreamSub{},
+		subs:           map[canvasUIKey]map[*canvasStreamSub]struct{}{},
+		byClient:       map[canvasClientKey]*canvasStreamSub{},
+		pendingRenders: map[string]pendingDirectorRender{},
 	}
 }
 
@@ -232,6 +277,117 @@ func (b *CanvasUIBridge) Publish(userID, canvasID string, cmd CanvasUICommand) i
 	return len(targets)
 }
 
+// RequestDirectorRender pushes an offscreen 3D director render command to an active desktop viewport and awaits its result.
+func (b *CanvasUIBridge) RequestDirectorRender(ctx context.Context, userID, canvasID string, req DirectorRenderRequest) (DirectorRenderResult, error) {
+	if b == nil {
+		return DirectorRenderResult{}, ErrDirectorViewportUnavailable
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	trimmedUser := strings.TrimSpace(userID)
+	trimmedCanvas := strings.TrimSpace(canvasID)
+	if strings.TrimSpace(req.RequestID) == "" {
+		req.RequestID = newCanvasUICommandID()
+	}
+	if strings.TrimSpace(req.CanvasID) == "" {
+		req.CanvasID = trimmedCanvas
+	}
+
+	b.mu.RLock()
+	activeCount := len(b.subs[canvasUIKey{userID: trimmedUser, canvasID: trimmedCanvas}])
+	b.mu.RUnlock()
+	if activeCount == 0 {
+		return DirectorRenderResult{}, ErrDirectorViewportUnavailable
+	}
+
+	ch := make(chan DirectorRenderResult, 1)
+	b.pendingMu.Lock()
+	if b.pendingRenders == nil {
+		b.pendingRenders = map[string]pendingDirectorRender{}
+	}
+	b.pendingRenders[req.RequestID] = pendingDirectorRender{userID: trimmedUser, canvasID: trimmedCanvas, ch: ch}
+	b.pendingMu.Unlock()
+
+	defer func() {
+		b.pendingMu.Lock()
+		delete(b.pendingRenders, req.RequestID)
+		b.pendingMu.Unlock()
+	}()
+
+	delivered := b.Publish(trimmedUser, trimmedCanvas, CanvasUICommand{
+		ID:             newCanvasUICommandID(),
+		CanvasID:       trimmedCanvas,
+		Action:         "director_render",
+		NodeID:         req.NodeID,
+		DirectorRender: &req,
+		IssuedAt:       time.Now().UTC().Format(time.RFC3339),
+	})
+	if delivered == 0 {
+		return DirectorRenderResult{}, ErrDirectorViewportUnavailable
+	}
+
+	timeout := b.renderTimeout
+	if timeout <= 0 {
+		if req.Kind == "export_pack" {
+			timeout = 60 * time.Second
+		} else {
+			timeout = 30 * time.Second
+		}
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	select {
+	case res := <-ch:
+		if strings.TrimSpace(res.Error) != "" {
+			return res, errors.New(strings.TrimSpace(res.Error))
+		}
+		return res, nil
+	case <-ctx.Done():
+		return DirectorRenderResult{}, ctx.Err()
+	case <-timer.C:
+		return DirectorRenderResult{}, errors.New("3D 导演视口渲染超时，请确保画布窗口处于打开状态后重试")
+	}
+}
+
+// HasPendingDirectorRender checks whether a render callback matches an active pending render request.
+func (b *CanvasUIBridge) HasPendingDirectorRender(userID, canvasID, requestID string) bool {
+	if b == nil {
+		return false
+	}
+	b.pendingMu.Lock()
+	defer b.pendingMu.Unlock()
+	pending, ok := b.pendingRenders[strings.TrimSpace(requestID)]
+	if !ok {
+		return false
+	}
+	return pending.userID == strings.TrimSpace(userID) && pending.canvasID == strings.TrimSpace(canvasID)
+}
+
+// CompleteDirectorRender resolves a pending RequestDirectorRender call when ownership matches.
+func (b *CanvasUIBridge) CompleteDirectorRender(userID, canvasID, requestID string, res DirectorRenderResult) bool {
+	if b == nil {
+		return false
+	}
+	b.pendingMu.Lock()
+	pending, ok := b.pendingRenders[strings.TrimSpace(requestID)]
+	if ok && (pending.userID != strings.TrimSpace(userID) || pending.canvasID != strings.TrimSpace(canvasID)) {
+		ok = false
+	}
+	b.pendingMu.Unlock()
+	if !ok {
+		return false
+	}
+	res.RequestID = strings.TrimSpace(requestID)
+	select {
+	case pending.ch <- res:
+		return true
+	default:
+		return false
+	}
+}
+
 // PublishActivity 向当前打开该画布的桌面界面推送助手实时工作状态（绝不阻塞）。
 func (b *CanvasUIBridge) PublishActivity(userID, canvasID string, activity CanvasAgentActivity) int {
 	if b == nil {
@@ -336,6 +492,8 @@ func friendlyActivityWriteSummary(opName, rawSummary string) string {
 		return "分离视频音频"
 	case "canvas.video.add_label":
 		return "添加视频合规标识"
+	case "canvas.video.proof_reel":
+		return "生成制作过程证明视频"
 	case "canvas.video.split_shots":
 		return "自动拆解视频分镜"
 	case "canvas.image.split_grid":
@@ -491,6 +649,7 @@ var validCanvasUIPanels = map[string]bool{
 	"node_search":    true,
 	"assistant":      true,
 	"workflows":      true,
+	"cloud_sync":     true,
 }
 
 var nodeBoundCanvasUIPanels = map[string]bool{
@@ -545,8 +704,8 @@ func registerCanvasUIControlOp(r *Registry) {
 			`"scale":{"type":"number","minimum":0.15,"maximum":3,"description":"set_zoom 目标缩放比例（0.15–3.0）"},` +
 			`"timeMs":{"type":"integer","minimum":0,"description":"open_timeline / seek_timeline 目标时间点（毫秒）"},` +
 			`"play":{"type":"boolean","description":"open_timeline / seek_timeline 跳转后是否开始（true）或暂停（false）预览播放"},` +
-			`"panel":{"type":"string","enum":["preview","info","subtitle","subtitle_erase","frames","mask_edit","crop","annotation","angle","lighting","emotion","image_resize","text_editor","script_editor","director","drawing","history","style_picker","node_search","assistant","workflows","all"],"description":"open_panel / close_panel 目标面板（all 仅用于 close_panel）"},` +
-			`"settingsSection":{"type":"string","enum":["general","storage","channels","prompts","diagnostics","account","models","plugins"],"description":"open_settings 要打开的设置分区（默认 storage）"},` +
+			`"panel":{"type":"string","enum":["preview","info","subtitle","subtitle_erase","frames","mask_edit","crop","annotation","angle","lighting","emotion","image_resize","text_editor","script_editor","director","drawing","history","style_picker","node_search","assistant","workflows","cloud_sync","all"],"description":"open_panel / close_panel 目标面板（cloud_sync 打开画布云同步弹窗；all 仅用于 close_panel）"},` +
+			`"settingsSection":{"type":"string","enum":["general","storage","channels","prompts","diagnostics","account","models","mcp","plugins"],"description":"open_settings 要打开的设置分区（默认 storage）"},` +
 			`"openPromptPanel":{"type":"boolean","description":"focus_node 时是否打开节点提示词面板（默认按前端默认行为）"},` +
 			`"openToolbar":{"type":"boolean","description":"focus_node 时是否显示节点悬浮工具条"}` +
 			`},"required":["canvasId","action"]}`),
@@ -727,7 +886,7 @@ func opCanvasUIControl(ctx *Context, raw json.RawMessage) (any, error) {
 			section = "storage"
 		}
 		switch section {
-		case "general", "storage", "channels", "prompts", "diagnostics", "account", "models", "plugins":
+		case "general", "storage", "channels", "prompts", "diagnostics", "account", "models", "mcp", "plugins":
 		default:
 			return nil, InvalidArg("invalid_params", "不支持打开的设置分区: "+section)
 		}

@@ -147,6 +147,16 @@ func mediaTranscribeTargetDigest(canvasID, nodeID, assetID, resourceID, expected
 	})
 }
 
+func directorPropGenerate3DTargetDigest(canvasID, nodeID, modelName, prompt, srcNodeID, imgResID string) string {
+	return ComputeApprovalTargetDigest("director.prop.generate_3d", canvasID, nil, map[string]any{
+		"nodeId":            strings.TrimSpace(nodeID),
+		"model":             strings.TrimSpace(modelName),
+		"prompt":            strings.TrimSpace(prompt),
+		"sourceImageNodeId": strings.TrimSpace(srcNodeID),
+		"imageResourceId":   strings.TrimSpace(imgResID),
+	})
+}
+
 // EvaluatePaidToolPrecheckInTx evaluates a paid tool call before execution inside
 // ToolHooks.beforeTool. It never mutates mandate balances (actual atomic reservation
 // happens inside the operation transaction), and persists a pending ToolApprovalRecord
@@ -177,6 +187,7 @@ func EvaluatePaidToolPrecheckInTx(
 		OpName:        opName,
 		CallID:        callID,
 		Params:        req.Params,
+		ActiveTeamID:  req.ActiveTeamID,
 	}); handled {
 		return ecoRes, ecoErr
 	}
@@ -296,7 +307,10 @@ func EvaluatePaidToolPrecheckInTx(
 		}
 		modelName := strings.TrimSpace(args.Model)
 		if modelName == "" {
-			return ToolPrecheckResult{Decision: "allow", Reason: "local_whisper_free"}, nil
+			if !IsWebMode() {
+				return ToolPrecheckResult{Decision: "allow", Reason: "local_whisper_free"}, nil
+			}
+			modelName = "tencent-mps"
 		}
 		resolvedResourceID := strings.TrimSpace(args.ResourceID)
 		if domain != nil {
@@ -313,6 +327,40 @@ func EvaluatePaidToolPrecheckInTx(
 		unquotedCount = 1
 		targetDigest = mediaTranscribeTargetDigest(canvasID, args.NodeID, args.AssetID, resolvedResourceID, args.ExpectedVersion, modelName)
 		summary = "调用云端语音转写服务"
+
+	case "canvas.video.separate_audio", "canvas.video.add_label", "canvas.video.split_shots",
+		"canvas.timeline.render", "canvas.timeline.render_adhoc", "canvas.timeline.deliver":
+		if !IsWebMode() {
+			return ToolPrecheckResult{Decision: "allow", Reason: "desktop_local_free"}, nil
+		}
+		var args struct {
+			CanvasID string `json:"canvasId"`
+			NodeID   string `json:"nodeId"`
+			Text     string `json:"text"`
+		}
+		_ = json.Unmarshal(req.Params, &args)
+		if strings.TrimSpace(args.CanvasID) != "" {
+			canvasID = strings.TrimSpace(args.CanvasID)
+		}
+		targetKey := strings.TrimSpace(args.NodeID)
+		switch opName {
+		case "canvas.video.add_label":
+			lbl := strings.TrimSpace(args.Text)
+			if lbl == "" {
+				lbl = "AI生成"
+			}
+			targetKey = strings.TrimSpace(args.NodeID) + ":" + lbl
+		case "canvas.timeline.render":
+			targetKey = "timeline"
+		case "canvas.timeline.render_adhoc":
+			targetKey = "adhoc"
+		case "canvas.timeline.deliver":
+			targetKey = "deliver"
+		}
+		kinds = []string{model.MandateKindVideo}
+		unquotedCount = 1
+		targetDigest = webCloudMediaTargetDigest(opName, canvasID, targetKey)
+		summary = "调用网页版云端媒体处理服务"
 
 	case "canvas.media.upscale":
 		var args canvasMediaUpscaleArgs
@@ -371,6 +419,32 @@ func EvaluatePaidToolPrecheckInTx(
 		quotedCNY = req.PrefetchedQuote.QuotedCNY
 		unquotedCount = req.PrefetchedQuote.UnquotedCount
 		summary = req.PrefetchedQuote.Summary
+
+	case "director.prop.generate_3d":
+		var args struct {
+			CanvasID          string `json:"canvasId"`
+			NodeID            string `json:"nodeId"`
+			Model             string `json:"model"`
+			Prompt            string `json:"prompt"`
+			SourceImageNodeID string `json:"sourceImageNodeId"`
+			ImageResourceID   string `json:"imageResourceId"`
+		}
+		_ = json.Unmarshal(req.Params, &args)
+		if strings.TrimSpace(args.CanvasID) != "" {
+			canvasID = strings.TrimSpace(args.CanvasID)
+		}
+		modelName := strings.TrimSpace(args.Model)
+		if modelName == "" {
+			modelName = "hy-3d-3.6-flash"
+		}
+		kinds = []string{model.MandateKindImage}
+		unquotedCount = 1
+		priceRange := "¥1.20–¥3.60"
+		if strings.EqualFold(modelName, "hy-3d-3.6") {
+			priceRange = "¥3.00–¥7.80"
+		}
+		targetDigest = directorPropGenerate3DTargetDigest(canvasID, args.NodeID, modelName, args.Prompt, args.SourceImageNodeID, args.ImageResourceID)
+		summary = fmt.Sprintf("调用云端混元 3D（%s，约 %s/次）生成片场 3D 道具", modelName, priceRange)
 
 	case "business.call":
 		var args struct {

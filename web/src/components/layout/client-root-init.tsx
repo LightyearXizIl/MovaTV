@@ -16,6 +16,7 @@ import { runStartupEnvironmentCheck } from "@/services/diagnostics/environment-s
 import { getDesktopAppBinding, getDesktopBootSnapshot, subscribeDesktopBootSnapshot } from "@/services/desktop-runtime";
 import { subscribeWorkspaceSettingsEvents } from "@/services/api/workspace-settings";
 import { useWorkspaceSettingsStore } from "@/stores/use-workspace-settings-store";
+import { isWebWorkspaceMode } from "@/services/workspace-mode";
 import { appHref } from "@/lib/app-routing";
 
 export function ClientRootInit({ children }: { children: ReactNode }) {
@@ -69,12 +70,13 @@ export function ClientRootInit({ children }: { children: ReactNode }) {
 
     useEffect(() => {
         if (!userId) return;
+        const webMode = isWebWorkspaceMode();
         let cancelled = false;
         let unsubscribe: (() => void) | null = null;
         const controller = new AbortController();
         // 先完成启动水合与一次性本地迁移，再建立 SSE 订阅，避免初始 ready 事件竞态覆盖未迁移的本地偏好。
         void useWorkspaceSettingsStore.getState().hydrateFromBackend(controller.signal).finally(() => {
-            if (cancelled) return;
+            if (cancelled || webMode) return;
             unsubscribe = subscribeWorkspaceSettingsEvents({
                 onSnapshot: (snapshot, meta) => {
                     useWorkspaceSettingsStore.getState().applySnapshot(snapshot, {
@@ -83,6 +85,9 @@ export function ClientRootInit({ children }: { children: ReactNode }) {
                 },
                 onAutoDownloadError: (msg) => {
                     message.warning(msg.trim() ? `自动下载未完成：${msg}` : "自动下载未完成，请检查存储设置中的自动下载目录");
+                },
+                onBeefTVConnectionChanged: () => {
+                    window.dispatchEvent(new CustomEvent("beeftv:connection-refresh"));
                 },
             });
         });
@@ -94,7 +99,7 @@ export function ClientRootInit({ children }: { children: ReactNode }) {
     }, [userId, message]);
 
     useEffect(() => {
-        if (!userId || environmentScope.current === userId) return;
+        if (isWebWorkspaceMode() || !userId || environmentScope.current === userId) return;
         environmentScope.current = userId;
         const controller = new AbortController();
         void runStartupEnvironmentCheck(controller.signal).then((report) => {
@@ -109,6 +114,7 @@ export function ClientRootInit({ children }: { children: ReactNode }) {
     }, [userId, message]);
 
     useEffect(() => {
+        if (isWebWorkspaceMode()) return;
         const confirm = () => {
             if (updateStartupConfirmed.current || !useAssetStore.persist.hasHydrated() || !useCanvasStore.persist.hasHydrated()) return;
             updateStartupConfirmed.current = true;
@@ -166,7 +172,7 @@ export function ClientRootInit({ children }: { children: ReactNode }) {
     }, []);
 
     useEffect(() => {
-        if (handledConfigParams.current) return;
+        if (isWebWorkspaceMode() || handledConfigParams.current) return;
         const searchParams = new URLSearchParams(window.location.search);
         const baseUrl = searchParams.get("baseUrl") || searchParams.get("baseurl");
         const ignoredApiKey = searchParams.has("apiKey") || searchParams.has("apikey");

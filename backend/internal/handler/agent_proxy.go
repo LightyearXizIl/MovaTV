@@ -38,7 +38,7 @@ type agentProxyService interface {
 	assistantReferenceService
 	ConfirmAssistantProduction(userID, turnID string, input app.AssistantProductionConfirmation) (any, error)
 	ListGenerationOrders(userID, canvasID string) ([]operations.GenerationOrder, error)
-	ApproveGenerationOrder(userID, proposalID, approvedBy string) (any, error)
+	ApproveGenerationOrderContext(ctx context.Context, userID, proposalID, approvedBy string) (any, error)
 	ValidateAssistantAttachments(userID, canvasID string, items []app.AssistantAttachment) error
 	ValidateAgentSkills(userID string, pins []skills.Pin) ([]skills.Pin, error)
 }
@@ -129,9 +129,8 @@ func RegisterAgentProxyRoutes(r gin.IRouter, svc agentProxyService, clients *age
 	registerAssistantRuntimeRoutes(r, svc, host)
 
 	guard := func(c *gin.Context, requireWrite bool) bool {
-		// 与 /agent-ops 完全相同的来源校验：Host/RemoteAddr/Origin 都必须是本机且同源。
-		if !isLoopbackRequest(c.Request) {
-			c.JSON(http.StatusForbidden, gin.H{"code": http.StatusForbidden, "reason": "forbidden", "msg": "内置助手入口只接受本机同源请求"})
+		if !allowWebAuthenticatedRequest(c) {
+			c.JSON(http.StatusForbidden, gin.H{"code": http.StatusForbidden, "reason": "forbidden", "msg": "内置助手入口只接受本机或已登录网页会话请求"})
 			return false
 		}
 		user, err := currentUser(c, svc)
@@ -174,6 +173,19 @@ func RegisterAgentProxyRoutes(r gin.IRouter, svc agentProxyService, clients *age
 			unavailable(c, "host_unreachable")
 			return
 		}
+		if host.IsMultiTenant() {
+			health := host.Probe(c.Request.Context())
+			if !health.OK {
+				reason := strings.TrimSpace(health.Reason)
+				if reason == "" {
+					reason = "host_unreachable"
+				}
+				ok(c, gin.H{"available": false, "reason": reason, "multiTenant": true})
+				return
+			}
+			ok(c, gin.H{"available": true, "multiTenant": true})
+			return
+		}
 		provider, reason := host.ResolveProvider()
 		if reason != "" {
 			unavailable(c, reason)
@@ -195,6 +207,9 @@ func RegisterAgentProxyRoutes(r gin.IRouter, svc agentProxyService, clients *age
 						ok(c, gin.H{"available": false, "reason": "host_busy", "model": gin.H{"id": health.Model}})
 						return
 					}
+					if len(health.SupportedThinkingLevels) > 0 {
+						modelInfo["supportedThinkingLevels"] = health.SupportedThinkingLevels
+					}
 					ok(c, gin.H{"available": true, "model": modelInfo})
 					return
 				}
@@ -204,6 +219,9 @@ func RegisterAgentProxyRoutes(r gin.IRouter, svc agentProxyService, clients *age
 				}
 				ok(c, gin.H{"available": false, "reason": "host_starting", "model": modelInfo})
 				return
+			}
+			if len(health.SupportedThinkingLevels) > 0 {
+				modelInfo["supportedThinkingLevels"] = health.SupportedThinkingLevels
 			}
 			ok(c, gin.H{"available": true, "model": modelInfo})
 			return
@@ -234,8 +252,8 @@ func RegisterAgentProxyRoutes(r gin.IRouter, svc agentProxyService, clients *age
 		ok(c, gin.H{"available": false, "reason": "host_unreachable", "model": modelInfo})
 	}
 	guardedStatus := func(c *gin.Context) {
-		// 状态查询不含任何凭据，只做本机同源校验：面板需要它在未签发会话时也能显示"未就绪"。
-		if !isLoopbackRequest(c.Request) {
+		// 状态查询不含任何凭据，只做本机同源或已鉴权网页请求校验。
+		if !allowWebAuthenticatedRequest(c) {
 			c.JSON(http.StatusForbidden, gin.H{"code": http.StatusForbidden, "reason": "forbidden"})
 			return
 		}
@@ -270,6 +288,19 @@ func RegisterAgentProxyRoutes(r gin.IRouter, svc agentProxyService, clients *age
 			c.JSON(http.StatusServiceUnavailable, gin.H{"code": http.StatusServiceUnavailable, "reason": "host_unreachable",
 				"msg": "内置创作助手宿主未运行"})
 			return
+		}
+		if IsWebModeRequest(c) && (path == "/chat" || path == "/turns" || path == "/steer" || path == "/compact") {
+			wrapped, wErr := buildWebAssistantTurnEnvelope(c, body)
+			if wErr != nil {
+				var appErr *app.AppError
+				if errors.As(wErr, &appErr) {
+					failService(c, appErr)
+				} else {
+					failService(c, app.BadAuthRequest(wErr.Error()))
+				}
+				return
+			}
+			body = wrapped
 		}
 		var reader io.Reader
 		if body != nil {
@@ -341,6 +372,11 @@ func RegisterAgentProxyRoutes(r gin.IRouter, svc agentProxyService, clients *age
 							turn["change"] = state.Change
 							turn["permissionMode"] = state.PermissionMode
 							pins = state.SkillPins
+						} else if assistantTurnHasProposals(turn) {
+							// Turns without a local assistant_turns receipt (e.g. imported cross-device
+							// cloud-sync turns) are always rejected by CheckProposalRunnable; mark their
+							// stale proposals invalidated authoritatively in Go without trusting host flags.
+							turn["proposalsInvalidated"] = true
 						}
 						if scriptProposals, spErr := operations.ListTurnSkillScriptProposals(svc.Database(), c.GetString("agentUserId"), strings.TrimSpace(c.Query("canvasId")), turnID); spErr == nil && len(scriptProposals) > 0 {
 							turn["scriptProposals"] = scriptProposals
@@ -391,7 +427,7 @@ func RegisterAgentProxyRoutes(r gin.IRouter, svc agentProxyService, clients *age
 			fail(c, http.StatusBadRequest, app.BadAuthRequest("canvasId 必填"))
 			return nil, false
 		}
-		raw, err := svc.CanvasService().UserCanvasProject(c.GetString("agentUserId"), canvasID)
+		raw, err := svc.CanvasService().WithContext(c.Request.Context()).UserCanvasProject(c.GetString("agentUserId"), canvasID)
 		if err != nil {
 			fail(c, http.StatusNotFound, app.BadAuthRequest("画布不存在或不属于当前工作区"))
 			return nil, false
@@ -410,6 +446,11 @@ func RegisterAgentProxyRoutes(r gin.IRouter, svc agentProxyService, clients *age
 		canvasID := strings.TrimSpace(c.Query("canvasId"))
 		if _, allowed := requireOwnedCanvas(c, canvasID); !allowed {
 			return
+		}
+		if deps, okDeps := runtimeDependencies(c); okDeps && deps.CloudSpace != nil {
+			if p, hasP := WebPrincipalFromContext(c); hasP {
+				_ = deps.CloudSpace.EnsureCanvasSessionsHydrated(c.Request.Context(), p.User.ID, p.EffectiveTeamID, canvasID)
+			}
 		}
 		hostJSON(c, http.MethodGet, "/sessions?canvasId="+url.QueryEscape(canvasID), nil)
 	})
@@ -506,7 +547,11 @@ func RegisterAgentProxyRoutes(r gin.IRouter, svc agentProxyService, clients *age
 		_ = operations.RevokeSessionScriptAllows(svc.Database(), c.GetString("agentUserId"), canvasID, sessionID)
 		svc.SkillsDomain().CancelScriptRuns(canvasID, sessionID, "")
 		if host != nil && host.TaskWaits() != nil {
-			host.TaskWaits().Cancel(canvasID, sessionID, 0)
+			var cancelTenants []string
+			if p, okWeb := WebPrincipalFromContext(c); okWeb && p.TenantKey != "" {
+				cancelTenants = []string{p.TenantKey}
+			}
+			host.TaskWaits().Cancel(canvasID, sessionID, 0, cancelTenants...)
 		}
 		body, _ := json.Marshal(map[string]string{"canvasId": canvasID, "sessionId": sessionID})
 		hostJSON(c, http.MethodDelete, "/sessions", body)
@@ -530,12 +575,14 @@ func RegisterAgentProxyRoutes(r gin.IRouter, svc agentProxyService, clients *age
 		sessions := make([]activeSessionSummary, 0)
 		approvals := make([]operations.ToolApprovalRecord, 0)
 		activeTasks := make([]operations.ActiveCanvasTaskCount, 0)
-		canvasSvc := svc.CanvasService()
+		conversationCanvasIDs := make([]string, 0)
+		canvasSvc := svc.CanvasService().WithContext(c.Request.Context())
 		if canvasSvc == nil {
 			ok(c, gin.H{
-				"sessions":         sessions,
-				"pendingApprovals": approvals,
-				"activeTasks":      activeTasks,
+				"sessions":              sessions,
+				"pendingApprovals":      approvals,
+				"activeTasks":           activeTasks,
+				"conversationCanvasIds": conversationCanvasIDs,
 			})
 			return
 		}
@@ -559,7 +606,7 @@ func RegisterAgentProxyRoutes(r gin.IRouter, svc agentProxyService, clients *age
 		}
 		byCanvas := map[string]int{}
 		hostReachable := true
-		if host != nil && host.State().Running {
+		if host != nil && (host.State().Running || host.IsMultiTenant()) {
 			hostReachable = false
 			if upstream, err := host.NewChildRequest(c.Request.Context(), http.MethodGet, "/active-summary", nil); err == nil {
 				if resp, err := agentHostClient(host, 2*time.Second).Do(upstream); err == nil {
@@ -653,16 +700,22 @@ func RegisterAgentProxyRoutes(r gin.IRouter, svc agentProxyService, clients *age
 					activeTasks = append(activeTasks, entry)
 				}
 			}
-			if fp, err := operations.CanvasProjectsFingerprintInTx(db, userID); err == nil {
-				projectsFingerprint = fp
+			if !canvasSvc.HasCloudBackend() {
+				if fp, err := operations.CanvasProjectsFingerprintInTx(db, userID); err == nil {
+					projectsFingerprint = fp
+				}
+			}
+			if convIDs, err := operations.ListConversationCanvasIDsInTx(db, userID); err == nil && len(convIDs) > 0 {
+				conversationCanvasIDs = append(conversationCanvasIDs, convIDs...)
 			}
 		}
 		ok(c, gin.H{
-			"sessions":            sessions,
-			"pendingApprovals":    approvals,
-			"activeTasks":         activeTasks,
-			"hostReachable":       hostReachable,
-			"projectsFingerprint": projectsFingerprint,
+			"sessions":              sessions,
+			"pendingApprovals":      approvals,
+			"activeTasks":           activeTasks,
+			"conversationCanvasIds": conversationCanvasIDs,
+			"hostReachable":         hostReachable,
+			"projectsFingerprint":   projectsFingerprint,
 		})
 	})
 
@@ -673,6 +726,11 @@ func RegisterAgentProxyRoutes(r gin.IRouter, svc agentProxyService, clients *age
 		canvasID := strings.TrimSpace(c.Query("canvasId"))
 		if _, allowed := requireOwnedCanvas(c, canvasID); !allowed {
 			return
+		}
+		if deps, okDeps := runtimeDependencies(c); okDeps && deps.CloudSpace != nil {
+			if p, hasP := WebPrincipalFromContext(c); hasP {
+				_ = deps.CloudSpace.EnsureCanvasSessionsHydrated(c.Request.Context(), p.User.ID, p.EffectiveTeamID, canvasID)
+			}
 		}
 		query := "/history?canvasId=" + url.QueryEscape(canvasID)
 		if sessionID := strings.TrimSpace(c.Query("sessionId")); sessionID != "" {
@@ -744,4 +802,13 @@ func RegisterAgentProxyRoutes(r gin.IRouter, svc agentProxyService, clients *age
 	})
 
 	registerAgentProxyTurnRoutes(r, svc, host, client, guard, hostJSON, requireOwnedCanvas, hostOpsURL, launchToken)
+}
+
+func assistantTurnHasProposals(turn map[string]any) bool {
+	for _, key := range []string{"proposals", "scriptProposals"} {
+		if items, ok := turn[key].([]any); ok && len(items) > 0 {
+			return true
+		}
+	}
+	return false
 }

@@ -1,8 +1,10 @@
-import { useEffect, useRef, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Button, Input, InputNumber, Progress, Select } from "antd";
 import type { TextAreaRef } from "antd/es/input/TextArea";
 import { Tooltip } from "@/components/ui/base/tooltip";
 import { ArrowLeftToLine, Captions, Clapperboard, FolderArchive, Scissors, Trash2, Volume2, Wand2, X } from "lucide-react";
+import { getWebMediaQuota, type CloudMediaQuota } from "@/services/api/web-edition";
+import { isWebWorkspaceMode } from "@/services/workspace-mode";
 
 export type TimelineInlineFeedback = {
     tone: "info" | "success" | "warning" | "error";
@@ -29,6 +31,7 @@ import { TIMELINE_SUBTITLE_PRESETS, resolveTimelineSubtitleStyle } from "@/lib/t
 import { MIN_CLIP_DURATION_MS, formatTimelineTime, getTimelineClipTitle } from "@/lib/timeline/timeline-view";
 import type { CanvasNodeData } from "@/types/canvas";
 import type { TimelineClip, TimelineProject, TimelineSubtitleOutputStyle, TimelineSubtitlePresetId, TimelineTransitionType } from "@/types/timeline";
+import { SubtitleTimeInput } from "./subtitle-time-input";
 
 const SPEED_PRESETS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4] as const;
 const DEFAULT_TRANSITION_MS = 500;
@@ -37,6 +40,8 @@ export type CanvasTimelineInspectorProps = {
     draft: TimelineProject;
     nodes?: CanvasNodeData[];
     theme: CanvasTheme;
+    advancedMode?: boolean;
+    onOpenAdvancedMode?: () => void;
     durationMs: number;
     exporting: boolean;
     exportPercent: number;
@@ -78,6 +83,8 @@ export function CanvasTimelineInspector({
     draft,
     nodes = [],
     theme,
+    advancedMode = true,
+    onOpenAdvancedMode,
     durationMs,
     exporting,
     exportPercent,
@@ -114,6 +121,18 @@ export function CanvasTimelineInspector({
     onClose,
     onSave,
 }: CanvasTimelineInspectorProps) {
+    const webMode = isWebWorkspaceMode();
+    const [cloudQuota, setCloudQuota] = useState<CloudMediaQuota | null>(null);
+    useEffect(() => {
+        if (!webMode) return;
+        const controller = new AbortController();
+        void getWebMediaQuota(controller.signal)
+            .then((res) => {
+                if (!controller.signal.aborted) setCloudQuota(res.quota);
+            })
+            .catch(() => {});
+        return () => controller.abort();
+    }, [webMode]);
     const subtitleInputRef = useRef<TextAreaRef>(null);
     useEffect(() => {
         if (!autoFocusSubtitleClipId || selectedSubtitleClip?.id !== autoFocusSubtitleClipId) return;
@@ -326,28 +345,41 @@ export function CanvasTimelineInspector({
                             onChange={(event) => onUpdateClip(selectedSubtitleClip.id, { text: event.target.value })}
                         />
                         <div className="flex shrink-0 items-center gap-1.5 text-xs leading-[18px] tabular-nums">
-                            <InputNumber
-                                size="small"
-                                min={0}
-                                step={0.1}
-                                precision={2}
-                                suffix="s"
-                                aria-label="字幕起点"
+                            <SubtitleTimeInput
+                                targetKey={`${selectedSubtitleClip.id}:start`}
                                 value={msToSec(selectedSubtitleClip.startMs)}
-                                onChange={(startSec) => onUpdateClip(selectedSubtitleClip.id, { startMs: Math.max(0, secToMs(startSec ?? 0)) })}
+                                precision={2}
+                                step={0.1}
+                                suffix="s"
+                                ariaLabel="字幕起点"
                                 className="w-[82px]"
+                                onCommit={(startSec) => {
+                                    const nextStartMs = Math.max(0, secToMs(startSec));
+                                    const oldEndMs = selectedSubtitleClip.startMs + selectedSubtitleClip.durationMs;
+                                    if (nextStartMs <= oldEndMs - MIN_CLIP_DURATION_MS) {
+                                        const nextDurationMs = oldEndMs - nextStartMs;
+                                        if (nextStartMs === selectedSubtitleClip.startMs && nextDurationMs === selectedSubtitleClip.durationMs) return;
+                                        onUpdateClip(selectedSubtitleClip.id, { startMs: nextStartMs, durationMs: nextDurationMs });
+                                        return;
+                                    }
+                                    if (nextStartMs === selectedSubtitleClip.startMs) return;
+                                    onUpdateClip(selectedSubtitleClip.id, { startMs: nextStartMs });
+                                }}
                             />
                             <span style={{ color: theme.node.muted }}>→</span>
-                            <InputNumber
-                                size="small"
-                                min={0.1}
-                                step={0.1}
-                                precision={2}
-                                suffix="s"
-                                aria-label="字幕终点"
+                            <SubtitleTimeInput
+                                targetKey={`${selectedSubtitleClip.id}:end`}
                                 value={msToSec(selectedSubtitleClip.startMs + selectedSubtitleClip.durationMs)}
-                                onChange={(endSec) => onUpdateClip(selectedSubtitleClip.id, { durationMs: Math.max(MIN_CLIP_DURATION_MS, secToMs(endSec ?? 0) - selectedSubtitleClip.startMs) })}
+                                precision={2}
+                                step={0.1}
+                                suffix="s"
+                                ariaLabel="字幕终点"
                                 className="w-[82px]"
+                                onCommit={(endSec) => {
+                                    const nextDurationMs = Math.max(MIN_CLIP_DURATION_MS, secToMs(endSec) - selectedSubtitleClip.startMs);
+                                    if (nextDurationMs === selectedSubtitleClip.durationMs) return;
+                                    onUpdateClip(selectedSubtitleClip.id, { durationMs: nextDurationMs });
+                                }}
                             />
                         </div>
                     </div>
@@ -355,24 +387,25 @@ export function CanvasTimelineInspector({
             ) : null}
 
             {!isMultiSelected && selectedMediaClip ? (
-                <div className="border-t px-4 py-2" style={{ borderColor: theme.toolbar.border, background: theme.toolbar.panel }}>
-                    <div className="mb-1.5 flex items-center gap-2 text-xs leading-[18px]">
-                        <span className="font-medium" style={{ color: theme.accent.primary }}>
-                            {isImageClip ? "图片片段" : selectedMediaClip.kind === "audio" ? "音频片段" : "视频片段"}
-                        </span>
-                        <span className="min-w-0 flex-1 truncate" style={{ color: theme.node.muted }}>
-                            {getTimelineClipTitle(selectedMediaClip, nodes) || trackLabel(selectedMediaClip.trackId)}
-                        </span>
-                        {supportsAudioControls ? (
-                            <span className="canvas-timeline-source-range shrink-0 rounded px-1.5 py-0.5 text-[11px] tabular-nums" style={{ background: theme.node.fill, color: theme.node.muted }}>
-                                素材 {formatTimelineTime(selectedMediaClip.sourceStartMs || 0)}–{formatTimelineTime((selectedMediaClip.sourceStartMs || 0) + requiredSourceDurationMs(selectedMediaClip.durationMs, effectiveSpeed))}
+                advancedMode ? (
+                    <div className="border-t px-4 py-2" style={{ borderColor: theme.toolbar.border, background: theme.toolbar.panel }}>
+                        <div className="mb-1.5 flex items-center gap-2 text-xs leading-[18px]">
+                            <span className="font-medium" style={{ color: theme.accent.primary }}>
+                                {isImageClip ? "图片片段" : selectedMediaClip.kind === "audio" ? "音频片段" : "视频片段"}
                             </span>
-                        ) : null}
-                        <Button size="small" icon={<Scissors className="size-3.5" />} onClick={onSplitClipAtPlayhead}>
-                            在播放头分割
-                        </Button>
-                    </div>
-                    <div className="canvas-timeline-inspector-controls text-xs leading-[18px]">
+                            <span className="min-w-0 flex-1 truncate" style={{ color: theme.node.muted }}>
+                                {getTimelineClipTitle(selectedMediaClip, nodes) || trackLabel(selectedMediaClip.trackId)}
+                            </span>
+                            {supportsAudioControls ? (
+                                <span className="canvas-timeline-source-range shrink-0 rounded px-1.5 py-0.5 text-[11px] tabular-nums" style={{ background: theme.node.fill, color: theme.node.muted }}>
+                                    素材 {formatTimelineTime(selectedMediaClip.sourceStartMs || 0)}–{formatTimelineTime((selectedMediaClip.sourceStartMs || 0) + requiredSourceDurationMs(selectedMediaClip.durationMs, effectiveSpeed))}
+                                </span>
+                            ) : null}
+                            <Button size="small" icon={<Scissors className="size-3.5" />} onClick={onSplitClipAtPlayhead}>
+                                在播放头分割
+                            </Button>
+                        </div>
+                        <div className="canvas-timeline-inspector-controls text-xs leading-[18px]">
                         <span className="inline-flex shrink-0 items-center gap-1.5">
                             <span className="font-medium" style={{ color: theme.node.muted }}>起点</span>
                             <InputNumber
@@ -532,11 +565,36 @@ export function CanvasTimelineInspector({
                         ) : null}
                     </div>
                 </div>
+                ) : (
+                    <div
+                        data-testid="timeline-simple-clip-bar"
+                        className="flex flex-wrap items-center gap-2 border-t px-4 py-2 text-xs leading-[18px]"
+                        style={{ borderColor: theme.toolbar.border, background: theme.toolbar.panel }}
+                    >
+                        <span className="font-medium" style={{ color: theme.accent.primary }}>
+                            {isImageClip ? "图片片段" : selectedMediaClip.kind === "audio" ? "音频片段" : "视频片段"}
+                        </span>
+                        <span className="min-w-0 flex-1 truncate" style={{ color: theme.node.muted }}>
+                            {getTimelineClipTitle(selectedMediaClip, nodes) || trackLabel(selectedMediaClip.trackId)} · {formatTimelineTime(selectedMediaClip.durationMs)}
+                        </span>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                            <Button size="small" icon={<Scissors className="size-3.5" />} onClick={onSplitClipAtPlayhead}>
+                                在播放头分割
+                            </Button>
+                            {onOpenAdvancedMode ? (
+                                <Button size="small" onClick={onOpenAdvancedMode}>
+                                    调音量与转场（高级剪辑）
+                                </Button>
+                            ) : null}
+                        </div>
+                    </div>
+                )
             ) : null}
 
             <div className="media-editor-footer flex flex-wrap items-center gap-3" style={{ borderColor: theme.toolbar.border, background: theme.toolbar.panel }}>
                 <span className="text-xs leading-[18px] tabular-nums" style={{ color: theme.node.muted }}>
                     总时长 {formatTimelineTime(durationMs)} · {draft.clips.length} 个片段 · {draft.tracks.length} 条轨道
+                    {webMode && cloudQuota ? ` · 云端处理本月剩余 ${cloudQuota.included_minutes_remaining.toFixed(1)} 分钟` : ""}
                 </span>
                 {inlineFeedback ? (
                     <div
@@ -576,27 +634,41 @@ export function CanvasTimelineInspector({
                     </div>
                 ) : null}
                 <div className="ml-auto flex items-center gap-2">
-                    <Button size="small" type="primary" icon={<Clapperboard className="size-3.5" />} loading={exporting} disabled={!hasRenderableMedia} onClick={onExport}>
-                        导出成片
-                    </Button>
-                    {projectExportAction !== undefined ? (
-                        projectExportAction
-                    ) : onExportFcpxml ? (
-                        <Tooltip title="导出 FCPXML 工程 + 有序素材 + SRT 字幕包，可直接导入达芬奇 / Final Cut Pro / Premiere 精剪">
-                            <Button size="small" icon={<FolderArchive className="size-3.5" />} loading={exporting} disabled={!hasRenderableMedia} onClick={onExportFcpxml}>
-                                导出剪辑工程
+                    {webMode ? (
+                        <Tooltip title="提交到云端极速合成渲染导出 MP4 成片">
+                            <Button size="small" type="primary" icon={<Clapperboard className="size-3.5" />} loading={exporting} disabled={!hasRenderableMedia} onClick={onExport}>
+                                导出成片
                             </Button>
                         </Tooltip>
+                    ) : (
+                        <Button size="small" type="primary" icon={<Clapperboard className="size-3.5" />} loading={exporting} disabled={!hasRenderableMedia} onClick={onExport}>
+                            导出成片
+                        </Button>
+                    )}
+                    {advancedMode ? (
+                        projectExportAction !== undefined ? (
+                            projectExportAction
+                        ) : onExportFcpxml ? (
+                            <Tooltip title="导出 FCPXML 工程 + 有序素材 + SRT 字幕包，可直接导入达芬奇 / Final Cut Pro / Premiere 精剪">
+                                <Button size="small" icon={<FolderArchive className="size-3.5" />} loading={exporting} disabled={!hasRenderableMedia} onClick={onExportFcpxml}>
+                                    导出剪辑工程
+                                </Button>
+                            </Tooltip>
+                        ) : null
                     ) : null}
-                    <Button size="small" icon={<Wand2 className="size-3.5" />} loading={exporting} disabled={!hasRenderableMedia} onClick={onCreateAssembledNode}>
-                        生成新片段
-                    </Button>
+                    <Tooltip title="把当前时间线合并渲染成一段新视频放到画布上（保留原素材）">
+                        <Button size="small" icon={<Wand2 className="size-3.5" />} loading={exporting} disabled={!hasRenderableMedia} onClick={onCreateAssembledNode}>
+                            生成新片段
+                        </Button>
+                    </Tooltip>
                     <Button size="small" disabled={saving || finalizingExport} onClick={onClose}>
                         取消
                     </Button>
-                    <Button size="small" type="primary" loading={saving} disabled={saving || exporting || !draft.clips.length} onClick={onSave}>
-                        保存
-                    </Button>
+                    <Tooltip title="保存时间线并同步字幕与样式到对应画布视频节点；画面裁剪/拼接等请点「生成新片段」输出到画布">
+                        <Button size="small" type="primary" loading={saving} disabled={saving || exporting || !draft.clips.length} onClick={onSave}>
+                            保存
+                        </Button>
+                    </Tooltip>
                 </div>
             </div>
         </>

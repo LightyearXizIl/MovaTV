@@ -1,5 +1,6 @@
 import { useMemo } from "react";
 import { isDedicatedMediaToolCapability, sanitizeMediaCapabilities, type MediaCapabilities } from "@/lib/media-capabilities";
+import { imageCapabilityAllowsEmptyPrompt } from "@/lib/model-capabilities-image";
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 import { nanoid } from "nanoid";
@@ -59,6 +60,7 @@ export type ModelChannel = {
         protocol?: ModelProtocol;
         supportedEndpointTypes?: string[];
         inputModalities?: string[];
+        reasoningEfforts?: string[];
         referenceMediaTransport?: ReferenceMediaTransport;
         authType?: string;
         capabilityConfig?: ModelCapabilityConfig;
@@ -90,12 +92,15 @@ export type AiConfig = {
     /** 默认影音理解模型；为空表示不使用独立多模态模型。 */
     mediaReviewModel: string;
     audioVoice: string;
+    audioEmotion?: string;
     audioFormat: string;
     audioSampleRate?: string;
     audioSpeed: string;
     audioPitch: string;
     audioVolume: string;
     audioInstructions: string;
+    audioRefText?: string;
+    audioLanguage?: string;
     videoSeconds: string;
     vquality: string;
     videoGenerateAudio: string;
@@ -150,11 +155,14 @@ export const defaultConfig: AiConfig = {
     assistantModel: "",
     mediaReviewModel: "",
     audioVoice: "alloy",
+    audioEmotion: "",
     audioFormat: "mp3",
     audioSpeed: "1",
     audioPitch: "0",
     audioVolume: "1",
     audioInstructions: "",
+    audioRefText: "",
+    audioLanguage: "",
     videoSeconds: "6",
     vquality: "720",
     videoGenerateAudio: "true",
@@ -437,6 +445,18 @@ export function normalizeConfigSnapshot(snapshot: ConfigStoreSnapshot | undefine
     const channels = normalizeChannels(config, !hasPersistedChannels).map(enrichBeefTVMediaChannel).map(reconcileChannelModelProfiles);
     const models = modelOptionsFromChannels(channels);
     const imageModels = filterModelsByCapability(models, "image", channels);
+    const defaultImageCandidates = imageModels.filter((item) => {
+        const decoded = decodeChannelModel(item);
+        const channel = decoded ? channelLookup(channels).byId.get(decoded.channelId) : undefined;
+        const profile = channelModelProfile(channel, decoded?.model || modelOptionName(item));
+        const hasDeclared = Boolean(profile?.capabilityConfig?.image) && (
+            Boolean(profile?.imageCapabilitiesVersion?.trim())
+            || channel?.scope === "system"
+            || profile?.capabilitySource === "user"
+        );
+        return !(hasDeclared && imageCapabilityAllowsEmptyPrompt(profile?.capabilityConfig?.image));
+    });
+    const effectiveDefaultImageModels = defaultImageCandidates.length > 0 ? defaultImageCandidates : imageModels;
     const videoModels = filterModelsByCapability(models, "video", channels);
     const textModels = filterModelsByCapability(models, "text", channels);
     const audioModels = filterModelsByCapability(models, "audio", channels);
@@ -449,7 +469,7 @@ export function normalizeConfigSnapshot(snapshot: ConfigStoreSnapshot | undefine
             channels,
             models,
             model,
-            imageModel: normalizeSelectedModel(config.imageModel || model, channels, imageModels),
+            imageModel: normalizeSelectedModel(config.imageModel || model, channels, effectiveDefaultImageModels),
             videoModel: normalizeSelectedModel(config.videoModel, channels, videoModels),
             textModel: normalizeSelectedModel(config.textModel || model, channels, textModels),
             audioModel: normalizeSelectedModel(config.audioModel || defaultConfig.audioModel, channels, audioModels),
@@ -642,7 +662,9 @@ export function useEffectiveConfig() {
 
 export function effectiveConfigForCustomChannels(config: AiConfig, customChannelsEnabled: boolean): AiConfig {
     if (customChannelsEnabled) return config;
-    const channels = config.channels.filter((channel) => channel.scope === "system");
+    const channels = config.channels.filter(
+        (channel) => channel.scope === "system" || isBuiltinBeefTVChannel(channel) || channel.credentialRef === MANAGED_BEEFTV_CREDENTIAL_REF,
+    );
     return normalizeConfigSnapshot({ config: { ...config, channels } }).config;
 }
 
@@ -679,14 +701,18 @@ export function createModelChannel(channel?: Partial<ModelChannel>): ModelChanne
             const inputModalities = Array.isArray(item.inputModalities)
                 ? Array.from(new Set(item.inputModalities.map((v) => String(v || "").trim().toLowerCase()).filter(Boolean)))
                 : undefined;
+            const reasoningEfforts = Array.isArray(item.reasoningEfforts)
+                ? Array.from(new Set(item.reasoningEfforts.map((v) => String(v || "").trim().toLowerCase()).filter(Boolean)))
+                : undefined;
             const supportedEndpointTypes = Array.isArray(item.supportedEndpointTypes)
                 ? Array.from(new Set(item.supportedEndpointTypes.map((v) => String(v || "").trim()).filter(Boolean)))
                 : undefined;
-            const { inputModalities: _rawMod, supportedEndpointTypes: _rawEp, ...restItem } = item;
+            const { inputModalities: _rawMod, reasoningEfforts: _rawEff, supportedEndpointTypes: _rawEp, ...restItem } = item;
             return {
                 ...restItem,
                 protocol: normalizeModelProtocol(item.protocol),
                 ...(inputModalities?.length ? { inputModalities } : {}),
+                ...(reasoningEfforts?.length ? { reasoningEfforts } : {}),
                 ...(supportedEndpointTypes?.length ? { supportedEndpointTypes } : {}),
                 ...(item.mediaCapabilities !== undefined ? { mediaCapabilities } : {}),
             };

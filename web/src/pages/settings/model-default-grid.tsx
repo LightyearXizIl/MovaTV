@@ -3,7 +3,7 @@ import { Button, Select } from "antd";
 
 import { assistantModelOptions, normalizeAssistantModel } from "@/lib/assistant-model";
 import { mediaReviewModelOptions, normalizeMediaReviewModel } from "@/lib/media-review-model";
-import { groupModelsByDisplayName } from "@/lib/model-selection";
+import { filterDefaultImageModels, groupModelsByDisplayName } from "@/lib/model-selection";
 import {
     filterModelsByCapability,
     isBuiltinBeefTVChannel,
@@ -12,7 +12,7 @@ import {
     type AiConfig,
     type ModelCapability,
 } from "@/stores/use-config-store";
-import { workspaceCapabilities } from "@/services/workspace-mode";
+import { isWebWorkspaceMode, workspaceCapabilities } from "@/services/workspace-mode";
 
 export type DefaultModelKey = "imageModel" | "videoModel" | "textModel" | "audioModel" | "assistantModel" | "mediaReviewModel";
 
@@ -42,8 +42,23 @@ const rows: Array<CapabilityRow | AssistantRow> = [
     { kind: "capability", id: "audio", capability: "audio", modelKey: "audioModel", title: "默认音频模型", icon: AudioLines },
 ];
 
+/**
+ * Excludes non-generative reference-only utility models (such as BiRefNet cutout)
+ * using declared image capabilities (with undeclared BYOK fallback) from default
+ * image-generation dropdown candidates.
+ */
+export function filterDefaultCapabilityModels(
+    models: ReadonlyArray<string>,
+    capability: ModelCapability,
+    config: Pick<AiConfig, "channels" | "models">,
+): string[] {
+    if (capability !== "image" || models.length === 0) return [...models];
+    return filterDefaultImageModels(config, models);
+}
+
 export function ModelDefaultGrid({ config, onChange, onOpenChannels }: { config: AiConfig; onChange: (key: DefaultModelKey, model: string) => void; onOpenChannels?: () => void }) {
     const localMode = workspaceCapabilities().local;
+    const webMode = isWebWorkspaceMode();
     const assistantModel = normalizeAssistantModel(config, config.assistantModel);
     const assistantOptions = assistantModelOptions(config);
     const mediaReviewModel = normalizeMediaReviewModel(config, config.mediaReviewModel);
@@ -53,7 +68,12 @@ export function ModelDefaultGrid({ config, onChange, onOpenChannels }: { config:
             {rows.map((row) => {
                 const isAssistant = row.kind === "assistant";
                 const isMediaReview = row.kind === "media-review";
-                const models = row.kind === "capability" ? filterModelsByCapability(config.models, row.capability, config.channels) : isAssistant ? assistantOptions : mediaReviewOptions;
+                const rawCapabilityModels = row.kind === "capability" ? filterModelsByCapability(config.models, row.capability, config.channels) : [];
+                const models = row.kind === "capability"
+                    ? filterDefaultCapabilityModels(rawCapabilityModels, row.capability, config)
+                    : isAssistant
+                      ? assistantOptions
+                      : mediaReviewOptions;
                 const selected = isAssistant ? assistantModel : isMediaReview ? mediaReviewModel : config[row.modelKey];
                 const groups = row.kind === "capability" && row.capability === "video"
                     ? groupModelsByDisplayName(config, models)
@@ -62,8 +82,8 @@ export function ModelDefaultGrid({ config, onChange, onOpenChannels }: { config:
                     const model = group.models.includes(selected) ? selected : group.models[0];
                     const label = modelDisplayName(config, model);
                     const modelChannel = resolveModelChannel(config, model);
-                    const channel = isBuiltinBeefTVChannel(modelChannel) ? "BeefTV" : modelChannel.name || "未命名渠道";
-                    return { value: model, label, searchLabel: `${label} ${channel}`, channel };
+                    const channel = webMode ? "" : (isBuiltinBeefTVChannel(modelChannel) ? "BeefTV" : modelChannel.name || "未命名渠道");
+                    return { value: model, label, searchLabel: channel ? `${label} ${channel}` : label, channel };
                 });
                 if (isAssistant) {
                     const followUnsupported = Boolean(config.textModel?.trim()) && !normalizeAssistantModel(config, config.textModel);

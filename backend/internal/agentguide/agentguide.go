@@ -7,7 +7,9 @@ import (
 	"crypto/sha256"
 	"embed"
 	"encoding/hex"
+	"io/fs"
 	"path"
+	"strings"
 )
 
 const Name = "beeftv-canvas"
@@ -16,17 +18,22 @@ const Name = "beeftv-canvas"
 type ManagedSkill struct {
 	Name    string
 	Content []byte
+	Files   map[string][]byte
 }
 
 var managedSkillNames = []string{
 	"beeftv-canvas",
 	"beeftv-canvas-guide",
+	"beeftv-director-stage",
 	"beeftv-director-styles",
 	"beeftv-h3-prompt",
+	"beeftv-happywan-prompt",
+	"beeftv-seedance25-prompt",
 	"beeftv-seed-audio-prompt",
 	"beeftv-seedream-prompt",
 	"beeftv-wan3-prompt",
 	"beeftv-kling3-prompt",
+	"beeftv-kling4-prompt",
 	"beeftv-climax-first",
 	"beeftv-media-review",
 	"beeftv-timeline-deliver",
@@ -35,6 +42,10 @@ var managedSkillNames = []string{
 	"beeftv-dcc-handoff",
 	"beeftv-computer-use",
 	"beeftv-ecosystem",
+	"14811816970252",
+	"viral-video-clone",
+	"product-multilingual-ugc",
+	"talking-head-auto-edit",
 }
 
 //go:embed all:skilldata
@@ -48,11 +59,31 @@ var (
 func init() {
 	managedSkills = make([]ManagedSkill, 0, len(managedSkillNames))
 	for _, name := range managedSkillNames {
-		data, err := skillFS.ReadFile(path.Join("skilldata", name, "SKILL.md"))
+		skillRoot := path.Join("skilldata", name)
+		data, err := skillFS.ReadFile(path.Join(skillRoot, "SKILL.md"))
 		if err != nil {
 			panic("agentguide: 缺少嵌入技能 " + name + ": " + err.Error())
 		}
-		managedSkills = append(managedSkills, ManagedSkill{Name: name, Content: data})
+		var auxFiles map[string][]byte
+		_ = fs.WalkDir(skillFS, skillRoot, func(entryPath string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil || d.IsDir() {
+				return nil
+			}
+			rel := strings.TrimPrefix(entryPath, skillRoot+"/")
+			if rel == "SKILL.md" || rel == entryPath {
+				return nil
+			}
+			raw, readErr := skillFS.ReadFile(entryPath)
+			if readErr != nil {
+				panic("agentguide: 读取嵌入辅助文件失败 " + entryPath + ": " + readErr.Error())
+			}
+			if auxFiles == nil {
+				auxFiles = make(map[string][]byte)
+			}
+			auxFiles[rel] = raw
+			return nil
+		})
+		managedSkills = append(managedSkills, ManagedSkill{Name: name, Content: data, Files: auxFiles})
 		if name == Name {
 			content = data
 		}
@@ -63,9 +94,17 @@ func init() {
 func ManagedSkills() []ManagedSkill {
 	out := make([]ManagedSkill, len(managedSkills))
 	for i, item := range managedSkills {
+		var copiedFiles map[string][]byte
+		if len(item.Files) > 0 {
+			copiedFiles = make(map[string][]byte, len(item.Files))
+			for rel, raw := range item.Files {
+				copiedFiles[rel] = append([]byte(nil), raw...)
+			}
+		}
 		out[i] = ManagedSkill{
 			Name:    item.Name,
 			Content: append([]byte(nil), item.Content...),
+			Files:   copiedFiles,
 		}
 	}
 	return out

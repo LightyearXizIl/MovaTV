@@ -28,7 +28,8 @@ import {
     type LocalMountKind,
     type LocalMountSort,
 } from "@/services/api/local-mounts";
-import { AssetsSourceRail } from "./assets-source-rail";
+import { AssetsSourceSwitcher } from "./assets-source-switcher";
+import { workspaceCapabilities } from "@/services/workspace-mode";
 import { formatAssetTime } from "./assets-shared";
 import "@/styles/assets-reference-baseline.css";
 import "@/styles/local-mounts.css";
@@ -68,7 +69,7 @@ export function LocalMountAssetsView({
     const [sortOrder, setSortOrder] = useState<LocalMountSort>("mtime_desc");
     const [page, setPage] = useState(1);
     const [pageSize, setPageSize] = useState(40);
-    const [filtersOpen, setFiltersOpen] = useState(true);
+    const [filtersOpen, setFiltersOpen] = useState(false);
     const [rescanning, setRescanning] = useState(false);
     const [importingIds, setImportingIds] = useState<Set<string>>(new Set());
     const [importedIds, setImportedIds] = useState<Set<string>>(new Set());
@@ -91,9 +92,11 @@ export function LocalMountAssetsView({
         setImportedIds(new Set());
     }, [mountId]);
 
+    const { localAssets } = workspaceCapabilities();
     const mountsQuery = useQuery({
         queryKey: LOCAL_MOUNTS_QUERY_KEY,
         queryFn: ({ signal }) => listLocalMounts(signal),
+        enabled: localAssets,
         refetchInterval: (query) => {
             const current = query.state.data?.mounts.find((entry) => entry.id === mountId);
             return current?.scanning ? 2_000 : false;
@@ -107,7 +110,7 @@ export function LocalMountAssetsView({
     const foldersQuery = useQuery({
         queryKey: localMountFoldersQueryKey(mountId),
         queryFn: ({ signal }) => listLocalMountFolders(mountId, signal),
-        enabled: Boolean(mountId),
+        enabled: localAssets && Boolean(mountId),
         refetchInterval: (query) => (query.state.data?.scanning ? 2_000 : false),
     });
 
@@ -262,7 +265,19 @@ export function LocalMountAssetsView({
             <WorkspacePage grid className="library-page assets-library-page canvas-library-page collection-page">
                 <CollectionHeader
                     className="assets-library-hero"
-                    title={mountMeta?.name || "本地目录"}
+                    title="资产"
+                    titleMeta={
+                        <AssetsSourceSwitcher
+                            activeTab="mount"
+                            activeMountId={mountId}
+                            generationHistoryCount={generationHistoryCount}
+                            libraryTotal={libraryTotal}
+                            onSelectHistory={onSelectHistory}
+                            onSelectPersonal={onSelectPersonal}
+                            onSelectMount={onSelectMount}
+                            onSelectExternalSource={onSelectExternalSource}
+                        />
+                    }
                     search={{
                         value: keyword,
                         placeholder: "搜索文件名",
@@ -474,17 +489,6 @@ export function LocalMountAssetsView({
                         </section>
                     </div>
                 </div>
-
-                <AssetsSourceRail
-                    activeTab="mount"
-                    activeMountId={mountId}
-                    generationHistoryCount={generationHistoryCount}
-                    libraryTotal={libraryTotal}
-                    onSelectHistory={onSelectHistory}
-                    onSelectPersonal={onSelectPersonal}
-                    onSelectMount={onSelectMount}
-                    onSelectExternalSource={onSelectExternalSource}
-                />
             </WorkspacePage>
 
             <Drawer

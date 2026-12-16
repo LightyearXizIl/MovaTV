@@ -15,9 +15,9 @@ func DefaultNamespaces() []Namespace {
 	return []Namespace{
 		{
 			Name:         "canvas",
-			Aliases:      []string{"画布", "节点", "连线", "视图", "聚焦"},
-			Description:  "画布摘要、节点连线、界面视图控制与素材绑定",
-			Instructions: "先读 canvas.digest 或已知节点 canvas.nodes.get，仅在需要长正文/完整结构时读 canvas.get；需引导用户看特定节点、跳转时间线播放头或打开面板时用 canvas.ui.control；每次写操作携带预期 revision，外部客户端必须提供稳定 operationId。",
+			Aliases:      []string{"画布", "节点", "连线", "视图", "聚焦", "3D片场", "导演台"},
+			Description:  "画布摘要、节点连线、视图控制、3D片场与素材绑定",
+			Instructions: "先读 canvas.digest 或已知节点 canvas.nodes.get，仅在需要长正文/完整结构时读 canvas.get；需引导用户看特定节点、跳转时间线播放头或打开面板时用 canvas.ui.control；3D 导演片场 V2 用 director.stage.create / director.cast.block / director.camera.direct / director.stage.inspect / director.export.pack（可选付费混元 3D 道具用 director.prop.generate_3d）；每次写操作携带预期 revision，外部客户端必须提供稳定 operationId。",
 		},
 		{
 			Name:         "storyboard",
@@ -33,9 +33,9 @@ func DefaultNamespaces() []Namespace {
 		},
 		{
 			Name:         "media",
-			Aliases:      []string{"媒体", "审片", "拉片", "反推", "抽帧", "拆图", "拆镜", "分镜拆解", "宫格", "音画分离", "合规标识", "AI标识", "超分", "去字幕", "去水印", "擦除"},
-			Description:  "视频结构化事实提取与零复看提示词编译、自动拆镜、抽首尾帧建图节点、宫格拆图、音画分离、合规标识角标、超分/智能擦除与媒体审片检测",
-			Instructions: "爆款拉片/复刻/长剧学风格优先用 media.analyze_facts（本地 FFmpeg 切点锚定 + Omni ≤15s 并发视听解析）一次提取 MediaFactIR，再用免费本地 media.compile_facts 零复看切换 Seedance 2.5/2.0 / HappyWan / Kling 3.0 / Wan 3.0 / H3、结构化分镜表、首帧+视频双词或剥离人物的风格 DNA；拆片先用 canvas.video.split_shots 免费本地拆镜；高潮镜双向接镜用 canvas.video.extract_frames(preset=\"first_last\")；宫格拆图用 canvas.image.split_grid；免费加「AI生成」角标用 canvas.video.add_label；审片先查 media.overview 再按需调 media.review；画质超分用 canvas.media.upscale（480p 试样选中后再用 FlashVSR+ 2× 超分至 1080p 可显著降本），去字幕/去水印/隐私打码用 canvas.video.smart_erase（去水印优先 custom 框选+基础档，可先传 estimateOnly:true 免费估价）。",
+			Aliases:      []string{"媒体", "审片", "拉片", "反推", "抽帧", "拆图", "拆镜", "分镜拆解", "宫格", "音画分离", "合规标识", "AI标识", "过程证明", "超分", "去字幕", "去水印", "擦除", "转写", "字幕"},
+			Description:  "事实提取、拆镜/抽帧/拆图/分音/合规/证明片/超分/擦除与审片",
+			Instructions: "事实提取用 media.analyze_facts / media.compile_facts；视频派生处理用 canvas.video.split_shots / extract_frames / separate_audio / add_label / proof_reel 与 canvas.image.split_grid；云端加工用 canvas.media.upscale / canvas.video.smart_erase，网页版云端额度用 media.quota；审片先查 media.overview，客观黑场/静音/响度体检用 media.check，音画细审用 media.review，台词转写字幕用 media.transcribe。",
 		},
 		{
 			Name:         "timeline",
@@ -45,15 +45,15 @@ func DefaultNamespaces() []Namespace {
 		},
 		{
 			Name:         "library",
-			Aliases:      []string{"素材库", "项目", "角色", "主体卡", "场景卡", "道具卡", "风格", "文件"},
-			Description:  "素材/主体卡管理、项目检索、创作设定集与本地文档读写导出",
-			Instructions: "创建或更新角色/场景/道具设定优先用 asset.entity.upsert（支持直接 placeOnCanvas 放上画布），而非建普通文本节点；已有素材通过 asset.list/asset.get 核对后再绑定到参考节点；长文档用 file.read 分页读取，结构化文字产物可用 file.export 保存下载卡。",
+			Aliases:      []string{"素材库", "资产整理", "项目", "角色", "定妆", "主体卡", "场景卡", "道具卡", "设定集", "风格", "本地目录", "NAS", "文件"},
+			Description:  "主体卡、素材整理、设定集、项目检索、本地挂载与文档导出",
+			Instructions: "角色/场景/道具设定优先用 asset.entity.upsert（支持 placeOnCanvas）；整理素材文件夹/标签/入库用 asset.organize，查询用 asset.list / asset.get；项目创作设定集用 project.bible.get / project.bible.update，项目内检索用 project.media.search / project.canvas.search；已挂载本地目录/NAS 浏览入库用 localmount.list / localmount.items / localmount.materialize；长文档用 file.read，导出下载卡用 file.export。",
 		},
 		{
 			Name:         "workspace",
-			Aliases:      []string{"工作区", "设置", "偏好", "自动下载", "声音", "提示音", "铃声", "外观", "主题", "代理", "存储", "技能", "插件", "渠道", "联网搜索", "网页", "工作流", "底层接口"},
-			Description:  "工作区设置与偏好、联网搜索与网页读取、第三方 API 渠道与协议插件配置、技能与插件市场及底层业务接口",
-			Instructions: "查询或修改自动下载、视频默认声音、外观主题、完成提示音与提示音样式、画布交互偏好、默认模型、单画布容量上限或网络代理用 workspace.settings.get / workspace.settings.update；联网检索用 web.search，读取公开文档链接用 web.fetch；配置第三方 API 先读文档并查 workspace.channel.list / workspace.channel.probe，再用 workspace.channel.upsert；全新私有协议先用 plugin.protocol.validate / plugin.protocol.try 离线试跑再调用 plugin.protocol.install；装市场/GitHub 技能与插件调用 skill.market.install / skill.github.install / plugin.install。",
+			Aliases:      []string{"工作区", "设置", "偏好", "诊断", "排查", "报错", "云同步", "同步", "团队空间", "个人空间", "会员", "自动下载", "声音", "提示音", "铃声", "外观", "主题", "代理", "存储", "清理", "缓存", "技能", "插件", "渠道", "联网搜索", "网页", "工作流", "底层接口"},
+			Description:  "工作区设置、诊断、存储清理、云同步、联网、渠道/协议插件与技能",
+			Instructions: "设置与偏好用 workspace.settings.get / workspace.settings.update；故障排查用 workspace.diagnose；扫描与清理本地缓存与未引用媒体用 workspace.storage.inspect / workspace.storage.cleanup；画布云同步查 workspace.cloud_sync.status（未登录开 account，已登录用 workspace.cloud_sync.set_space 切空间与算力池，或用 list / push / pull / revisions / restore / remove / purge_trash / preferences 同步画布与偏好，或开 cloud_sync 面板）；联网检索与配置用 web.search / web.fetch / workspace.web_search.configure；第三方渠道用 workspace.channel.list / workspace.channel.probe / workspace.channel.upsert；协议插件先 plugin.protocol.inspect / plugin.protocol.validate / plugin.protocol.try 再 plugin.protocol.install，已装插件查 plugin.catalog，安装用 plugin.install；技能管理与投稿用 skill.catalog / skill.draft / skill.publish.prepare / skill.market.install / skill.github.install。",
 		},
 	}
 }
@@ -68,7 +68,7 @@ func CategoryForOp(id string) string {
 		strings.HasPrefix(id, "canvas.generation.") || strings.HasPrefix(id, "task."):
 		return "generate"
 	case id == "canvas.video.extract_frames" || id == "canvas.video.separate_audio" ||
-		id == "canvas.video.add_label" || id == "canvas.video.split_shots" ||
+		id == "canvas.video.add_label" || id == "canvas.video.proof_reel" || id == "canvas.video.split_shots" ||
 		id == "canvas.image.split_grid" ||
 		id == "canvas.media.upscale" || id == "canvas.video.smart_erase" ||
 		strings.HasPrefix(id, "media."):
@@ -82,7 +82,7 @@ func CategoryForOp(id string) string {
 		strings.HasPrefix(id, "conversation.") || strings.HasPrefix(id, "web.") ||
 		strings.HasPrefix(id, "workspace.") || strings.HasPrefix(id, "plugin."):
 		return "workspace"
-	case strings.HasPrefix(id, "canvas.") || id == "agent.guide":
+	case strings.HasPrefix(id, "canvas.") || strings.HasPrefix(id, "director.") || id == "agent.guide":
 		return "canvas"
 	default:
 		return "workspace"

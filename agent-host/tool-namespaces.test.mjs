@@ -52,6 +52,7 @@ describe('Pi native 7-namespace host tool organization', () => {
     expect(mediaToolNames).toContain('canvas_video_extract_frames');
     expect(mediaToolNames).toContain('canvas_video_separate_audio');
     expect(mediaToolNames).toContain('canvas_video_add_label');
+    expect(mediaToolNames).toContain('canvas_video_proof_reel');
     expect(mediaToolNames).toContain('canvas_video_split_shots');
     expect(mediaToolNames).toContain('canvas_media_upscale');
     expect(mediaToolNames).toContain('canvas_video_smart_erase');
@@ -69,13 +70,15 @@ describe('Pi native 7-namespace host tool organization', () => {
     expect(resolvePaidOpForTool({ name: 'canvas_video_smart_erase', arguments: { eraseType: 'subtitle' } })).toBe('canvas.video.smart_erase');
     expect(resolvePaidOpForTool({ name: 'canvas_ui_control', arguments: { action: 'fit_view' } })).toBe('');
     expect(resolvePaidOpForTool({ name: 'canvas_video_add_label', arguments: { text: 'AI生成' } })).toBe('');
+    expect(resolvePaidOpForTool({ name: 'canvas_video_proof_reel', arguments: { targetDurationSec: 36 } })).toBe('');
 
     const turn = newTurnAccumulator();
     turn.canvasId = 'c1';
     collectTurnEffects(turn, 'canvas.media.upscale', { canvasId: 'c1', revision: 4, nodeId: 'n-up', edgeId: 'e-up' }, 'op-1');
     collectTurnEffects(turn, 'canvas.video.smart_erase', { canvasId: 'c1', revision: 5, nodeId: 'n-er', edgeId: 'e-er' }, 'op-2');
     collectTurnEffects(turn, 'canvas.video.add_label', { canvasId: 'c1', revision: 6, nodeId: 'n-lbl' }, 'op-3');
-    expect(turn.createdNodeIds).toEqual(['n-up', 'n-er', 'n-lbl']);
+    collectTurnEffects(turn, 'canvas.video.proof_reel', { canvasId: 'c1', revision: 7, nodeId: 'n-proof' }, 'op-4');
+    expect(turn.createdNodeIds).toEqual(['n-up', 'n-er', 'n-lbl', 'n-proof']);
     expect(turn.createdEdgeIds).toEqual(['e-up', 'e-er']);
   });
 
@@ -105,6 +108,7 @@ describe('Pi native 7-namespace host tool organization', () => {
       'workspace.settings.get',
       'plugin.catalog',
       'plugin.market.search',
+      'plugin.protocol.inspect',
       'plugin.protocol.validate',
       'plugin.protocol.try',
     ]) {
@@ -119,6 +123,43 @@ describe('Pi native 7-namespace host tool organization', () => {
     expect(resolvePaidOpForTool({ name: 'workspace_settings_update', arguments: { autoDownloadDirectory: '' } })).toBe('');
     expect(resolvePaidOpForTool({ name: 'workspace_settings_update', arguments: { autoDownloadDirectory: '/Users/demo/Exports' } })).toBe('workspace.settings.update');
     expect(resolvePaidOpForTool({ name: 'workspace_settings_update', arguments: { networkProxyMode: 'direct' } })).toBe('workspace.settings.update');
+
+    expect(DEFERRED_HOST_TOOL_LABELS.has('workspace.storage.inspect')).toBe(true);
+    expect(resolveHostToolCategory({ label: 'workspace.storage.inspect' })).toBe('workspace');
+    expect(resolvePaidOpForTool({ name: 'workspace_storage_inspect', arguments: {} })).toBe('');
+    expect(DEFERRED_HOST_TOOL_LABELS.has('workspace.storage.cleanup')).toBe(true);
+    expect(resolveHostToolCategory({ label: 'workspace.storage.cleanup' })).toBe('workspace');
+    expect(resolvePaidOpForTool({ name: 'workspace_storage_cleanup', arguments: { categories: ['temp_files'] } })).toBe('workspace.storage.cleanup');
+
+    for (const cloudReadOp of [
+      'workspace.cloud_sync.status',
+      'workspace.cloud_sync.list',
+      'workspace.cloud_sync.revisions',
+    ]) {
+      expect(DEFERRED_HOST_TOOL_LABELS.has(cloudReadOp)).toBe(true);
+      expect(resolveHostToolCategory({ label: cloudReadOp })).toBe('workspace');
+      expect(resolvePaidOpForTool({ name: cloudReadOp.replace(/\./g, '_'), arguments: {} })).toBe('');
+    }
+    for (const [toolName, expectedOp] of [
+      ['workspace_cloud_sync_restore', 'workspace.cloud_sync.restore'],
+      ['workspace_cloud_sync_remove', 'workspace.cloud_sync.remove'],
+      ['workspace_cloud_sync_purge_trash', 'workspace.cloud_sync.purge_trash'],
+      ['workspace_cloud_sync_set_space', 'workspace.cloud_sync.set_space'],
+    ]) {
+      expect(DEFERRED_HOST_TOOL_LABELS.has(expectedOp)).toBe(true);
+      expect(resolveHostToolCategory({ label: expectedOp })).toBe('workspace');
+      expect(resolvePaidOpForTool({ name: toolName, arguments: {} })).toBe(expectedOp);
+    }
+    expect(DEFERRED_HOST_TOOL_LABELS.has('workspace.cloud_sync.push')).toBe(true);
+    expect(resolvePaidOpForTool({ name: 'workspace_cloud_sync_push', arguments: { canvasId: 'c1', teamId: 'personal' } })).toBe('');
+    expect(resolvePaidOpForTool({ name: 'workspace_cloud_sync_push', arguments: { canvasId: 'c1' } })).toBe('workspace.cloud_sync.push');
+    expect(resolvePaidOpForTool({ name: 'workspace_cloud_sync_push', arguments: { canvasId: 'c1', teamId: 'team_abc' } })).toBe('workspace.cloud_sync.push');
+    expect(DEFERRED_HOST_TOOL_LABELS.has('workspace.cloud_sync.pull')).toBe(true);
+    expect(resolvePaidOpForTool({ name: 'workspace_cloud_sync_pull', arguments: { canvasId: 'c1' } })).toBe('');
+    expect(resolvePaidOpForTool({ name: 'workspace_cloud_sync_pull', arguments: { canvasId: 'c1', forceOverwrite: true } })).toBe('workspace.cloud_sync.pull');
+    expect(DEFERRED_HOST_TOOL_LABELS.has('workspace.cloud_sync.preferences')).toBe(true);
+    expect(resolvePaidOpForTool({ name: 'workspace_cloud_sync_preferences', arguments: { action: 'push' } })).toBe('');
+    expect(resolvePaidOpForTool({ name: 'workspace_cloud_sync_preferences', arguments: { action: 'pull' } })).toBe('workspace.cloud_sync.preferences');
 
     const redacted = redactSensitiveToolArgs({
       name: 'DeepSeek',
@@ -282,4 +323,39 @@ describe('Pi native 7-namespace host tool organization', () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   }, 20000);
+
+  test('DEFAULT_BEEFTV_NAMESPACES stays single-sourced from namespaces.fixture.json and exposes all key capabilities', () => {
+    const fixture = JSON.parse(fs.readFileSync(new URL('./namespaces.fixture.json', import.meta.url), 'utf8'));
+    expect(DEFAULT_BEEFTV_NAMESPACES.map((ns) => ns.name)).toEqual(fixture.map((ns) => ns.name));
+    const allInstructions = DEFAULT_BEEFTV_NAMESPACES.map((ns) => ns.instructions || '').join('\n');
+    for (const toolName of [
+      'canvas_image_split_grid',
+      'canvas_media_upscale',
+      'canvas_video_smart_erase',
+      'media_check',
+      'media_review',
+      'media_transcribe',
+      'canvas_timeline_deliver',
+      'asset_organize',
+      'project_bible_update',
+      'localmount_list',
+      'workspace_web_search_configure',
+      'skill_draft',
+      'plugin_catalog',
+    ]) {
+      expect(allInstructions).toContain(toolName);
+    }
+
+    // Live GET /api/ops feeds Go dotted op IDs into buildHostNamespaceExtensions -> normalizeNamespaces();
+    // verify those instructions are also normalized to Pi underscore tool names.
+    const liveExts = buildHostNamespaceExtensions({ tools: [], namespaces: fixture });
+    const liveInstructions = liveExts.map((ext) => ext.namespace?.instructions || '').join('\n');
+    expect(liveInstructions).toContain('canvas_digest');
+    expect(liveInstructions).toContain('media_check');
+    expect(liveInstructions).toContain('project_bible_update');
+    expect(liveInstructions).toContain('localmount_list');
+    expect(liveInstructions).not.toContain('canvas.digest');
+    expect(liveInstructions).not.toContain('media.check');
+    expect(liveInstructions).not.toContain('project.bible.update');
+  });
 });

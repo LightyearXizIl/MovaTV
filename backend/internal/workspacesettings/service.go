@@ -18,6 +18,11 @@ const (
 	DefaultTaskWorkerConcurrency     = 24
 	MinTaskWorkerConcurrency         = 1
 	MaxTaskWorkerConcurrency         = 100
+	DefaultCloudSyncConcurrency      = 6
+	MinCloudSyncConcurrency          = 1
+	MaxCloudSyncConcurrency          = 12
+	CloseWindowBehaviorTray          = "tray"
+	CloseWindowBehaviorQuit          = "quit"
 	maxAutoDownloadedKeyCache        = 1000
 	subscriberChannelBufferCap       = 16
 )
@@ -30,9 +35,12 @@ type Preferences struct {
 	TaskCompletionSoundPreset string `json:"taskCompletionSoundPreset"`
 	TaskCompletionSoundVolume int    `json:"taskCompletionSoundVolume"`
 	TaskWorkerConcurrency     int    `json:"taskWorkerConcurrency"`
+	CloudSyncConcurrency      int    `json:"cloudSyncConcurrency"`
 	VideoDefaultAudio         string `json:"videoDefaultAudio"`
 	AutoDownloadEnabled       bool   `json:"autoDownloadEnabled"`
 	AutoDownloadCustomDir     string `json:"autoDownloadCustomDir,omitempty"`
+	AutoDownloadUpdates       bool   `json:"autoDownloadUpdates"`
+	CloseWindowBehavior       string `json:"closeWindowBehavior"`
 	CanvasMinimap             bool   `json:"canvasMinimap"`
 	CanvasSnapToGrid          bool   `json:"canvasSnapToGrid"`
 	CanvasShowConnections     bool   `json:"canvasShowConnections"`
@@ -68,6 +76,24 @@ func NormalizeTaskWorkerConcurrency(raw int) (int, bool) {
 	return raw, true
 }
 
+// NormalizeCloudSyncConcurrency validates how many cloud-sync files may transfer at once (1..12).
+func NormalizeCloudSyncConcurrency(raw int) (int, bool) {
+	if raw < MinCloudSyncConcurrency || raw > MaxCloudSyncConcurrency {
+		return 0, false
+	}
+	return raw, true
+}
+
+// NormalizeCloseWindowBehavior validates what happens when the user closes the desktop main window.
+func NormalizeCloseWindowBehavior(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case CloseWindowBehaviorTray, CloseWindowBehaviorQuit:
+		return strings.ToLower(strings.TrimSpace(raw)), true
+	default:
+		return "", false
+	}
+}
+
 // DefaultPreferences returns the canonical default settings for a fresh workspace.
 func DefaultPreferences() Preferences {
 	return Preferences{
@@ -76,9 +102,12 @@ func DefaultPreferences() Preferences {
 		TaskCompletionSoundPreset: "chime",
 		TaskCompletionSoundVolume: DefaultTaskCompletionSoundVolume,
 		TaskWorkerConcurrency:     DefaultTaskWorkerConcurrency,
+		CloudSyncConcurrency:      DefaultCloudSyncConcurrency,
 		VideoDefaultAudio:         "model",
 		AutoDownloadEnabled:       false,
 		AutoDownloadCustomDir:     "",
+		AutoDownloadUpdates:       true,
+		CloseWindowBehavior:       CloseWindowBehaviorTray,
 		CanvasMinimap:             false,
 		CanvasSnapToGrid:          false,
 		CanvasShowConnections:     true,
@@ -95,9 +124,12 @@ type Patch struct {
 	TaskCompletionSoundPreset *string `json:"taskCompletionSoundPreset,omitempty"`
 	TaskCompletionSoundVolume *int    `json:"taskCompletionSoundVolume,omitempty"`
 	TaskWorkerConcurrency     *int    `json:"taskWorkerConcurrency,omitempty"`
+	CloudSyncConcurrency      *int    `json:"cloudSyncConcurrency,omitempty"`
 	VideoDefaultAudio         *string `json:"videoDefaultAudio,omitempty"`
 	AutoDownloadEnabled       *bool   `json:"autoDownloadEnabled,omitempty"`
 	AutoDownloadCustomDir     *string `json:"autoDownloadCustomDir,omitempty"`
+	AutoDownloadUpdates       *bool   `json:"autoDownloadUpdates,omitempty"`
+	CloseWindowBehavior       *string `json:"closeWindowBehavior,omitempty"`
 	CanvasMinimap             *bool   `json:"canvasMinimap,omitempty"`
 	CanvasSnapToGrid          *bool   `json:"canvasSnapToGrid,omitempty"`
 	CanvasShowConnections     *bool   `json:"canvasShowConnections,omitempty"`
@@ -122,7 +154,7 @@ type Snapshot struct {
 // Event is pushed to subscribed UI listeners when preferences change or a
 // background auto-download fails.
 type Event struct {
-	Kind              string    `json:"kind"` // "settings.updated" | "auto_download.error"
+	Kind              string    `json:"kind"` // "settings.updated" | "auto_download.error" | "beeftv.connection_changed"
 	Snapshot          *Snapshot `json:"snapshot,omitempty"`
 	AutoDownloadError string    `json:"autoDownloadError,omitempty"`
 }
@@ -397,6 +429,38 @@ func (s *Service) TaskWorkerConcurrency() int {
 	return DefaultTaskWorkerConcurrency
 }
 
+// CloudSyncConcurrency returns the validated persisted cloud-sync transfer concurrency.
+func (s *Service) CloudSyncConcurrency() int {
+	if s == nil {
+		return DefaultCloudSyncConcurrency
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureLoadedLocked(); err != nil {
+		return DefaultCloudSyncConcurrency
+	}
+	if val, ok := NormalizeCloudSyncConcurrency(s.prefs.CloudSyncConcurrency); ok {
+		return val
+	}
+	return DefaultCloudSyncConcurrency
+}
+
+// CloseWindowBehavior returns the persisted desktop close-button preference ("tray" or "quit").
+func (s *Service) CloseWindowBehavior() string {
+	if s == nil {
+		return CloseWindowBehaviorTray
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureLoadedLocked(); err != nil {
+		return CloseWindowBehaviorTray
+	}
+	if val, ok := NormalizeCloseWindowBehavior(s.prefs.CloseWindowBehavior); ok {
+		return val
+	}
+	return CloseWindowBehaviorTray
+}
+
 // EnsureAutoDownloadRoot returns the validated root folder for auto-downloads.
 func (s *Service) EnsureAutoDownloadRoot() (string, error) {
 	if s == nil {
@@ -450,6 +514,18 @@ func (s *Service) ReleaseAutoDownload(key string) {
 			break
 		}
 	}
+}
+
+// PublishConnectionChanged notifies subscribed UI clients that the BeefTV
+// connection or active workspace space changed (e.g. via assistant or MCP).
+func (s *Service) PublishConnectionChanged() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	subs := s.copySubscribersLocked()
+	s.mu.Unlock()
+	broadcastEvent(subs, Event{Kind: "beeftv.connection_changed"})
 }
 
 // Subscribe registers an SSE listener for preference updates and returns an unsubscribe func.
@@ -532,12 +608,19 @@ func normalizePreferences(in Preferences) Preferences {
 	if concurrency, ok := NormalizeTaskWorkerConcurrency(in.TaskWorkerConcurrency); ok {
 		out.TaskWorkerConcurrency = concurrency
 	}
+	if concurrency, ok := NormalizeCloudSyncConcurrency(in.CloudSyncConcurrency); ok {
+		out.CloudSyncConcurrency = concurrency
+	}
 	switch strings.ToLower(strings.TrimSpace(in.VideoDefaultAudio)) {
 	case "model", "on", "off":
 		out.VideoDefaultAudio = strings.ToLower(strings.TrimSpace(in.VideoDefaultAudio))
 	}
 	out.AutoDownloadEnabled = in.AutoDownloadEnabled
 	out.AutoDownloadCustomDir = strings.TrimSpace(in.AutoDownloadCustomDir)
+	out.AutoDownloadUpdates = in.AutoDownloadUpdates
+	if behavior, ok := NormalizeCloseWindowBehavior(in.CloseWindowBehavior); ok {
+		out.CloseWindowBehavior = behavior
+	}
 	out.CanvasMinimap = in.CanvasMinimap
 	out.CanvasSnapToGrid = in.CanvasSnapToGrid
 	out.CanvasShowConnections = in.CanvasShowConnections
@@ -589,6 +672,13 @@ func applyPatch(current Preferences, patch Patch, dataDir string) (Preferences, 
 		}
 		next.TaskWorkerConcurrency = concurrency
 	}
+	if patch.CloudSyncConcurrency != nil {
+		concurrency, ok := NormalizeCloudSyncConcurrency(*patch.CloudSyncConcurrency)
+		if !ok {
+			return current, validationErr("云同步并发数只支持 1 到 12 的整数")
+		}
+		next.CloudSyncConcurrency = concurrency
+	}
 	if patch.VideoDefaultAudio != nil {
 		val := strings.ToLower(strings.TrimSpace(*patch.VideoDefaultAudio))
 		if val != "model" && val != "on" && val != "off" {
@@ -610,6 +700,16 @@ func applyPatch(current Preferences, patch Patch, dataDir string) (Preferences, 
 			}
 			next.AutoDownloadCustomDir = validated
 		}
+	}
+	if patch.AutoDownloadUpdates != nil {
+		next.AutoDownloadUpdates = *patch.AutoDownloadUpdates
+	}
+	if patch.CloseWindowBehavior != nil {
+		val, ok := NormalizeCloseWindowBehavior(*patch.CloseWindowBehavior)
+		if !ok {
+			return current, validationErr("关闭窗口行为只支持 tray（最小化到后台/托盘）或 quit（直接退出）")
+		}
+		next.CloseWindowBehavior = val
 	}
 	if patch.CanvasMinimap != nil {
 		next.CanvasMinimap = *patch.CanvasMinimap

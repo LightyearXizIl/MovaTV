@@ -1,7 +1,8 @@
 import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
 import { unzipSync } from "fflate";
-import { chromium, type Browser, type Page } from "playwright";
+import { chromium, type Browser, type Locator, type Page } from "playwright";
+import { appChangelogZh } from "@/components/layout/app-changelog.zh";
 import { createModelChannel, defaultConfig } from "@/stores/use-config-store";
 import { readAppGlobalsSource } from "./helpers/app-styles";
 
@@ -36,6 +37,14 @@ function waitForWorkspaceSettingsPatch(page: Page, match: (body: Record<string, 
             return false;
         }
     });
+}
+
+async function enableDeveloperSettings(scope: Locator | Page) {
+    const toggle = scope.getByRole("switch", { name: "开发者与高级配置", exact: true });
+    await toggle.waitFor();
+    if ((await toggle.getAttribute("aria-checked")) !== "true") {
+        await toggle.click();
+    }
 }
 
 let connectionState = "disconnected";
@@ -78,6 +87,8 @@ let workspacePreferences = {
     videoDefaultAudio: "model" as "model" | "on" | "off",
     autoDownloadEnabled: false,
     autoDownloadCustomDir: "",
+    autoDownloadUpdates: true,
+    closeWindowBehavior: "tray" as "tray" | "quit",
     canvasMinimap: false,
     canvasSnapToGrid: false,
     canvasShowConnections: true,
@@ -130,6 +141,8 @@ beforeEach(() => {
         videoDefaultAudio: "model",
         autoDownloadEnabled: false,
         autoDownloadCustomDir: "",
+        autoDownloadUpdates: true,
+        closeWindowBehavior: "tray",
         canvasMinimap: false,
         canvasSnapToGrid: false,
         canvasShowConnections: true,
@@ -394,6 +407,12 @@ beforeAll(async () => {
                     if (typeof body.autoDownloadDirectory === "string") {
                         workspacePreferences.autoDownloadCustomDir = body.autoDownloadDirectory;
                     }
+                    if (typeof body.autoDownloadUpdates === "boolean") {
+                        workspacePreferences.autoDownloadUpdates = body.autoDownloadUpdates;
+                    }
+                    if (body.closeWindowBehavior === "tray" || body.closeWindowBehavior === "quit") {
+                        workspacePreferences.closeWindowBehavior = body.closeWindowBehavior;
+                    }
                     workspaceSettingsRevision += 1;
                 }
                 return ok(buildSnapshot());
@@ -425,6 +444,7 @@ test("account settings opens problem diagnostics as its own section without leav
         await page.goto(server.url.toString());
         await page.getByRole("button", { name: "登录 BeefTV", exact: true }).click();
         const modal = page.locator(".account-settings-modal");
+        await enableDeveloperSettings(modal);
         const diagnostics = modal.getByRole("button", { name: "问题诊断", exact: true });
         const url = page.url();
         await diagnostics.click();
@@ -450,6 +470,7 @@ test("general settings switches network proxy mode, recovers from load errors, a
         await page.getByRole("button", { name: "登录 BeefTV", exact: true }).click();
         const modal = page.locator(".account-settings-modal");
         await modal.waitFor();
+        await enableDeveloperSettings(modal);
         await modal.getByRole("button", { name: "通用设置", exact: true }).click();
         await modal.getByRole("alert").filter({ hasText: "读取网络代理设置失败" }).waitFor();
 
@@ -534,6 +555,7 @@ test("opening sidebar account modal never auto-starts OAuth; explicit login, cha
         await modal.getByText("测试账号").waitFor();
         expect(startCalls).toBe(1);
 
+        await enableDeveloperSettings(modal);
         await modal.getByRole("button", { name: "模型与渠道", exact: true }).click();
         await modal.getByText("模型同步失败").waitFor();
         expect(catalogReads).toBe(1);
@@ -562,6 +584,7 @@ test("catalog_failed keeps authenticated account identity/wallet and retries bac
         expect(await modal.getByRole("button", { name: "余额与用量" }).isDisabled()).toBe(false);
         expect(await modal.innerText()).toContain("模型列表读取失败，请重试");
 
+        await enableDeveloperSettings(modal);
         await modal.getByRole("button", { name: "模型与渠道", exact: true }).click();
         await modal.getByText("模型同步失败").waitFor();
         await modal.getByRole("button", { name: "重试同步", exact: true }).click();
@@ -581,6 +604,7 @@ test("connection_error with catalogFailed=true retries backend finalize from mod
         await page.getByRole("button", { name: "登录 BeefTV", exact: true }).click();
         const modal = page.locator(".account-settings-modal");
         await modal.waitFor();
+        await enableDeveloperSettings(modal);
         await modal.getByRole("button", { name: "模型与渠道", exact: true }).click();
         await modal.getByText("模型同步失败").waitFor();
         await modal.getByRole("button", { name: "重试同步", exact: true }).click();
@@ -658,7 +682,7 @@ test("sidebar project context menu edits, copies, exports and confirms removal o
         });
         await page.goto(new URL("?utility&projectActions", server.url).toString());
         const row = (name: string) => page.getByRole("button", { name, exact: true });
-        const menu = page.getByRole("menu", { name: "项目操作" });
+        const menu = page.getByRole("menu", { name: "画布操作" });
         const open = async (name: string) => {
             await menu.waitFor({ state: "hidden" });
             await row(name).click({ button: "right" });
@@ -699,16 +723,17 @@ test("sidebar project context menu edits, copies, exports and confirms removal o
         expect(await menu.getByRole("menuitem").allTextContents()).toEqual([
             "在新窗口打开",
             "在画布中打开",
+            "移入项目",
             "重命名",
             "创建副本",
             "下载全部素材",
-            "导出项目",
-            "归档项目",
-            "删除项目",
+            "导出画布",
+            "归档画布",
+            "删除画布",
         ]);
         expect(await row("菜单测试项目").locator("..").getAttribute("data-current")).toBe("false");
         await menu.getByRole("menuitem", { name: "重命名" }).click();
-        const rename = page.getByRole("region", { name: "项目列表" }).getByRole("textbox", { name: "重命名项目 菜单测试项目" });
+        const rename = page.getByRole("region", { name: "项目列表" }).getByRole("textbox", { name: "重命名画布 菜单测试项目" });
         await rename.waitFor({ timeout: 2000 });
         expect(await rename.inputValue()).toBe("菜单测试项目");
         expect(await page.getByRole("dialog").count()).toBe(0);
@@ -738,7 +763,7 @@ test("sidebar project context menu edits, copies, exports and confirms removal o
 
         await open("菜单已改名");
         const downloadEvent = page.waitForEvent("download");
-        await menu.getByRole("menuitem", { name: "导出项目" }).click();
+        await menu.getByRole("menuitem", { name: "导出画布" }).click();
         const download = await downloadEvent;
         expect(copies).toHaveLength(1);
         expect(documents.get(copies[0])?.workspaceProjectId).toBe(copies[0]);
@@ -750,16 +775,16 @@ test("sidebar project context menu edits, copies, exports and confirms removal o
         // Legacy child canvas is surfaced as its own independent project in the sidebar and unaffected by deleting the old root.
         expect(await row("测试子画布").isVisible()).toBe(true);
         await open("菜单已改名");
-        await menu.getByRole("menuitem", { name: "删除项目" }).click();
+        await menu.getByRole("menuitem", { name: "删除画布" }).click();
         const dialog = page.getByRole("dialog");
         await dialog.waitFor();
-        expect(await dialog.textContent()).toContain("将删除此项目画布");
+        expect(await dialog.textContent()).toContain("将删除此画布");
         expect(deleted).toEqual([]);
         await dialog.getByRole("button", { name: /取\s*消/ }).click();
         await dialog.waitFor({ state: "hidden" });
         expect(deleted).toEqual([]);
         await open("菜单已改名");
-        await menu.getByRole("menuitem", { name: "删除项目" }).click();
+        await menu.getByRole("menuitem", { name: "删除画布" }).click();
         await dialog.waitFor();
         await dialog.getByRole("button", { name: /删\s*除/ }).click();
         await dialog.waitFor({ state: "hidden" });
@@ -793,10 +818,10 @@ test("sidebar reports a failed project deletion, keeps the project in place, and
         const row = (name: string) => page.getByRole("button", { name, exact: true });
         const remove = async (name: string) => {
             await row(name).click({ button: "right" });
-            await page.getByRole("menu", { name: "项目操作" }).getByRole("menuitem", { name: "删除项目" }).click();
+            await page.getByRole("menu", { name: "画布操作" }).getByRole("menuitem", { name: "删除画布" }).click();
             const dialog = page.getByRole("dialog");
             await dialog.waitFor();
-            expect(await dialog.textContent()).toContain("将删除此项目画布");
+            expect(await dialog.textContent()).toContain("将删除此画布");
             await dialog.getByRole("button", { name: /删\s*除/ }).click();
         };
         await remove("菜单测试项目");
@@ -1040,11 +1065,13 @@ test("sidebar exposes explicit Settings entry opening General/Proxy directly and
         expect(await page.locator('[data-nav-id="settings:storage"]').count()).toBe(0);
         expect(await page.locator('[data-nav-id="agents"]').count()).toBe(0);
 
-        // Explicit Settings button opens unified Settings directly to General (with Network Proxy visible).
+        // Explicit Settings button opens unified Settings directly to General (with Network Proxy behind developer toggle).
         await page.getByRole("button", { name: "设置", exact: true }).click();
         const modal = page.locator(".account-settings-modal");
         await modal.waitFor();
         await modal.getByRole("heading", { name: "通用设置", exact: true }).waitFor();
+        expect(await modal.getByRole("button", { name: "模型与渠道", exact: true }).count()).toBe(0);
+        await enableDeveloperSettings(modal);
         await modal.getByRole("radiogroup", { name: "网络代理" }).waitFor();
 
         const audio = modal.getByRole("radiogroup", { name: "视频默认生成声音" });
@@ -1055,7 +1082,7 @@ test("sidebar exposes explicit Settings entry opening General/Proxy directly and
         expect((await saveAudio).ok()).toBe(true);
         expect(workspacePreferences.videoDefaultAudio).toBe("off");
 
-        // All unified sections are reachable inside the same dialog.
+        // All unified sections are reachable inside the same dialog once developer toggle is enabled.
         for (const label of ["账号与余额", "模型与渠道", "提示词偏好", "存储与缓存", "外部工具 (MCP)", "问题诊断"]) {
             await modal.getByRole("button", { name: label, exact: true }).click();
             await modal.getByRole("heading", { name: label, exact: true }).waitFor();
@@ -1096,6 +1123,7 @@ test("workspace search shortcut preserves an open model service draft", async ()
         await page.keyboard.press("Escape");
         await search.waitFor({ state: "hidden" });
         await page.getByRole("button", { name: "设置", exact: true }).click();
+        await enableDeveloperSettings(page);
         await page.getByRole("button", { name: "模型与渠道", exact: true }).click();
         await page.getByRole("button", { name: "添加模型服务", exact: true }).first().click();
         const name = page.getByRole("textbox", { name: "连接名称", exact: true });
@@ -1115,38 +1143,66 @@ test("workspace search shortcut preserves an open model service draft", async ()
     }
 }, 15000);
 
-test("sidebar utility icons show the shared tooltip above the control", async () => {
+test("sidebar utility bar stays clean when idle, auto-downloads updates to ready capsule, and opens changelog from help menu", async () => {
     const page = await browser.newPage({ viewport: { width: 960, height: 760 } });
     try {
         await page.emulateMedia({ reducedMotion: "reduce" });
         await page.addInitScript(() => {
             if (new URLSearchParams(location.search).has("browser")) return;
-            const update = async () => ({ status: "available", currentVersion: "v2.3.1", latestVersion: "v99.0.0" });
-            window.go = { main: { DesktopApp: { UpdateStatus: update, CheckForUpdate: update, DownloadUpdate: async () => { throw Error("Unexpected download"); }, InstallUpdate: async () => { throw Error("Unexpected install"); } } } } as typeof window.go;
+            let status: Record<string, unknown> = { status: "available", currentVersion: "v2.10.0", latestVersion: "v99.0.0", releaseNotes: "修复若干问题" };
+            (window as unknown as { __downloadCalls?: number }).__downloadCalls = 0;
+            window.go = {
+                main: {
+                    DesktopApp: {
+                        UpdateStatus: async () => status,
+                        CheckForUpdate: async () => status,
+                        DownloadUpdate: async () => {
+                            (window as unknown as { __downloadCalls: number }).__downloadCalls += 1;
+                            status = { status: "ready", currentVersion: "v2.10.0", latestVersion: "v99.0.0", releaseNotes: "修复若干问题" };
+                            return status;
+                        },
+                        InstallUpdate: async () => { throw Error("Unexpected install"); },
+                    },
+                },
+            } as typeof window.go;
         });
         await page.goto(new URL("?utility", server.url).toString());
-        const update = page.getByRole("button", { name: /下载并安装更新/ });
+        // Auto-download transitions available -> ready and shows the compact sidebar restart capsule.
+        const readyCapsule = page.getByRole("button", { name: /新版本 v99\.0\.0 已下载就绪，点击重启更新/ });
+        await readyCapsule.waitFor({ state: "visible" });
+        expect(await page.evaluate(() => (window as unknown as { __downloadCalls?: number }).__downloadCalls)).toBe(1);
+
+        // Help menu exposes changelog at the top with the installed version.
+        await page.getByRole("button", { name: "帮助与反馈" }).click();
+        const changelogItem = page.getByRole("menuitem", { name: new RegExp(`更新日志.*${version}`) });
+        await changelogItem.waitFor({ state: "visible" });
+        await changelogItem.click();
+        const changelogDialog = page.locator(".app-changelog-modal .ant-modal");
+        await changelogDialog.waitFor({ state: "visible" });
+        expect(await changelogDialog.innerText()).toContain(version);
+        await changelogDialog.locator(".ant-modal-close").click();
+        await changelogDialog.waitFor({ state: "hidden" });
+
+        // Theme toggle tooltip still renders cleanly above the control.
         const theme = page.getByRole("button", { name: /切换到[浅深]色模式/ });
         const themeLabel = (await theme.getAttribute("aria-label"))!;
-        for (const [button, label] of [[update, "当前有可用更新"], [theme, themeLabel]] as const) {
-            expect(await button.getAttribute("title")).toBeNull();
-            await button.hover();
-            const tooltip = page.locator(".app-workspace-sidebar-tooltip").getByText(label, { exact: true });
-            await tooltip.waitFor({ state: "visible" });
-            const control = (await button.boundingBox())!;
-            await page.waitForFunction(({ label, controlTop }) =>
-                Array.from(document.querySelectorAll(".app-workspace-sidebar-tooltip .app-workspace-sidebar-tooltip-content")).some((hint) =>
-                    hint.textContent?.trim() === label && hint.getBoundingClientRect().bottom < controlTop,
-                ), { label, controlTop: control.y }, { timeout: 5000 });
-        }
+        expect(await theme.getAttribute("title")).toBeNull();
+        await theme.hover();
+        const tooltip = page.locator(".app-workspace-sidebar-tooltip").getByText(themeLabel, { exact: true });
+        await tooltip.waitFor({ state: "visible" });
+        const control = (await theme.boundingBox())!;
+        await page.waitForFunction(({ label, controlTop }) =>
+            Array.from(document.querySelectorAll(".app-workspace-sidebar-tooltip .app-workspace-sidebar-tooltip-content")).some((hint) =>
+                hint.textContent?.trim() === label && hint.getBoundingClientRect().bottom < controlTop,
+            ), { label: themeLabel, controlTop: control.y }, { timeout: 5000 });
         await theme.click();
         const switchedLabel = themeLabel === "切换到浅色模式" ? "切换到深色模式" : "切换到浅色模式";
         await page.locator(".app-workspace-sidebar-tooltip").getByText(switchedLabel, { exact: true }).waitFor({ state: "visible" });
+
+        // Browser runtime keeps utility row free of any disabled update button.
         await page.goto(new URL("?utility&browser", server.url).toString());
-        const unavailable = page.getByRole("button", { name: "当前环境不支持自动更新" });
-        expect(await unavailable.isDisabled()).toBe(true);
-        await page.locator(".app-workspace-update-trigger").hover();
-        await page.locator(".app-workspace-sidebar-tooltip").getByText("当前环境不支持自动更新", { exact: true }).waitFor({ state: "visible" });
+        await page.getByRole("button", { name: "帮助与反馈" }).waitFor({ state: "visible" });
+        expect(await page.locator(".app-workspace-update-ready-capsule").count()).toBe(0);
     } finally {
         await page.close();
     }
@@ -1572,6 +1628,7 @@ test("connected account balance pane supports direct switch-account, logout, and
         expect(await modal.locator(".account-sound-volume-value").textContent()).toBe("75%");
 
         // Task worker concurrency slider and number input persist taskWorkerConcurrency immediately.
+        await enableDeveloperSettings(modal);
         const concurrencySlider = modal.getByRole("slider", { name: "同时生成任务数滑块" });
         const concurrencyInput = modal.getByRole("spinbutton", { name: "同时生成任务数" });
         await concurrencySlider.waitFor();
@@ -1611,6 +1668,101 @@ test("connected account balance pane supports direct switch-account, logout, and
         await concurrencyInput.blur();
         expect(await concurrencyInput.inputValue()).toBe("32");
         expect(workspacePreferences.taskWorkerConcurrency).toBe(32);
+
+        const autoUpdateSwitch = modal.getByRole("switch", { name: "自动下载更新" });
+        await autoUpdateSwitch.waitFor();
+        expect(await autoUpdateSwitch.getAttribute("aria-checked")).toBe("true");
+        const autoUpdateOffPatch = waitForWorkspaceSettingsPatch(page, (body) => body.autoDownloadUpdates === false);
+        await autoUpdateSwitch.click();
+        expect((await autoUpdateOffPatch).ok()).toBe(true);
+        expect(workspacePreferences.autoDownloadUpdates).toBe(false);
+
+        const closeBehaviorGroup = modal.getByRole("radiogroup", { name: "关闭主窗口时" });
+        await closeBehaviorGroup.waitFor();
+        const quitPatchDone = waitForWorkspaceSettingsPatch(page, (body) => body.closeWindowBehavior === "quit");
+        await closeBehaviorGroup.getByText("直接退出", { exact: true }).click();
+        expect((await quitPatchDone).ok()).toBe(true);
+        expect(workspacePreferences.closeWindowBehavior).toBe("quit");
+    } finally {
+        await page.close();
+    }
+}, 30000);
+
+test("upgrade shows whats-new dialog with direct jump, and ready update floats a restart prompt that dismisses cleanly", async () => {
+    const currentEntry = appChangelogZh.find((entry) => entry.version === version);
+    const generalJump = currentEntry?.featured
+        ? currentEntry.highlights?.find((item) => item.action?.type === "settings" && item.action.section === "general")
+        : undefined;
+    const page = await browser.newPage({ viewport: { width: 1120, height: 780 } });
+    try {
+        await page.emulateMedia({ reducedMotion: "reduce" });
+        await page.addInitScript((appVersion) => {
+            window.localStorage.setItem("beeftv.lastSeenChangelogVersion", "v2.9.5");
+            let status: Record<string, unknown> = { status: "available", currentVersion: appVersion, latestVersion: "v99.1.0", releaseNotes: "- 新增离线预览\n- 优化启动速度" };
+            window.go = {
+                main: {
+                    DesktopApp: {
+                        UpdateStatus: async () => status,
+                        CheckForUpdate: async () => status,
+                        DownloadUpdate: async () => {
+                            status = { status: "ready", currentVersion: appVersion, latestVersion: "v99.1.0", releaseNotes: "- 新增离线预览\n- 优化启动速度" };
+                            return status;
+                        },
+                        InstallUpdate: async () => undefined,
+                    },
+                },
+            } as typeof window.go;
+        }, version);
+        await page.goto(new URL("?shell", server.url).toString());
+
+        const whatsNew = page.locator(".app-changelog-modal .ant-modal");
+        if (currentEntry?.featured && currentEntry.highlights?.length) {
+            // Featured upgrade opens What's New dialog automatically with clickable direct jump.
+            await whatsNew.waitFor({ state: "visible" });
+            expect(await whatsNew.innerText()).toContain("新版功能速览");
+            if (generalJump?.action) {
+                await whatsNew.getByRole("button", { name: generalJump.action.label }).click();
+                await whatsNew.waitFor({ state: "hidden" });
+
+                // Clicking the direct jump opens General Settings immediately and clears seen flag.
+                const settingsModal = page.locator(".account-settings-modal");
+                await settingsModal.waitFor({ state: "visible" });
+                await settingsModal.getByRole("heading", { name: "通用设置", exact: true }).waitFor({ state: "visible" });
+                expect(await page.evaluate(() => window.localStorage.getItem("beeftv.lastSeenChangelogVersion"))).toBe(version);
+                await settingsModal.locator(".ant-modal-close").click();
+                await settingsModal.waitFor({ state: "hidden" });
+            } else {
+                await whatsNew.locator(".ant-modal-close").click();
+                await whatsNew.waitFor({ state: "hidden" });
+                expect(await page.evaluate(() => window.localStorage.getItem("beeftv.lastSeenChangelogVersion"))).toBe(version);
+            }
+        } else {
+            // Non-featured upgrade marks help unread and records seen version when opening changelog.
+            const helpBtn = page.getByRole("button", { name: "帮助与更多" });
+            await helpBtn.waitFor({ state: "visible" });
+            await helpBtn.click();
+            await page.getByRole("button", { name: /更新日志/ }).click();
+            await whatsNew.waitFor({ state: "visible" });
+            expect(await page.evaluate(() => window.localStorage.getItem("beeftv.lastSeenChangelogVersion"))).toBe(version);
+            await whatsNew.locator(".ant-modal-close").click();
+            await whatsNew.waitFor({ state: "hidden" });
+        }
+
+        // Floating ready toast appears after background download finishes; clicking 查看内容 previews release notes.
+        const readyToast = page.locator('[data-slot="desktop-update-ready-toast"]');
+        await readyToast.waitFor({ state: "visible" });
+        expect(await readyToast.innerText()).toContain("v99.1.0");
+        await readyToast.getByRole("button", { name: "查看内容" }).click();
+        await whatsNew.waitFor({ state: "visible" });
+        expect(await whatsNew.innerText()).toContain("新版本已就绪");
+        expect(await whatsNew.innerText()).toContain("新增离线预览");
+        await whatsNew.getByRole("button", { name: "稍后更新" }).click();
+        await whatsNew.waitFor({ state: "hidden" });
+
+        // Dismissing the floating toast keeps the sidebar restart capsule available.
+        await readyToast.getByRole("button", { name: "稍后更新" }).click();
+        await readyToast.waitFor({ state: "hidden" });
+        await page.getByRole("button", { name: /新版本 v99\.1\.0 已下载就绪，点击重启更新/ }).waitFor({ state: "visible" });
     } finally {
         await page.close();
     }

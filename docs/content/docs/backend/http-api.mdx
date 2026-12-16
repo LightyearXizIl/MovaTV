@@ -72,8 +72,10 @@ MiniMax speech 的 OpenAI 音频兼容目录通过 `audioOptions` 提供官方�
 | --- | --- |
 | `/workspace/*` | 本地工作区启动、模型配置、工作区统一偏好与实时同步（`GET/PATCH /workspace/settings`、`GET /workspace/settings/events`）、网络代理偏好（`GET/PUT /workspace/network-proxy`）与 `POST /workspace/model-config/capability` 模型能力草稿规范化（含未保存自定义配置、Seedance 文档化时长/音频/像素下限收紧与 `thinking` 开关） |
 | `/beeftv/connection*` | BeefTV 官方算力连接与账户余额：开始、状态（支持 `refresh=1` 同步实时余额，并返回 `catalogConfigRevision`、`catalogSyncing` 供前端静默热更新官方目录与费用估算；上游失败时返回结构化错误码而非旧摘要）、`POST /beeftv/connection/sync`（带冷却与失败退避的静默目录同步，配合 `X-BeefTV-Catalog-ETag` 变更感知实现无重启无感更新）、取消、断开、读取充值配置（`GET /beeftv/connection/topup/info`，含 `inlineQr` 内联扫码能力标记与 `inAppWindowSupported` 应用内支付窗口能力标记）、创建或恢复订单（`POST /beeftv/connection/topup/checkout`：微信支付与支付宝支持内联扫码时分别返回已校验的 `qrCodeUrl` 或 `qrEmbed` 与 `qrExpiresAt` 供弹窗内直接扫码；国际银行卡及其他渠道在 macOS/Windows 桌面端优先通过应用内独立安全窗口打开同源收银台并返回 `checkoutMode="in_app_window"`，不支持应用内窗口或携带 `forceBrowser=true` 时降级系统浏览器并返回 `checkoutMode="browser"`，未能自动打开时保留 `tradeNo` 并返回 `opened=false` 与 `openError`）、按单号关闭应用内支付窗口（`POST /beeftv/connection/topup/close-window`）、轻量只读状态轮询（`GET /beeftv/connection/topup/status?tradeNo=...`，无上游查单开销并附带 `windowError` 应用内窗口异常提示）、主动查单并更新余额（`POST /beeftv/connection/topup/reconcile`，带 `settled` / `credited` 入账确认）；`POST /beeftv/connection/models` 使用已保存凭据强制刷新并持久化模型目录与报价，成功后移除当前账号目录中已不存在的模型（其他自定义渠道不受影响）；不接受客户端报价，页面收不到密钥 |
+| `/beeftv/membership*` | 云同步会员桌面端直购（与算力余额完全隔离，不扣算力余额、无自动续费）：读取方案/团队/支付方式与近期订单（`GET /beeftv/membership`）、创建微信 Native 或支付宝内嵌扫码订单支持个人 Pro 开通/续费、Studio 新建/续费与团队增购席位（`POST /beeftv/membership/orders/checkout`）、轻量只读状态轮询（`GET /beeftv/membership/orders/status?tradeNo=...`）、主动核实订单并完成生效（`POST /beeftv/membership/orders/reconcile`） |
 | `/canvas-projects/*`, `/projects/*` | 画布、项目、章节、分镜与快照 |
 | `/resources/*` | 本地素材、分片上传和媒体读取 |
+| `/storage/cleanup-preview`, `/storage/cleanup` | 本地存储干跑扫描（按未引用媒体、旧工程压缩包、可重建缓存、临时文件分类统计）与安全清理（云同步或目录迁移进行中返回 409） |
 | `/timeline/render-plan` | 只读编译时间线语义渲染计划：不排队、不落盘、不计费 |
 | `/timeline/renders`、`/timeline/transcriptions` | 本机时间线成片任务与字幕转写任务 |
 | `/depth-captures` | 本机深度动作捕捉任务 |
@@ -102,7 +104,7 @@ MiniMax speech 的 OpenAI 音频兼容目录通过 `audioOptions` 提供官方�
 
 操作 `canvas.project.export` 接收 `canvasId`、`expectedRevision` 和稳定 `operationId`，将已保存的画布与当前工作区已就绪资源导出为 `infinite-canvas` v4 工程 ZIP。返回 `resourceId`、`storageKey`、`fileName`、`mimeType`、`bytes` 和 `sourceRevision`，可通过既有资源下载接口读取；同一操作重试返回原资源。导出不调用付费模型，不创建渲染任务，仍计入本地文件保存额度。单画布导出不携带源文件夹。仅保存在浏览器中的画板和未保存素材须通过画布现有完整备份入口导出；服务端遇到这些引用会明确失败，不生成残缺工程包。
 
-同一工作区成功的 `canvas.project.export`、`file.export` 与已持久化的技能脚本产物回执保留其资源引用，后台不会将其当作无主资源清理。引用校验同时发生在清理快照与最终删除事务中；失败回执、其他工作区和不匹配的资源编号不保留文件。
+同一工作区存活画布最近一份成功的 `canvas.project.export` 回执、存活画布关联的 `file.export` 与已持久化的技能脚本产物回执保留其资源引用，后台不会将其当作无主资源清理；已删除画布的导出包或同一画布被新版导出替换的旧版 `.zip` 会被归类为可清理的旧版导出压缩包，可随后台自动回收或在「设置 → 存储与缓存」手动清理。引用校验同时覆盖存活项目、画布、历史快照、资产库、未删除的创作对话（`creation_conversations`）与助手附件（`assistant_turns`），并在清理快照与最终删除事务中双重核对；已结案的历史任务不再永久锁死已删除素材。
 
 操作 `file.export` 接收 `canvasId`、`fileName`、`content`（UTF-8 文本，不超过 4 MiB）与可选 `mimeType`，将助手产出的剧本、字幕、表格或结构化文本保存为当前工作区自有本地资源并返回 `resourceId`、`storageKey`、`fileName`、`mimeType` 与 `bytes`；本轮聊天记录通过 `outputs` 投影为 `kind: "file"` 交付文件卡片，支持一键下载和正文预览。`file.read` 读取纯扫描/图片型 PDF 时提取页面 JPEG（最多 6 页、长边不超过 1280px、总计不超过 3 MiB），由内置宿主转为多模态图片块交给视觉模型查看。
 
@@ -426,6 +428,16 @@ BeefTV 官方算力素材上传失败时恢复原上传票据，或在生成提�
 
 旧内置 Agent 的 `/agent/*` 端点已随该功能退场，历史运行、偏好和记忆数据仍保留在本地数据库中。通用任务接口会按产品边界拒绝 `cloud_agent`、`cloud_agent_step` 和 `agent_memory_compact`，不会把它们当作普通生成任务执行。
 
+## 网页版运行模式（ProfileWeb）接口补充
+
+当服务端以网页版模式运行时，在既有同源前端能力之外开放以下浏览器工作区路由，并对所有桌面本机专属路由（本地磁盘挂载、网络代理、本地模型配置、本地存储清理、视频画面裁切 `POST /api/resources/:id/crop`、后端抽帧 `POST /api/resources/:id/frames`、分片直传 `/api/resources/uploads*`、深度捕捉、外部 MCP 与本机诊断导出等）统一以 HTTP `403 web_mode_disabled` 拒绝：
+
+- `/api/web-auth/*`（`login` / `callback` / `logout` / `me` / `active-space`）：官方 OAuth PKCE 登录、HttpOnly 会话 Cookie 维护与个人/团队空间切换。
+- `GET /api/web/model-config`：返回脱敏后的官方可用模型目录（不含上游密钥，免除磁盘 I/O）。
+- `GET/PUT /api/web/preferences`：基于安全白名单同步外观、提示音、画布交互偏好与助手快捷指令。
+- `GET /api/cloud-space/status`、`GET /api/web/media/quota`：查询云空间容量、下载流量配额与当月云端媒体处理分钟额度/计费单价。
+- `POST /api/resources/cloud/presign-upload`、`POST /api/resources/cloud/confirm`：基于浏览器计算的文件 `SHA-256` 执行秒传命中或预签名直传对象存储后确认入库；读取图片、海报、预览图与视频流统一复用 `GET /api/resources/:id/file`（按需携带 `?variant=playback` 或 `/asset/...?variant=preview`），由服务端经短效重定向交付。
+
 BeefTV 官方算力连接成功后，同一份企业凭证用于渠道请求和模型目录。企业连接、模型目录、Provider/Protocol 与自定义渠道不受 Agent 退场影响。
 
 BeefTV 官方算力的 Seedance 视频任务由本机后端上传参考素材后再向上游提交链接；浏览器不直接访问该上传接口，也不把整份参考文件放进本地 `/tasks` 请求。本机已保存的参考文件即使工作区已有公开访问地址，也仍由本机后端上传后再提交链接。失败时不会自动重提生成。
@@ -442,10 +454,11 @@ BeefTV 官方算力的 Seedance 视频任务由本机后端上传参考素材后
 
 - `GET /api/cloud-sync/status`：返回账号连接状态、云同步开关、已用/剩余/总容量、云端画布与素材数量、当前设备名和本机已同步画布数；未连接账号时返回 `connected: false` 而非报错。
 - `GET /api/cloud-sync/canvases`：合并本机画布、云端画布列表（自动翻页并过滤远端已删除墓碑）与本机同步水位，返回每张画布的同步状态（`synced | ahead | behind | diverged | local_only | cloud_only`）。
-- `POST /api/cloud-sync/canvases/:id/push`：可选请求体 `{ autoResolve?: boolean, summary?: string }`（默认 `autoResolve: true`）。仅同步画布与画板引用的原始媒体文件（跳过 0 字节占位与本地播放转码副本），按文件修改时间与大小缓存 SHA-256 摘要，分批向云端申请预签名并流式直传对象存储；遇到云端版本冲突（HTTP 409）且开启自动合并时，先拉取最新版与缺失素材，经画布领域接口加锁保存 `before_merge` 本地快照后执行节点/连线/画板三路合并——互不冲突的改动自动合并，同一节点双方同时修改时保留云端主节点并将本地版本放入原生折叠 Frame 容器作为冲突副本，随后重试提交。
-- `POST /api/cloud-sync/canvases/:id/pull`：可选请求体 `{ forceOverwrite?: boolean }`。按需下载缺失素材并逐字节核验 SHA-256 摘要后原子写入本地资源存储（跳过本地播放转码，保留本地视口）；本地存在未同步改动且未强制覆盖时执行三路合并。
+- `POST /api/cloud-sync/canvases/:id/push`：可选请求体 `{ autoResolve?: boolean, summary?: string }`（默认 `autoResolve: true`）。仅同步画布与画板引用的原始媒体文件（跳过 0 字节占位与本地播放转码副本），按文件修改时间与大小缓存 SHA-256 摘要，分批向云端申请预签名并流式直传对象存储；遇到云端版本冲突（HTTP 409）且开启自动合并时，先拉取最新版与缺失素材，经画布领域接口加锁保存 `before_merge` 本地快照后执行节点/连线/画板三路合并——互不冲突的改动自动合并，同一节点双方同时修改时保留云端主节点并将本地版本放入原生折叠 Frame 容器作为冲突副本，随后重试提交。画布推送成功后，以最佳努力模式同步该画布下当前账号私有的轻量内置助手会话快照（剥离内联 base64 图片与本机临时媒体引用，不阻塞画布本身同步）。
+- `POST /api/cloud-sync/canvases/:id/pull`：可选请求体 `{ forceOverwrite?: boolean }`。按需下载缺失素材并逐字节核验 SHA-256 摘要后原子写入本地资源存储（跳过本地播放转码，保留本地视口）；本地存在未同步改动且未强制覆盖时执行三路合并。拉取成功后，自动按需恢复当前账号在该画布下的轻量内置助手会话（团队画布内各成员的助手对话严格按个人账号隔离）。
 - `DELETE /api/cloud-sync/canvases/:id`：移除云端副本并清空本地同步水位，不删除本地画布文件。
 - `GET /api/cloud-sync/canvases/:id/revisions?limit=20`：查询画布云端历史版本列表（版本号、操作者、设备名、摘要与时间）。
 - `POST /api/cloud-sync/canvases/:id/revisions/:rev/restore`：拉取目标历史快照及缺失素材，在本地保存 `before_restore` 快照后恢复画布，并立即以「恢复自 vN」提交为新的云端最新版本，确保其他设备下次拉取时一致收敛。
+- `GET /api/cloud-sync/preferences/status`、`POST /api/cloud-sync/preferences/push`、`POST /api/cloud-sync/preferences/pull`：个人账号级的安全偏好与助手指令同步（严格白名单，仅同步外观主题、提示音、画布交互偏好、助手说明 `AGENTS.md` 与快捷指令 `prompts/*.md`；密钥、API Key、网络代理、本地下载路径、挂载目录、并发档位及自动审批设置严格保留在本机，永不上传）。
 
 对象存储直传与直下严格要求公网 HTTPS 与 COS 允许域名，拒绝内网、回环及链路本地地址，不向对象存储转发账号 Bearer 凭据，且遵循应用内「通用设置 → 网络代理」配置。

@@ -8,6 +8,53 @@ import { getBuiltinModels } from '@earendil-works/pi-ai/providers/all';
 import { normalizeInputModalities } from './extensions/pi-creative-media/media-payload.mjs';
 
 export const SUPPORTED_APIS = ['openai-completions', 'openai-responses', 'anthropic-messages', 'google-generative-ai'];
+const CANONICAL_REASONING_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+
+export function normalizeReasoningEfforts(value) {
+  const rawItems = typeof value === 'string'
+    ? value.split(',')
+    : Array.isArray(value)
+      ? value
+      : [];
+  const present = new Set();
+  for (const raw of rawItems) {
+    const token = typeof raw === 'string'
+      ? raw
+      : raw && typeof raw === 'object'
+        ? (raw.value ?? raw.id ?? '')
+        : '';
+    const norm = String(token || '').trim().toLowerCase();
+    if (norm === 'off' || norm === 'disabled' || norm === 'none') {
+      present.add('none');
+    } else if (CANONICAL_REASONING_EFFORTS.includes(norm)) {
+      present.add(norm);
+    }
+  }
+  return CANONICAL_REASONING_EFFORTS.filter((effort) => present.has(effort));
+}
+
+export function buildThinkingLevelMapFromEfforts(efforts, { api = '', compat = undefined } = {}) {
+  const normalized = normalizeReasoningEfforts(efforts);
+  if (normalized.length === 0) return undefined;
+  const allowed = new Set(normalized);
+  const isAnthropicAdaptive = api === 'anthropic-messages' && compat?.forceAdaptiveThinking === true;
+  const isGoogle = api === 'google-generative-ai';
+  const map = {
+    off: allowed.has('none') ? 'none' : null,
+    minimal: !isAnthropicAdaptive && allowed.has('minimal') ? 'minimal' : null,
+    low: allowed.has('low') ? 'low' : null,
+    medium: allowed.has('medium') ? 'medium' : null,
+    high: allowed.has('high') ? 'high' : null,
+  };
+  if (isGoogle) {
+    map.xhigh = null;
+    map.max = null;
+  } else {
+    if (allowed.has('xhigh')) map.xhigh = 'xhigh';
+    if (allowed.has('max')) map.max = 'max';
+  }
+  return map;
+}
 const QWEN_CATALOG_PROVIDERS = ['qwen-token-plan', 'qwen-token-plan-cn'];
 const CATALOG_PROVIDERS = ['opencode-go', 'opencode', 'deepseek', 'anthropic', 'openai', 'zai', 'google', ...QWEN_CATALOG_PROVIDERS];
 const QWEN_HYBRID_MODEL_RE = /^(?:qwen-?[34]|qwen-(?:plus|max|turbo|flash))(?:$|[-.])/;
@@ -347,6 +394,7 @@ export function collectTurnEffects(turn, opID, result, operationId, { noTurnCanv
       if (result.mutedVideoNodeId) turn.createdNodeIds.push(String(result.mutedVideoNodeId));
       break;
     case 'canvas.video.add_label':
+    case 'canvas.video.proof_reel':
       if (result.nodeId) turn.createdNodeIds.push(String(result.nodeId));
       break;
     case 'canvas.video.split_shots':
@@ -515,10 +563,13 @@ export function turnContextPrefix({ canvasId, selectedNodeIds = [], references =
 // 密钥以环境变量引用形式传入，宿主进程内解析，不写进 auth.json。
 // 从官方 pi-ai 模型目录继承 reasoning、thinkingLevelMap、compat 与 input，再用宿主环境变量覆盖。
 // OpenAI 兼容网关启用 prompt_cache_key 亲和性，由宿主在请求钩子里写入会话 ID。
-export function providerRegistration({ api, baseUrl, modelId, maxTokens, contextWindow, inputModalities }) {
+export function providerRegistration({ api, baseUrl, modelId, maxTokens, contextWindow, inputModalities, reasoningEfforts }) {
   const catalog = findCatalogModel(modelId, api, baseUrl);
   const catalogModel = catalog?.model;
   const catalogCompat = catalog?.sameApi && catalogModel?.compat ? catalogModel.compat : undefined;
+  const declaredEfforts = normalizeReasoningEfforts(reasoningEfforts);
+  const hasDeclaredEfforts = declaredEfforts.length > 0;
+  const declaredHasReasoning = declaredEfforts.some((effort) => effort !== 'none');
   const needsQwenThinkingFallback = api === 'openai-completions' &&
     !catalogCompat?.thinkingFormat &&
     (isQwenHybridThinkingModel(modelId) || (isDashScopeBaseUrl(baseUrl) && !isNonHybridDashScopeModel(modelId)));
@@ -531,6 +582,7 @@ export function providerRegistration({ api, baseUrl, modelId, maxTokens, context
     compat = {
       ...catalogCompat,
       ...(needsQwenThinkingFallback ? { thinkingFormat: 'qwen', supportsReasoningEffort: false } : {}),
+      ...(hasDeclaredEfforts && declaredHasReasoning ? { supportsReasoningEffort: true } : {}),
       ...(needsOpenRouterClaudeCache ? { cacheControlFormat: 'anthropic' } : {}),
       promptCacheKeyMode: 'enabled',
     };
@@ -567,22 +619,26 @@ export function providerRegistration({ api, baseUrl, modelId, maxTokens, context
   } else {
     compat = catalogCompat ? { ...catalogCompat } : undefined;
   }
-  const reasoning = catalogModel
-    ? Boolean(catalogModel.reasoning)
-    : api === 'anthropic-messages'
-      ? inferAnthropicReasoning(modelId)
-      : api === 'google-generative-ai'
-        ? inferGoogleReasoning(modelId)
-        : api === 'openai-responses'
-          ? inferOpenAIResponsesReasoning(modelId)
-          : needsQwenThinkingFallback;
-  const thinkingLevelMap = api === 'google-generative-ai'
-    ? inferGoogleThinkingLevelMap(modelId, catalogModel)
-    : api === 'openai-responses'
-      ? inferOpenAIResponsesThinkingLevelMap(modelId, catalogModel)
-      : catalogModel?.thinkingLevelMap
-        ? structuredClone(catalogModel.thinkingLevelMap)
-        : undefined;
+  const reasoning = hasDeclaredEfforts
+    ? declaredHasReasoning
+    : catalogModel
+      ? Boolean(catalogModel.reasoning)
+      : api === 'anthropic-messages'
+        ? inferAnthropicReasoning(modelId)
+        : api === 'google-generative-ai'
+          ? inferGoogleReasoning(modelId)
+          : api === 'openai-responses'
+            ? inferOpenAIResponsesReasoning(modelId)
+            : needsQwenThinkingFallback;
+  const thinkingLevelMap = hasDeclaredEfforts
+    ? buildThinkingLevelMapFromEfforts(declaredEfforts, { api, compat })
+    : api === 'google-generative-ai'
+      ? inferGoogleThinkingLevelMap(modelId, catalogModel)
+      : api === 'openai-responses'
+        ? inferOpenAIResponsesThinkingLevelMap(modelId, catalogModel)
+        : catalogModel?.thinkingLevelMap
+          ? structuredClone(catalogModel.thinkingLevelMap)
+          : undefined;
   const resolvedContextWindow = Number(contextWindow) > 0
     ? Number(contextWindow)
     : (catalogModel?.contextWindow || 200000);
@@ -637,17 +693,9 @@ const BLOCKED_CUSTOM_HEADERS = new Set([
 // 解析 Go 后端通过 BEEFTV_AGENT_HEADERS 下发的渠道自定义请求头；
 // 仅保留合法 RFC 9110 可见 ASCII 字面键值（避免 Fetch Headers.set 抛 ByteString TypeError），
 // 且不走 pi-ai 的 $ENV / !cmd 解析器。
-export function parseHostHeadersEnv(rawValue = '') {
-  const trimmed = String(rawValue || '').trim();
-  if (!trimmed) return [];
-  let decoded;
-  try {
-    decoded = JSON.parse(trimmed);
-  } catch {
-    return [];
-  }
+export function normalizeHostHeaders(decoded) {
   const pairs = Array.isArray(decoded)
-    ? decoded.map((item) => [item?.name, item?.value])
+    ? decoded.map((item) => (Array.isArray(item) ? [item[0], item[1]] : [item?.name, item?.value]))
     : decoded && typeof decoded === 'object'
       ? Object.entries(decoded)
       : [];
@@ -673,6 +721,18 @@ export function parseHostHeadersEnv(rawValue = '') {
     if (result.length >= 32) break;
   }
   return result;
+}
+
+export function parseHostHeadersEnv(rawValue = '') {
+  const trimmed = String(rawValue || '').trim();
+  if (!trimmed) return [];
+  let decoded;
+  try {
+    decoded = JSON.parse(trimmed);
+  } catch {
+    return [];
+  }
+  return normalizeHostHeaders(decoded);
 }
 
 // providerUnavailableReason 给出机器可读原因，交给后端的状态投影使用。

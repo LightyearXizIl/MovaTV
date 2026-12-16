@@ -49,7 +49,7 @@ func registerAgentProxyTurnRoutes(
 		if _, allowed := requireOwnedCanvas(c, payload.CanvasID); !allowed {
 			return
 		}
-		revision, err := svc.AssistantTurns().Undo(c.GetString("agentUserId"), payload.CanvasID, c.Param("turnId"))
+		revision, err := svc.AssistantTurns().UndoContext(c.Request.Context(), c.GetString("agentUserId"), payload.CanvasID, c.Param("turnId"))
 		if err != nil {
 			var turnErr *app.AssistantTurnError
 			if errors.As(err, &turnErr) {
@@ -132,6 +132,7 @@ func registerAgentProxyTurnRoutes(
 		}
 		payload.ProposalID = c.Param("proposalId")
 		payload.AutoBudget = autoBudget
+		payload.Context = c.Request.Context()
 		if autoBudget {
 			payload.CreateMandate = nil
 		}
@@ -185,7 +186,7 @@ func registerAgentProxyTurnRoutes(
 			fail(c, http.StatusBadRequest, app.BadAuthRequest("生成单标识无效"))
 			return
 		}
-		result, err := svc.ApproveGenerationOrder(c.GetString("agentUserId"), c.Param("proposalId"), "ui")
+		result, err := svc.ApproveGenerationOrderContext(c.Request.Context(), c.GetString("agentUserId"), c.Param("proposalId"), "ui")
 		if err != nil {
 			failAssistantProposal(c, err)
 			return
@@ -200,7 +201,7 @@ func registerAgentProxyTurnRoutes(
 		if !guard(c, true) {
 			return nil, false
 		}
-		if host != nil {
+		if host != nil && !host.IsMultiTenant() {
 			if state := host.State(); (state.Starting || state.Running) && !state.TestOwned {
 				if provider, reason := host.ResolveProvider(); reason == "" {
 					if _, ensureErr := host.EnsureFresh(c.Request.Context(), provider, hostOpsURL(c), launchToken(c)); ensureErr != nil {
@@ -258,7 +259,7 @@ func registerAgentProxyTurnRoutes(
 			fail(c, http.StatusBadRequest, app.BadAuthRequest("助手权限无效"))
 			return nil, false
 		}
-		if err := svc.ValidateAssistantAttachments(c.GetString("agentUserId"), payload.CanvasID, payload.Attachments); err != nil {
+		if err := validateAssistantAttachmentsContext(c.Request.Context(), svc, c.GetString("agentUserId"), payload.CanvasID, payload.Attachments); err != nil {
 			fail(c, http.StatusBadRequest, app.BadAuthRequest(err.Error()))
 			return nil, false
 		}
@@ -271,7 +272,7 @@ func registerAgentProxyTurnRoutes(
 		}
 		// 额外素材/画布引用必须由界面明确请求：这里校验归属，校验不过就整轮拒绝，
 		// 不把「模型说可以读」当成授权。
-		references, refErr := normalizeAssistantReferences(svc, c.GetString("agentUserId"), payload.References)
+		references, refErr := normalizeAssistantReferencesContext(c.Request.Context(), svc, c.GetString("agentUserId"), payload.References)
 		if refErr != nil {
 			fail(c, http.StatusBadRequest, app.BadAuthRequest(refErr.Error()))
 			return nil, false
@@ -311,7 +312,7 @@ func registerAgentProxyTurnRoutes(
 		input.PermissionMode = assistantturns.Mode(payload.PermissionMode)
 		input.SkillPins = pins
 		c.Header("X-Beeftv-Turn-Admission", "unknown")
-		revisionBefore, snapshotErr := svc.BeginAssistantTurn(c.GetString("agentUserId"), payload.CanvasID, turnID, input)
+		revisionBefore, snapshotErr := svc.AssistantTurns().BeginContext(c.Request.Context(), c.GetString("agentUserId"), payload.CanvasID, turnID, input)
 		if snapshotErr != nil {
 			// No request has reached the host, even if saving the turn snapshot
 			// failed ambiguously. There can be no model or operation to recover.
@@ -322,9 +323,17 @@ func registerAgentProxyTurnRoutes(
 		c.Header("X-Beeftv-Turn-Admission", "admitted")
 		svc.SupportTrace().Event(c.Request.Context(), "assistant.turn", supporttrace.Fields{UserID: c.GetString("agentUserId"), CanvasID: payload.CanvasID, TurnID: turnID, SessionID: payload.SessionID, Reason: "turn_opened"})
 		forwarded, err := withTurnEnvelope(body, turnID, revisionBefore, references, input.PermissionMode)
+		if err == nil && IsWebModeRequest(c) {
+			forwarded, err = buildWebAssistantTurnEnvelope(c, forwarded)
+		}
 		if err != nil {
-			settleAssistantTurn(turnID, svc)
+			settleAssistantTurnContext(c, payload.CanvasID, turnID, svc)
 			c.Header("X-Beeftv-Turn-Admission", "rejected")
+			var appErr *app.AppError
+			if errors.As(err, &appErr) {
+				failService(c, appErr)
+				return nil, false
+			}
 			fail(c, http.StatusBadRequest, app.BadAuthRequest("请求体不是合法 JSON"))
 			return nil, false
 		}
@@ -349,7 +358,7 @@ func registerAgentProxyTurnRoutes(
 		settle := false
 		defer func() {
 			if settle {
-				settleAssistantTurn(turnID, svc)
+				settleAssistantTurnContext(c, prepared.canvasID, turnID, svc)
 			}
 		}()
 		// 上游请求与浏览器连接解耦：用户中途关页面/点停止不能让已经保存的写入丢掉回合归属。
@@ -521,7 +530,7 @@ func registerAgentProxyTurnRoutes(
 		if _, allowed := requireOwnedCanvas(c, payload.CanvasID); !allowed {
 			return
 		}
-		if err := svc.ValidateAssistantAttachments(c.GetString("agentUserId"), payload.CanvasID, payload.Attachments); err != nil {
+		if err := validateAssistantAttachmentsContext(c.Request.Context(), svc, c.GetString("agentUserId"), payload.CanvasID, payload.Attachments); err != nil {
 			fail(c, http.StatusBadRequest, app.BadAuthRequest(err.Error()))
 			return
 		}
@@ -532,7 +541,7 @@ func registerAgentProxyTurnRoutes(
 				payload.References = append(payload.References, assistantReference{Kind: "resource", ID: strings.TrimSpace(a.ResourceID)})
 			}
 		}
-		refs, err := normalizeAssistantReferences(svc, c.GetString("agentUserId"), payload.References)
+		refs, err := normalizeAssistantReferencesContext(c.Request.Context(), svc, c.GetString("agentUserId"), payload.References)
 		if err != nil {
 			fail(c, http.StatusBadRequest, app.BadAuthRequest(err.Error()))
 			return
@@ -642,6 +651,15 @@ func settleAssistantTurn(turnID string, svc assistantTurnFinalizer) {
 	}
 }
 
+func settleAssistantTurnContext(c *gin.Context, canvasID, turnID string, svc assistantTurnFinalizer) {
+	settleAssistantTurn(turnID, svc)
+	if deps, okDeps := runtimeDependencies(c); okDeps && deps.CloudSpace != nil {
+		if p, hasP := WebPrincipalFromContext(c); hasP {
+			deps.CloudSpace.ScheduleCanvasSessionsPush(c.Request.Context(), p.User.ID, p.EffectiveTeamID, canvasID)
+		}
+	}
+}
+
 // failAssistantProposal 投影确认生成方案时的失败：回合不存在或已变化（404/409）、
 // 方案已变化、已撤销或参数无效（操作层 409/412/400）都不是服务内部错误。
 func failAssistantProposal(c *gin.Context, err error) {
@@ -660,4 +678,13 @@ func failAssistantProposal(c *gin.Context, err error) {
 		return
 	}
 	failService(c, err)
+}
+
+func validateAssistantAttachmentsContext(ctx context.Context, svc agentProxyService, userID, canvasID string, items []app.AssistantAttachment) error {
+	if ctxVal, ok := svc.(interface {
+		ValidateAssistantAttachmentsContext(context.Context, string, string, []app.AssistantAttachment) error
+	}); ok {
+		return ctxVal.ValidateAssistantAttachmentsContext(ctx, userID, canvasID, items)
+	}
+	return svc.ValidateAssistantAttachments(userID, canvasID, items)
 }

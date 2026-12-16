@@ -7,7 +7,6 @@ import { CanvasNodeContent } from "@/components/canvas/canvas-node-content";
 import { canvasThemes } from "@/lib/canvas-theme";
 import { CanvasNodeType, type CanvasNodeData } from "@/types/canvas";
 import { resolveAddNodeMenuCommands, type AddNodeMenuContext } from "@/lib/canvas/tool-registry";
-import { DIRECTOR_3D_PLUGIN_ID } from "@/lib/plugins/builtin/director-3d-plugin";
 import { createRef } from "react";
 
 const commands: CanvasCreateCommand[] = [
@@ -29,6 +28,13 @@ describe("BeefTV freeform canvas empty state", () => {
         // 空状态只是视觉引导，不能把中心空白区域标成 no-zoom，否则会吞掉
         // InfiniteCanvas 用来打开 LibTV 添加节点面板的双击事件。
         expect(markup).not.toContain("data-canvas-no-zoom");
+    });
+
+    test("renders a quiet director-preparing pill and suppresses idle hints while assistant is working", () => {
+        const markup = renderToStaticMarkup(<CanvasFreeformEmptyState commands={commands} assistantWorking />);
+        expect(markup).toContain("导演正在为你搭建画布与分镜…");
+        expect(markup).not.toContain("双击画布");
+        expect(markup).not.toContain("点击可显示/隐藏画布上的连线");
     });
 
     test("does not reintroduce quick starts when an optional command is unavailable", () => {
@@ -55,7 +61,7 @@ describe("BeefTV freeform canvas empty state", () => {
         expect(markup).not.toContain("6 积分");
     });
 
-    test("renders the primary nodes without 3D director by default and preserves resource entries", () => {
+    test("renders the primary nodes including V2 3D director natively in professional mode and preserves resource entries", () => {
         const noop = () => {};
         const context: AddNodeMenuContext = {
             workspaceMode: "professional",
@@ -71,18 +77,17 @@ describe("BeefTV freeform canvas empty state", () => {
             ...command, onClick: () => command.run(context),
         }))} />);
         const labels = [...markup.matchAll(/<button[^>]* title="([^"]+)"/g)].map(match => match[1]);
-        expect(labels).toEqual(["图片", "视频", "文本", "音频", "分镜脚本", "上传", "主体卡 / 角色卡", "从生成历史选择", "素材库"]);
+        expect(labels).toEqual(["图片", "视频", "文本", "音频", "3D 导演片场", "分镜脚本", "上传", "主体卡 / 角色卡", "从生成历史选择", "素材库"]);
         expect(markup).not.toContain("添加节点");
         expect(markup).not.toContain("搜索节点");
     });
 
-    test("exposes the director entry only when the 3D director plugin is enabled in professional mode", () => {
+    test("exposes the native director entry in professional mode and hides it in simple mode", () => {
         let opened = false;
         const noop = () => {};
         const context: AddNodeMenuContext = {
             workspaceMode: "professional",
             isProjectLinked: false,
-            enabledPluginIds: new Set([DIRECTOR_3D_PLUGIN_ID]),
             handlers: {
                 onAddText: noop, onAddImage: noop, onAddVideo: noop, onAddAudio: noop, onAddScript: noop,
                 onAddFolder: noop, onAddDrawing: noop, onAddWorkflow: noop, onAddExtensionNode: noop,
@@ -95,7 +100,6 @@ describe("BeefTV freeform canvas empty state", () => {
         expect(director?.badge).toBeUndefined();
         director?.run(context);
         expect(opened).toBe(true);
-        expect(resolveAddNodeMenuCommands({ ...context, enabledPluginIds: new Set() }).some((command) => command.id === "director")).toBe(false);
         expect(resolveAddNodeMenuCommands({ ...context, workspaceMode: "simple" }).some((command) => command.id === "director")).toBe(false);
     });
 });

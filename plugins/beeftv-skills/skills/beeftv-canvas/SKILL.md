@@ -1,6 +1,6 @@
 ---
 name: beeftv-canvas
-description: 当任务要读取、整理、生成、审片或交付 BeefTV 画布内容时使用，涵盖 7 个能力域发现、节点与分镜读写、首尾帧/尾帧接镜、视频抽帧和成片导出。连接的是本机正在运行的 BeefTV 桌面工作区。
+description: 当外部 MCP / CLI Agent 要读取、整理、生成、审片或交付本机正在运行的 BeefTV 桌面画布工作区内容时使用，涵盖 7 个能力域发现、节点与分镜读写、首尾帧/尾帧接镜、视频抽帧和成片导出。不适合配置第三方私有协议插件（走 beeftv-ecosystem）或离线搜索/投稿市场技能（走 find-beeftv-skill / publish-beeftv-skill）。
 ---
 
 # BeefTV 画布工作方法
@@ -11,13 +11,13 @@ BeefTV 画布是一份可编辑的节点图。你通过本地工具读写用户�
 
 BeefTV 将全部能力统一归入 7 个命名空间，避免一次性把上百个底层接口塞满上下文：
 
-1. `canvas`：画布摘要（`canvas.digest`）、节点与连线读写、定位移动、界面视图引导（`canvas.ui.control`：聚焦/选中节点、缩放适配、打开或跳转时间线播放头、打开节点预览与面板）、素材绑定与外部改动撤销。
+1. `canvas`：画布摘要（`canvas.digest`）、节点与连线读写、定位移动、界面视图引导（`canvas.ui.control`：聚焦/选中节点、缩放适配、打开或跳转时间线播放头、打开节点预览/云同步弹窗与设置分区）、3D 导演片场 V2（`director.stage.create` / `director.cast.block` / `director.camera.direct` / `director.stage.inspect` / `director.export.pack` / `director.prop.generate_3d`）、素材绑定与外部改动撤销。
 2. `storyboard`：分镜脚本准备（`canvas.script.prepare`）与按行增删改。
-3. `generate`：模型目录（`model.catalog`）、节点参数与首尾帧绑定配置（`canvas.node.configure` / `canvas.nodes.configure`）、生成提案/提交/原地重做与任务等待。
+3. `generate`：模型目录（`model.catalog`）、节点参数与首尾帧绑定配置（`canvas.node.configure` / `canvas.nodes.configure`，与界面 1:1 覆盖图片/视频/音频全量参数，含 `audioVoice`、`audioEmotion`、`audioSpeed`、`audioPitch`、`audioVolume`、`audioInstructions`、`audioRefText`、`audioLanguage`、`audioFormat`、`audioSampleRate`、`audioOperation`）、生成提案/提交/原地重做与任务等待。
 4. `media`：视频抽首尾帧建画布图片节点（`canvas.video.extract_frames`）、音画分离（`canvas.video.separate_audio`）、免费本地合规标识角标（`canvas.video.add_label`）、AI 画质超分（`canvas.media.upscale`）、视频智能擦除/去字幕/去水印/隐私打码（`canvas.video.smart_erase`）、媒体概览/抽帧看图/黑场静音检测/连续审片与转写。
 5. `timeline`：时间线编排、局部刷新重做镜头、免费本地渲染、一键成片交付（`canvas.timeline.deliver`）与可编辑工程 ZIP 导出。
-6. `library`：素材库与项目检索、创作设定集（Creative Bible）、本地文档分页读取与文件导出。
-7. `workspace`：联网搜索与公开网页读取（`web.search` / `web.fetch`）、第三方 API 渠道与声明式协议插件配置、已安装技能与市场/GitHub 安装、社区插件安装、画布工作流及底层业务接口。
+6. `library`：素材库与项目检索、批量整理文件夹/分类/标签与入库状态（`asset.organize`）、创作设定集（Creative Bible）、本地文档分页读取与文件导出。
+7. `workspace`：工作区设置与偏好（`workspace.settings.get` / `workspace.settings.update`，含 `cloudSyncConcurrency`）、环境与任务报错只读排查（`workspace.diagnose`，当生成、导出或本地预览报错时优先调它检查磁盘/FFmpeg/代理与近期失败日志根因并给出修复建议）、本地存储扫描与分类清理（`workspace.storage.inspect` 只读干跑 / `workspace.storage.cleanup` 经确认清理未引用素材、旧版导出压缩包、可重建缓存与临时文件）、画布云同步与空间/算力池切换（`workspace.cloud_sync.status` / `list` / `push` / `pull` / `revisions` / `restore` / `remove` / `purge_trash` / `preferences` / `set_space`）、联网搜索与公开网页读取（`web.search` / `web.fetch`）、第三方 API 渠道与声明式协议插件配置、已安装技能与市场/GitHub 安装、社区插件安装、画布工作流及底层业务接口。
 
 如何查找不在默认列表里的工具：
 - **外部 MCP 客户端**：默认直接提供 15 个高频核心工具（工具名统一使用下划线，如 `canvas_digest`、`canvas_nodes_configure`，同时兼容旧的点号调用），外加 `beeftv_discover` 与 `beeftv_call`。先调 `beeftv_discover`（无参看 7 个分类概览；按 `category` / `query` / `readOnly` 查参数结构），再用 `beeftv_call` 调用具体操作（传 `args`，`tool` 参数同时接受点号与下划线 ID）或底层接口（传 `path` / `query` / `body` / `filePath`）。
@@ -25,12 +25,16 @@ BeefTV 将全部能力统一归入 7 个命名空间，避免一次性把上百�
 
 配套官方创作技能（按场景按需加载，不必全部预读）：
 - `beeftv-canvas-guide`：BeefTV 画布快捷键、界面入口、提示词增强开关、常见排障与界面面板带路说明。
+- `beeftv-director-stage`：V2 3D 导演片场工作流——单图云端 3D 重建（默认，支持切本地免费深度）、混元 3D 道具生成（`hy-3d-3.6-flash` / `hy-3d-3.6`）、多镜连贯导出（`sequence: true`）、云端 `wand-vega-previs-1.0-*` 一键预演与「精修高清首帧 + 电影成片」两步法导出。
 - `beeftv-director-styles`：5 套旗舰导演风格包（电影实拍、暗黑奇幻、自然科技纪录、皮克斯3D反转、人物微纪录）与去 AI 味守则。
 - `beeftv-h3-prompt`：MiniMax H3 / H3 Max 英文结构化音视频提示词与五种生成模式配法。
+- `beeftv-happywan-prompt`：HappyWan（`happywan` / `happywan-prime`）2–45s 长镜、`replace_element` 换角换物与多模态参考配法。
+- `beeftv-seedance25-prompt`：Seedance 2.5（`seedance-2.5` / `seedance-2.5-flash`）480p 试样升清两阶段工作流与原生音画开关契约。
 - `beeftv-seed-audio-prompt`：Seed Audio 1.5 全能音频、视频配音（禁写 `@视频`）、分轨与 30 语种视频译制提示词契约。
 - `beeftv-seedream-prompt`：Seedream 5.0 / 5.5 自然语言出图、引号锁字、单轮单改、透明底与图层拆分契约。
 - `beeftv-wan3-prompt`：阿里云万相 Wan 3.0 音视频分镜契约（图/视/音分开编号、负向写正文、无台词无 BGM 显式声明）。
-- `beeftv-kling3-prompt`：可灵 Kling 3.0 单镜与自定义多镜（`multi_prompt`）互斥契约及主体音色绑定。
+- `beeftv-kling3-prompt`：可灵 Kling 3.0 单镜音视频提示词与主体参考绑定契约（BeefTV 当前走单镜模式，严禁把 JSON 塞进 `prompt`）。
+- `beeftv-kling4-prompt`：可灵 Kling 4.0 / 4.5 Preview（`kling-4.0` / `kling-4.5-preview`）3–45s 高动态物理运镜、关键帧图生、480p 样片转 1080p 正片与常驻原生声效边界契约。
 - `beeftv-climax-first`：高潮镜先行、免费抽首尾帧、再用 L2V/FL2V 倒推铺垫与 I2V 顺接结尾的双向接镜流程。
 - `beeftv-media-review`：最低必要媒体取证、先事实后结论审片与单镜原地修复。
 - `beeftv-timeline-deliver`：按实际时长排轨、旁白静音精剪、多行字幕与一键成片交付。
@@ -61,7 +65,8 @@ BeefTV 将全部能力统一归入 7 个命名空间，避免一次性把上百�
 
 - 制作含跨镜主角、核心产品或主场景的多镜头短片时，内置助手优先调用 `skill_load(id="14811816970252")` 读取「剧本资产视频一条龙创作」技能（外部 MCP 按同样原则执行）：先在画布左侧建并验收「角色定妆三视图 / 场景画风锚点图」，连线锁定全部首帧并逐张质检修瑕，过关后再生成视频、统一音色旁白与情绪匹配 BGM，避免人物漂移或瑕疵流入昂贵视频。
 - 新短片一次调用 `canvas.script.prepare` 提交分镜与可选首帧/视频草稿模板；单镜修改用 `canvas.script.row.update` 同步未手改草稿。
-- 需要从已生成视频里取首帧/尾帧做前后接镜时，调 `canvas.video.extract_frames`（本地免费 FFmpeg，支持 `preset: "first" | "last" | "first_last"` 或 `timesMs`），会在画布上直接建好就绪图片节点；需要分离人声/伴奏或拆出静音画面时调 `canvas.video.separate_audio`。
+- 制作多集连载短剧/漫剧项目时，统一复用纯画布核心能力编排（不维护平行侧栏表单）：用 `project.bible.get` / `project.bible.update` 维护跨集视觉圣经与世界观，用 `asset.entity.upsert`（支持 `placeOnCanvas` 与版本锁定）统一管理角色/场景/道具主体卡与音色定妆，用 `canvas.script.prepare` + `canvas.edge.create` 在画布铺出「角色定妆/拆分图 → 首帧 → 视频 → 配音/BGM」完整连线工作流，最后配合 `media.check` / `media.review` / `media.transcribe` / `canvas.video.add_label` / `canvas.video.proof_reel` 与 `canvas.timeline.deliver` 完成 0 元体检与成片交付。
+- 需要从已生成视频里取首帧/尾帧做前后接镜时，调 `canvas.video.extract_frames`（本地免费 FFmpeg，支持 `preset: "first" | "last" | "first_last"` 或 `timesMs`），会在画布上直接建好就绪图片节点；需要分离人声/伴奏或拆出静音画面时调 `canvas.video.separate_audio`；需要为过审/存证合成 30–45s AI 制作过程证明视频时调免费本地工具 `canvas.video.proof_reel`。所有画布派生视频/音频节点（含 `video_label`、`separated_audio`、`video_shot`、`proof_reel`）可直接送入 `canvas.timeline.update` / `canvas.timeline.deliver` 剪辑，无需额外转存素材库。
 - 需要对成图/成片做 AI 画质超分（`canvas.media.upscale`，默认优先自部署高性价比超分：视频 `FlashVSR+` / 图片 `SeedVR2`）或视频去字幕/去水印/隐私打码（`canvas.video.smart_erase`，去文字/角标水印优先传 `eraseMethod: "custom"` + 归一化 `region` + `watermarkModel: "basic"`）时，可先传 `estimateOnly: true` 免费询价，再走正式提交（内置助手自动走统一花费审批，外置 MCP 携带稳定 `operationId` 后用 `task.wait` 等待）。
 - **高频王牌提效链路**：
   - **480p 试样锁表演 → AI 超分 2× 升 1080p**：高单价/复杂动作视频先跑 480p 试样验收表演与构图，确认过关后直接调 `canvas.media.upscale` 升至 1080p，保住已通过演技并显著降低抽卡成本；
@@ -76,7 +81,7 @@ BeefTV 将全部能力统一归入 7 个命名空间，避免一次性把上百�
 
 - 产物落盘后用媒体工具核对实际画面与声音，不把任务成功当成质量合格：`media_overview` 先取 `version`，再按最低必要原则用 `media_inspect`（图片/抽帧/片段；外部 MCP 调用 `mode=video` 时会同时返回本机只读临时视频路径 `localFilePath`，支持读取本地视频的客户端如 Antigravity 可直接打开观看连续画面）、`media_check`（黑场/静音）、`media_review`（连续动作或声音，单次不超过 15 秒）。
 - 等待生成或渲染任务时优先直接调用 `task_wait`（外部 MCP 默认分段等待 60 秒、上限 90 秒并发送进度通知，任务完成会立刻返回；超时返回 `pending: true` 时继续等待原任务，不重复提交）。
-- 优先一次 `canvas.timeline.deliver` 完成时间线保存、免费本地渲染与成片节点绑定；只重做单镜且剪辑结构不变时传 `refreshNodeIds` 局部刷新。
+- 外部 MCP 可一次调用 `canvas.timeline.deliver` 完成时间线保存、免费本地渲染与成片节点绑定；内置助手使用 `canvas.timeline.update` + `canvas.timeline.render`（必要时再调 `canvas.project.export`）；只重做单镜且剪辑结构不变时传 `refreshNodeIds` 局部刷新。
 - 交付前检查成片本身并核对可编辑工程 ZIP 回执；没检查的项目如实说明，不承诺尚未完成或未验证的交付。
 
 ## 出错与定制
@@ -84,3 +89,9 @@ BeefTV 将全部能力统一归入 7 个命名空间，避免一次性把上百�
 - 版本冲突重读再试；参数被拒只修正对应字段；只读或权限限制如实说明，不尝试绕过。
 - 底层能力（文件夹、风格库、角色库、画布工作流、超分/去字幕能力查询、插件与模型渠道配置）统一经 `beeftv_discover` + `beeftv_call`（内置助手为 `business_list` + `business_call`）按分类按需调用。
 - 修改模型渠道、安装或更新插件等高影响操作前先说明变更并等用户确认，不回显密钥。
+
+## 网页版边界（Pro / Studio 会员）
+
+- 网页版（**[web.beeftv.cn](https://web.beeftv.cn)** 浏览器端）直接登录并连接同一云空间（个人空间与已加入的 Studio 团队空间；支持从零新建纯云端项目，无需先安装桌面端），内置创作助手可直接读写云端画布、发起云端生成（AI 模型生成单独按算力余额结算），并在云端完成多轨时间线合成导出、自动字幕转写、音画分离、片段裁剪/合并与浏览器切点 + 云端拆镜。
+- 网页版会员自带每月云端影音处理分钟额度：**Pro 个人版 `60 分钟/月`**、**Studio 团队版 `300 分钟/月`（团队共享）**，用尽后按分钟从对应个人/团队算力余额结算（标准合成 `¥0.25/分` · 极速合成 `¥0.65/分` · 云剪辑 `¥0.15/分` · 转写 `¥0.15/分`）；桌面端本地 FFmpeg 剪辑导出始终免费。
+- 网页版中，视频画面裁切（`video.crop` / `POST /resources/:id/crop`）、本机文件夹 / NAS 挂载、本地 Whisper 离线转写、自定义模型渠道、本地插件安装及外部 MCP 客户端配对均不可用（`403 web_mode_disabled`）；调用 `canvas.timeline.deliver` 等云端合成渲染时，内置助手仍须经用户确认后再提交。

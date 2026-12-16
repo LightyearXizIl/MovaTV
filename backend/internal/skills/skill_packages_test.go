@@ -293,8 +293,8 @@ func TestBuiltinSeedSkillsIncludeLuckyPlusOnePackagesAndAuxiliaryFiles(t *testin
 	if err != nil {
 		t.Fatalf("AddedSkills: %v", err)
 	}
-	if len(addedByDefault) != 20 {
-		t.Fatalf("AddedSkills count = %d, want 20 default-added skills (3 lucky加一 + 17 official BeefTV)", len(addedByDefault))
+	if len(addedByDefault) != 24 {
+		t.Fatalf("AddedSkills count = %d, want 24 default-added skills (3 lucky加一 + 21 official BeefTV)", len(addedByDefault))
 	}
 
 	expected := []struct {
@@ -784,6 +784,27 @@ func TestBuiltinSeedCommercialH3SkillsLoadAndValidateCleanly(t *testing.T) {
 			contains:     []string{"media.overview", "media.check", "media.transcribe", "media.inspect", "canvas.video.add_label", "canvas.video.smart_erase", "file.export", "必改红线"},
 		},
 		{
+			id:           "beeftv-happywan-prompt",
+			name:         "HappyWan 长镜与元素替换",
+			tag:          "drama",
+			defaultAdded: true,
+			contains:     []string{"happywan", "happywan-prime", "replace_element", "canvas.video.separate_audio", "480p"},
+		},
+		{
+			id:           "beeftv-seedance25-prompt",
+			name:         "Seedance 2.5 音画与试样升清",
+			tag:          "drama",
+			defaultAdded: true,
+			contains:     []string{"seedance-2.5", "seedance-2.5-flash", "draft_to_final", "generateAudio", "480p"},
+		},
+		{
+			id:           "beeftv-kling4-prompt",
+			name:         "可灵 Kling 4.0 / 4.5 运镜与样片",
+			tag:          "drama",
+			defaultAdded: true,
+			contains:     []string{"kling-4.0", "kling-4.5-preview", "draft_to_final", "videoStartFrameNodeId", "videoMiddleFrameNodeId", "videoEndFrameNodeId", "canvas.video.separate_audio"},
+		},
+		{
 			id:           "beeftv-feishu-review",
 			name:         "飞书审片意见联动改稿",
 			tag:          "workflow",
@@ -822,18 +843,71 @@ func TestBuiltinSeedCommercialH3SkillsLoadAndValidateCleanly(t *testing.T) {
 				t.Fatalf("SetSkillAdded(%s): %v", tc.id, err)
 			}
 		}
-		resource, err := svc.AgentVersion("creator", Pin{
+		pin := Pin{
 			SkillID:     detail.SkillID,
 			VersionID:   detail.VersionID,
 			ContentHash: detail.ContentHash,
-		})
+		}
+		resource, err := svc.AgentVersion("creator", pin)
 		if err != nil {
 			t.Fatalf("AgentVersion(%s): %v", tc.id, err)
 		}
-		for _, token := range tc.contains {
-			if !strings.Contains(resource.Instruction, token) {
-				t.Fatalf("%s instruction missing %q", tc.id, token)
+		var fullCorpus strings.Builder
+		fullCorpus.WriteString(resource.Instruction)
+		for _, f := range resource.Files {
+			fileRes, fileErr := svc.AgentFile("creator", pin, f.Path)
+			if fileErr != nil {
+				t.Fatalf("AgentFile(%s, %s): %v", tc.id, f.Path, fileErr)
 			}
+			fullCorpus.WriteByte('\n')
+			fullCorpus.WriteString(fileRes.Content)
+		}
+		corpus := fullCorpus.String()
+		for _, token := range tc.contains {
+			if !strings.Contains(corpus, token) {
+				t.Fatalf("%s skill package missing %q", tc.id, token)
+			}
+		}
+	}
+}
+
+func TestAddedSkillsAutoSeedsFreshUserWithoutReaddingUninstalled(t *testing.T) {
+	svc, db := agentSkillFixture(t)
+	if err := db.AutoMigrate(&model.Workspace{}); err != nil {
+		t.Fatalf("AutoMigrate Workspace: %v", err)
+	}
+	if err := svc.EnsureBuiltinSkills(); err != nil {
+		t.Fatalf("EnsureBuiltinSkills: %v", err)
+	}
+	if err := svc.EnsureSkillPackages(); err != nil {
+		t.Fatalf("EnsureSkillPackages: %v", err)
+	}
+
+	items, err := svc.AddedSkills("fresh-user-2")
+	if err != nil {
+		t.Fatalf("AddedSkills(fresh-user-2): %v", err)
+	}
+	found := false
+	for _, item := range items {
+		if item.SkillID == "14811816970252" && item.IsAdded && item.VersionID != "" && item.ContentHash != "" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected 14811816970252 to be auto-seeded with IsAdded=true for fresh user, got %+v", items)
+	}
+
+	if _, err := svc.SetSkillAdded("fresh-user-2", "14811816970252", false); err != nil {
+		t.Fatalf("SetSkillAdded(false): %v", err)
+	}
+	afterRemove, err := svc.AddedSkills("fresh-user-2")
+	if err != nil {
+		t.Fatalf("AddedSkills(fresh-user-2) after remove: %v", err)
+	}
+	for _, item := range afterRemove {
+		if item.SkillID == "14811816970252" {
+			t.Fatalf("expected uninstalled builtin skill not to be re-added")
 		}
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"infinite-canvas/backend/internal/app"
+	"infinite-canvas/backend/internal/beeftv"
 	"infinite-canvas/backend/internal/generation"
 	"infinite-canvas/backend/internal/platform"
 
@@ -95,14 +96,34 @@ func proxyCustomRelayRequestWithService(c *gin.Context, policy app.RuntimeReques
 			apiKey = parsed
 		}
 	}
+	managedTeamID := ""
+	managedTarget := false
 	if relays != nil {
-		resolved, resolveErr := relays.ResolveCustomRelayAPIKey(target.String(), apiKey)
-		if resolveErr != nil {
-			failService(c, resolveErr)
-			return
-		}
-		if resolved != "" {
-			apiKey = resolved
+		if provider, ok := relays.(interface {
+			BeefTV() *beeftv.Service
+			ReadLocalModelConfig() ([]byte, error)
+		}); ok {
+			resolved, teamID, managed, resolveErr := generation.ResolveCustomRelayCredential(target.String(), apiKey, provider.BeefTV(), provider.ReadLocalModelConfig)
+			if resolveErr != nil {
+				failService(c, resolveErr)
+				return
+			}
+			if resolved != "" {
+				apiKey = resolved
+			}
+			managedTarget = managed
+			if managed {
+				managedTeamID = teamID
+			}
+		} else {
+			resolved, resolveErr := relays.ResolveCustomRelayAPIKey(target.String(), apiKey)
+			if resolveErr != nil {
+				failService(c, resolveErr)
+				return
+			}
+			if resolved != "" {
+				apiKey = resolved
+			}
 		}
 	}
 	if apiKey == "" {
@@ -149,6 +170,10 @@ func proxyCustomRelayRequestWithService(c *gin.Context, policy app.RuntimeReques
 	}
 	app.ApplyOutboundHeaders(upstreamReq, headers)
 	app.ApplyDefaultOutboundHeaders(upstreamReq)
+	upstreamReq.Header.Del(beeftv.TeamIDHeader)
+	if managedTarget && managedTeamID != "" && c.Request.Method != http.MethodGet && c.Request.Method != http.MethodHead {
+		upstreamReq.Header.Set(beeftv.TeamIDHeader, managedTeamID)
+	}
 	if apiFormat == "gemini" {
 		upstreamReq.Header.Set("x-goog-api-key", apiKey)
 	} else if apiFormat == "claude" {
@@ -215,7 +240,13 @@ func writeCustomRelayError(c *gin.Context, relays customRelays, resp *http.Respo
 	}
 	body = redactRelaySecret(body, apiKey)
 	if (mediaType == "application/json" || strings.HasSuffix(mediaType, "+json")) && json.Valid(body) {
-		if category := string(generation.ClassifyHTTP(resp.StatusCode, resp.Status, string(body)).Category); category != "" {
+		classified := generation.ClassifyError(generation.HTTPError{
+			StatusCode: resp.StatusCode,
+			Status:     resp.Status,
+			Body:       string(body),
+			LimitScope: strings.TrimSpace(resp.Header.Get("X-BeefAPI-Limit-Scope")),
+		})
+		if category := string(classified.Category); category != "" {
 			c.Header("X-Canvas-Failure-Category", category)
 		}
 		c.Data(resp.StatusCode, "application/json; charset=utf-8", body)

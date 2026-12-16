@@ -30,7 +30,7 @@ func ModelFamily(capKind, modelKey, displayName string) string {
 		if strings.Contains(id, "seedance") {
 			is20 := strings.Contains(id, "2.0") || strings.Contains(id, "2-0")
 			switch {
-			case isSeedance25Model(modelKey) || strings.Contains(id, "2.5") || strings.Contains(id, "2-5"):
+			case strings.Contains(id, "2.5") || strings.Contains(id, "2-5"):
 				return "seedance-2.5"
 			case is20 && (strings.Contains(id, "mini") || strings.Contains(id, "lite")):
 				return "seedance-2.0-mini"
@@ -54,11 +54,20 @@ func ModelFamily(capKind, modelKey, displayName string) string {
 		if strings.Contains(id, "kling-video-v3") || strings.Contains(id, "kling-v3") || strings.Contains(id, "kling-3") {
 			return "kling-3.0"
 		}
+		if strings.Contains(id, "kling-4.5") || strings.Contains(id, "kling-v4.5") || strings.Contains(id, "kling-4-5") || strings.Contains(id, "kling-v4-5") || strings.Contains(id, "kling4.5") || strings.Contains(id, "kling 4.5") {
+			return "kling-4.5"
+		}
+		if strings.Contains(id, "kling-4") || strings.Contains(id, "kling-v4") || strings.Contains(id, "kling4") {
+			return "kling-4.0"
+		}
 		if strings.Contains(id, "kling") {
 			return "kling"
 		}
 		if strings.Contains(id, "magi") {
 			return "magi-2"
+		}
+		if strings.Contains(id, "seed-audio-1.5") || strings.Contains(id, "seed-audio-1-5") {
+			return "seed-audio-1.5"
 		}
 		if strings.Contains(id, "veo") || strings.Contains(id, "sora") {
 			return "veo"
@@ -307,9 +316,9 @@ func deriveRole(capKind, family string, capConfig map[string]any) string {
 			return "draft"
 		case "seedance-2.0-fast", "seedance-2.0", "happywan", "magi-2", "minimax-h3":
 			return "primary"
-		case "seedance-2.5", "wan-3.0", "veo":
+		case "seedance-2.5", "wan-3.0", "kling-4.5", "kling-4.0", "veo":
 			return "hero"
-		case "kling-3.0", "kling":
+		case "kling-3.0", "kling", "seed-audio-1.5":
 			return "auxiliary"
 		case "seedance":
 			return "primary"
@@ -339,17 +348,28 @@ func deriveRecommendedSkillID(capKind, family string, capConfig map[string]any) 
 		switch family {
 		case "minimax-h3":
 			return "beeftv-h3-prompt"
-		case "seedance-2.0-mini", "seedance-2.0-fast", "seedance-2.0", "seedance-2.5", "seedance":
+		case "happywan":
+			return "beeftv-happywan-prompt"
+		case "seedance-2.5":
+			return "beeftv-seedance25-prompt"
+		case "seedance-2.0-mini", "seedance-2.0-fast", "seedance-2.0", "seedance":
 			return "seedance-clip-writer"
 		case "wan-3.0":
 			return "beeftv-wan3-prompt"
+		case "kling-4.5", "kling-4.0":
+			return "beeftv-kling4-prompt"
 		case "kling-3.0":
 			return "beeftv-kling3-prompt"
+		case "seed-audio-1.5":
+			return "beeftv-seed-audio-prompt"
 		}
 	case "image":
-		// 保持短剧参考图主流程默认指向 ai-drama-reference-art（多角色设定/场景定妆），
-		// 通用自然语言出图、引号锁字、单轮局部改图与透明底/图层拆分由 beeftv-seedream-prompt 独立承接。
-		if family != "matting" && (imageMaxRefs(capConfig) >= 2 || family == "seedream-5.5" || family == "seedream-5.0" || family == "seedream" || family == "reference-image") {
+		// Seedream 系列走 beeftv-seedream-prompt（精准文字、改图、透明底、图层拆分），
+		// 其余多图参考模型（如 GPT Image / Nano Banana）默认指向 ai-drama-reference-art。
+		if family == "seedream-5.5" || family == "seedream-5.0" || family == "seedream" {
+			return "beeftv-seedream-prompt"
+		}
+		if family != "matting" && (imageMaxRefs(capConfig) >= 2 || family == "reference-image") {
 			return "ai-drama-reference-art"
 		}
 	case "audio":
@@ -396,6 +416,7 @@ func deriveBestForTags(capKind, family, modelKey, displayName string, capConfig 
 			add("多镜连贯运镜")
 		case "happywan":
 			add("最长45s元素替换与换角")
+			add("一期爆款换角主力(≤45s)")
 			add("超长参考视频一镜直出")
 		case "wan-3.0":
 			add("微距电影质感与汉字稳固")
@@ -403,14 +424,25 @@ func deriveBestForTags(capKind, family, modelKey, displayName string, capConfig 
 		case "wan":
 			add("日常口播与常规镜")
 		case "minimax-h3":
+			add("高性价比日常与带货主力")
 			add("短单元音画同出")
 			add("原生对白与环境音")
+		case "kling-4.5":
+			add("最长45s连续叙事")
+			add("480p样片转1080p正片")
+			add("高动态与升级音画")
+		case "kling-4.0":
+			add("高动态电影运镜")
+			add("首尾/首中关键帧桥接")
 		case "kling-3.0", "kling":
 			add("大幅动作与电影动势")
 			add("首尾帧精确桥接")
 		case "magi-2":
 			add("长镜头多机位剧情")
 			add("写实与3D动画通吃")
+		case "seed-audio-1.5":
+			add("30语种短剧出海译配")
+			add("保留原声情感节奏")
 		case "veo":
 			add("高写实电影质感")
 		}
@@ -439,7 +471,14 @@ func deriveBestForTags(capKind, family, modelKey, displayName string, capConfig 
 			if maskSupported, declared := imageSupportsMask(capConfig); (declared && maskSupported) || (!declared && strings.Contains(id, "gpt-image")) {
 				add("蒙版局部换装精修")
 			}
-			add("角色定妆三视图")
+			switch {
+			case strings.Contains(id, "gpt-image-2.5"):
+				add("日常首帧与商业场景首选")
+			case strings.Contains(id, "gpt-image-2.6"):
+				add("角色定妆与精度改图首选")
+			default:
+				add("角色定妆三视图")
+			}
 			add("多图参考一致")
 			add("画内文字较稳")
 		case "seedream":
@@ -500,8 +539,8 @@ func deriveCautions(capKind, family string) []string {
 			}
 		case "seedance-2.5":
 			return []string{
-				"单价高优先480p试样，表演过关后优先走AI超分2×升1080p省40%-60%成本；无配乐时仍须复查是否混入音乐",
-				"分镜仅用整数秒，编辑模式锁定ratio=adaptive与duration=-1；换语种参考先喂无声视频",
+				"generateAudio 默认关闭（需有声务必显式传 generateAudio: \"true\"）；单价高优先 480p 试样，过关后走 AI 超分 2× 升 1080p",
+				"分镜仅用整数秒，编辑模式在画布设size=adaptive并配对应videoEditOperation；换语种参考先喂无声视频",
 			}
 		case "happywan":
 			return []string{
@@ -518,10 +557,24 @@ func deriveCautions(capKind, family string) []string {
 				"优先英文结构化+原语引号台词，跨高度双动作勿锁低机位",
 				"单单元宜≤10s，大批量并发注意自部署通道队列",
 			}
+		case "kling-4.5":
+			return []string{
+				"仅支持文生、首帧/首尾帧图生（最多2图，不支持中间帧、参考视频、主体或音色库），原生音频始终开启不可关闭；需消音请出片后本地分离音轨",
+				"支持480p样片与14天内一键转1080p正片，15–45s长镜建议先480p试样确认构图与表演后再转1080p正片",
+			}
+		case "kling-4.0":
+			return []string{
+				"仅开放文生与多图关键帧图生（不支持视频/音频参考替换），原生音频始终生成且不支持配置关闭；需消音请在出片后本地分离音轨",
+				"当前BeefTV通道走单镜模式（无multi_prompt参数），严禁把JSON数组塞进prompt，写清动作衔接与物理反馈",
+			}
 		case "kling-3.0":
 			return []string{
-				"自定义多镜内容全写multi_prompt，顶层prompt会被忽略",
+				"当前BeefTV通道走单镜模式（无multi_prompt参数），严禁把JSON数组塞进prompt，写清连贯单镜与对白",
 				"单价较高适合高光动作与首尾帧桥接，全剧文戏慎用",
+			}
+		case "seed-audio-1.5":
+			return []string{
+				"视频翻译请留空prompt并设videoEditOperation=video_translation，勿同时填videoTranslationSubtitleText与videoTranslationGlossaries",
 			}
 		}
 	case "image":
@@ -529,7 +582,7 @@ func deriveCautions(capKind, family string) []string {
 		case "seedream-5.0":
 			return []string{"画内文字放双引号，原生透明底请改用Seedream 5.5或BiRefNet抠图"}
 		case "seedream-5.5":
-			return []string{"画内文字放双引号，单轮改图只改一处并写明保持不变区域"}
+			return []string{"画内文字放双引号，单轮改图只改一处并写明保持不变区域；常规首帧优先 GPT Image 2.5/2.6，仅需原生透明底或 layers 拆层时选用 Seedream 5.5"}
 		case "matting":
 			return []string{"输出真Alpha透明PNG，核验透明底以media.overview的hasTransparentPixels为准"}
 		}
@@ -568,7 +621,8 @@ func videoSupportsAudio(capConfig map[string]any) bool {
 		return false
 	}
 	supported, _ := audioCfg["supported"].(bool)
-	return supported
+	defaultOn, _ := audioCfg["default"].(bool)
+	return supported || defaultOn
 }
 
 func videoSupportsOp(capConfig map[string]any, op string) bool {

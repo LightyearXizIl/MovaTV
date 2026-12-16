@@ -5,7 +5,6 @@ import { navigateToSettings, openAccountSettingsModal } from "@/lib/settings-nav
 import { subscribeCanvasUiCommand, type CanvasUiCommand } from "@/services/canvas-external-writes";
 import type { CanvasPageUiStoreHook } from "@/stores/canvas/use-canvas-page-ui-store";
 import { CanvasNodeType, type CanvasNodeData } from "@/types/canvas";
-import { isDirector3DPluginCurrentlyEnabled } from "@/lib/plugins/builtin/director-3d-plugin";
 import type { CanvasWorkflowsHandle } from "./canvas-workflow-workspace";
 import type { useCanvasProjectDialogs } from "./use-canvas-project-dialogs";
 import type { useCanvasMediaTools } from "./use-canvas-media-tools";
@@ -54,6 +53,7 @@ export type CanvasUiCommandBridgeTarget = {
     >;
     openAssistant?: () => void;
     closeAssistant?: () => void;
+    setCloudSyncOpen?: (open: boolean) => void;
     openSettings?: (section: string) => void;
     workflowsRef?: RefObject<CanvasWorkflowsHandle | null>;
     requestTimelineSeek: (timeMs: number, play?: boolean) => void;
@@ -73,6 +73,7 @@ function closeAllOverlayPanels(target: CanvasUiCommandBridgeTarget) {
     dialogs.setGenerationHistoryOpen(false);
     dialogs.setStylePickerOpen(false);
     dialogs.setNodeSearchOpen(false);
+    target.setCloudSyncOpen?.(false);
     mediaTools.setSubtitleEraseNodeId(null);
     mediaTools.closeFrameDialog();
     mediaTools.setMaskEditNodeId(null);
@@ -227,10 +228,10 @@ export function executeCanvasUiCommand(command: CanvasUiCommand, target: CanvasU
                     return true;
                 case "director":
                     if (
-                        !isDirector3DPluginCurrentlyEnabled() ||
                         !node ||
                         target.readOnly ||
-                        (node.type !== CanvasNodeType.Director && !node.metadata?.directorSceneId)
+                        node.type !== CanvasNodeType.Director ||
+                        (node.metadata?.directorSceneId && !node.metadata?.directorStage)
                     ) {
                         return false;
                     }
@@ -256,6 +257,10 @@ export function executeCanvasUiCommand(command: CanvasUiCommand, target: CanvasU
                 case "workflows":
                     if (target.readOnly) return false;
                     target.workflowsRef?.current?.openLibrary();
+                    return true;
+                case "cloud_sync":
+                    if (target.readOnly || !target.setCloudSyncOpen) return false;
+                    target.setCloudSyncOpen(true);
                     return true;
                 default:
                     return false;
@@ -336,6 +341,10 @@ export function executeCanvasUiCommand(command: CanvasUiCommand, target: CanvasU
                 case "workflows":
                     target.workflowsRef?.current?.closeLibrary();
                     return true;
+                case "cloud_sync":
+                    if (!target.setCloudSyncOpen) return false;
+                    target.setCloudSyncOpen(false);
+                    return true;
                 default:
                     return false;
             }
@@ -346,7 +355,7 @@ export function executeCanvasUiCommand(command: CanvasUiCommand, target: CanvasU
                 target.openSettings(section);
                 return true;
             }
-            if (section === "storage" || section === "channels" || section === "prompts") {
+            if (section === "storage" || section === "channels" || section === "prompts" || section === "mcp") {
                 navigateToSettings({ section });
                 return true;
             }
@@ -355,6 +364,14 @@ export function executeCanvasUiCommand(command: CanvasUiCommand, target: CanvasU
                 return true;
             }
             openAccountSettingsModal("general");
+            return true;
+        }
+        case "director_render": {
+            const payload = command.directorRender;
+            if (!payload?.requestId || !payload?.canvasId) return false;
+            void import("@/components/canvas/director-v2/director-v2-offscreen-renderer")
+                .then((module) => module.runOffscreenDirectorRender(payload))
+                .catch(() => undefined);
             return true;
         }
         default:

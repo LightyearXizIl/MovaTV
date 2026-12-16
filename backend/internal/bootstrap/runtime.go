@@ -22,6 +22,8 @@ import (
 	"infinite-canvas/backend/internal/assistantruntime"
 	"infinite-canvas/backend/internal/beeftv"
 	"infinite-canvas/backend/internal/buildinfo"
+	"infinite-canvas/backend/internal/cloudmedia"
+	"infinite-canvas/backend/internal/cloudspace"
 	"infinite-canvas/backend/internal/cloudsync"
 	"infinite-canvas/backend/internal/conversation"
 	"infinite-canvas/backend/internal/database"
@@ -63,6 +65,8 @@ type Runtime struct {
 	launchToken          string
 	uiBootstrapToken     string
 	beefTV               *beeftv.Service
+	cloudSpace           *cloudspace.Service
+	cloudMedia           *cloudmedia.Service
 	localMounts          *localmount.Service
 	workspaceSettings    *workspacesettings.Service
 	autoDownloadWorker   *autoDownloadWorker
@@ -78,7 +82,8 @@ type Runtime struct {
 	serveErr             chan error
 	started              atomic.Bool
 	closed               atomic.Bool
-	safeModeRequested      atomic.Bool
+	migratingFlag        *atomic.Bool
+	safeModeRequested    atomic.Bool
 	closeOnce              sync.Once
 	closedCh               chan struct{}
 	workspaceBootstrapOnce sync.Once
@@ -87,8 +92,11 @@ type Runtime struct {
 	closeErr               error
 }
 
-func Open(_ context.Context, raw Config) (result *Runtime, openErr error) {
+func Open(ctx context.Context, raw Config) (result *Runtime, openErr error) {
 	cfg := raw.withDefaults()
+	if cfg.Profile == ProfileWeb {
+		return openWebRuntime(ctx, cfg)
+	}
 	if cfg.Profile != ProfileServer && cfg.Profile != ProfileDesktop {
 		return nil, fmt.Errorf("不支持的运行模式：%s", cfg.Profile)
 	}
@@ -213,6 +221,7 @@ func Open(_ context.Context, raw Config) (result *Runtime, openErr error) {
 	svc.SetBeefTV(beefTVConnection)
 	cloudSyncSvc := cloudsync.NewService(db, asset.NewFileStore(cfg.DataDir), svc.CanvasService(), cloudsync.NewBeefTVCredentialProvider(beefTVConnection), "")
 	cloudSyncSvc.SetTempDir(cloudsync.DefaultTempDir(cfg.DataDir))
+	storageCleanupSvc, migratingFlag := wireStorageCleanup(cfg.DataDir, repo, svc, cloudSyncSvc)
 	allowedLocalMountRoots := cfg.LocalMountAllowedRoots
 	if len(allowedLocalMountRoots) == 0 && cfg.Profile != ProfileDesktop {
 		allowedLocalMountRoots = localmount.ParseAllowedRoots(os.Getenv("CANVAS_LOCAL_MOUNT_ROOTS"))
@@ -295,8 +304,10 @@ func Open(_ context.Context, raw Config) (result *Runtime, openErr error) {
 		_ = agentconnect.RetryStaleOneClickCredentials(agentops.NewClientRegistry(svc.DataDir()), svc.DataDir())
 	}
 	workspaceSettingsSvc := workspacesettings.NewService(svc.DataDir())
+	beefTVConnection.SetOnSpaceChanged(workspaceSettingsSvc.PublishConnectionChanged)
 	transcription.SetLocalWhisperBaseURLProvider(workspaceSettingsSvc.LocalWhisperBaseURL)
 	svc.SetLocalWorkerConcurrencyProvider(workspaceSettingsSvc.TaskWorkerConcurrency)
+	cloudSyncSvc.SetConcurrencyProvider(workspaceSettingsSvc.CloudSyncConcurrency)
 	assistantHostOpts := assistantruntime.OptionsFromService(svc)
 	assistantHostOpts.OnLifecycle = func(ev assistantruntime.LifecycleEvent) {
 		if traces := svc.SupportTrace(); traces != nil && ev.Reason != "" {
@@ -335,6 +346,7 @@ func Open(_ context.Context, raw Config) (result *Runtime, openErr error) {
 		Generation:         localRoot.Generation,
 		BeefTV:             beefTVConnection,
 		CloudSync:          cloudSyncSvc,
+		StorageCleanup:     storageCleanupSvc,
 		WorkspaceSettings:  workspaceSettingsSvc,
 		AssistantHost:      assistantHost,
 		ReadDB:             readDB,
@@ -381,6 +393,7 @@ func Open(_ context.Context, raw Config) (result *Runtime, openErr error) {
 		serveErr:               make(chan error, 1),
 		closedCh:               make(chan struct{}),
 		workspaceBootstrapDone: make(chan struct{}),
+		migratingFlag:          migratingFlag,
 	}
 	rootHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/media/") {
@@ -533,12 +546,16 @@ func (r *Runtime) Start() error {
 		r.service.StartWorker()
 	}
 	r.backgroundDone = make(chan struct{})
-	go func() {
-		defer close(r.backgroundDone)
-		r.service.RecoverPlaybackTranscodes()
-	}()
-	// 精选插件跟着精选列表自动更新；HTTP 服务关闭时一起停下。
-	go r.service.PluginDomain().RunOfficialUpdates(httpContext)
+	if r.cfg.Profile == ProfileWeb {
+		close(r.backgroundDone)
+	} else {
+		go func() {
+			defer close(r.backgroundDone)
+			r.service.RecoverPlaybackTranscodes()
+		}()
+		// 精选插件跟着精选列表自动更新；HTTP 服务关闭时一起停下。
+		go r.service.PluginDomain().RunOfficialUpdates(httpContext)
+	}
 	// The assistant loads its operation catalog from this server before becoming
 	// healthy. Accept requests before synchronously waiting for child readiness.
 	go func() {
@@ -615,7 +632,7 @@ func (r *Runtime) Start() error {
 			r.assistantStartMu.Unlock()
 		}
 	}
-	if r.beefTV != nil {
+	if r.beefTV != nil && r.cfg.Profile != ProfileWeb {
 		_ = r.beefTV.Recover(context.Background())
 	}
 	r.status.markStarted()
@@ -729,10 +746,6 @@ func (r *Runtime) SetLocalMountDirTokenResolver(resolver localmount.DirTokenReso
 	}
 }
 
-func (r *Runtime) PrepareStorageMigration(ctx context.Context) (func(), error) {
-	return r.service.PrepareStorageMigration(ctx)
-}
-
 func (r *Runtime) cancelAssistantStartup() chan struct{} {
 	r.assistantStartMu.Lock()
 	cancel := r.assistantStartCancel
@@ -770,6 +783,16 @@ func (r *Runtime) Close(ctx context.Context) error {
 		var failures []error
 		if err := r.stopAssistantStartup(ctx); err != nil {
 			failures = append(failures, err)
+		}
+		if r.cloudMedia != nil {
+			if err := r.cloudMedia.Close(ctx); err != nil {
+				failures = append(failures, fmt.Errorf("关闭云端媒体处理：%w", err))
+			}
+		}
+		if r.cloudSpace != nil {
+			if err := r.cloudSpace.Close(ctx); err != nil {
+				failures = append(failures, fmt.Errorf("关闭云空间同步：%w", err))
+			}
 		}
 		// Durable must release its invocations while Go authorization and ops
 		// are still reachable; closing HTTP first turns Quit into fetch errors.

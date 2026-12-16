@@ -54,6 +54,9 @@ export type CanvasProjectStageOverlaysProps = Pick<
     | "mediaSelection"
     | "actions"
     | "askSelectedNodes"
+    | "onAskNodeAssistant"
+    | "outlineOpen"
+    | "onOutlineOpenChange"
 > & { primaryToolbar?: ReactNode };
 
 export function CanvasProjectStageOverlays(props: CanvasProjectStageOverlaysProps) {
@@ -76,6 +79,9 @@ export function CanvasProjectStageOverlays(props: CanvasProjectStageOverlaysProp
         mediaSelection,
         actions,
         askSelectedNodes,
+        onAskNodeAssistant,
+        outlineOpen,
+        onOutlineOpenChange,
         primaryToolbar,
     } = props;
     const { containerRef, viewport, viewportRef, size } = viewportState;
@@ -353,7 +359,7 @@ export function CanvasProjectStageOverlays(props: CanvasProjectStageOverlaysProp
 
             {connectionReplaceHover ? (
                 <div
-                    className="pointer-events-none fixed z-[var(--z-dialog-popover)] flex select-none items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium shadow-lg backdrop-blur-md transition-all"
+                    className="pointer-events-none fixed z-[var(--z-dialog-popover)] flex select-none items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium shadow-lg transition-[opacity,transform]"
                     style={{
                         background: theme.toolbar.panel,
                         borderColor: theme.toolbar.border,
@@ -429,6 +435,7 @@ export function CanvasProjectStageOverlays(props: CanvasProjectStageOverlaysProp
                 onVideoRetake={!readOnly && toolbarNode?.type === CanvasNodeType.Video && generation.canRetakeVideo(toolbarNode) ? openVideoRetakePanel : undefined}
                 onAngle={(node) => { setDialogNodeId(null); setColorGradeNodeId(null); setLightingNodeId(null); setEmotionNodeId(null); setAngleNodeId((current) => (current === node.id ? null : node.id)); }}
                 onLighting={(node) => { setDialogNodeId(null); setColorGradeNodeId(null); setAngleNodeId(null); setEmotionNodeId(null); setLightingNodeId((current) => (current === node.id ? null : node.id)); }}
+                onDirectorStage={readOnly ? undefined : (node) => actions.createDirectorShot(node)}
                 onPanorama={openPanoramaConfig}
                 onViewImage={(node) => setPreviewNodeId(node.id)}
                 onExtractVideoFrames={extractVideoFrameAt}
@@ -452,6 +459,7 @@ export function CanvasProjectStageOverlays(props: CanvasProjectStageOverlaysProp
                 onToggleFreeResize={(node) => toggleNodeFreeResize(node.id)}
                 onToggleLocked={(node) => toggleNodeLocked(node.id)}
                 onQuickReference={readOnly ? undefined : (node) => openQuickConnectionMenu(node, "source")}
+                onAskAssistant={onAskNodeAssistant}
                 onDelete={(node) => deleteNodes(new Set([node.id]))}
             />
 
@@ -471,6 +479,10 @@ export function CanvasProjectStageOverlays(props: CanvasProjectStageOverlaysProp
                         canvasImages={canvasImageNodes}
                         showLibrary={!currentProject?.projectId}
                         activeNodeId={selectedNodeIds.size === 1 ? Array.from(selectedNodeIds)[0] : null}
+                        closeOnSignal={Boolean(outlineOpen)}
+                        onOpenChange={(nextOpen) => {
+                            if (nextOpen) onOutlineOpenChange?.(false);
+                        }}
                         onInsertAsset={(asset) => void uploads.handleAssetsInsert([localAssetToInsertPayload(asset)])}
                         onInsertExternalAsset={(payload) => void uploads.handleAssetsInsert([payload])}
                         onFocusCanvasImage={viewportController.focusCanvasImageNode}

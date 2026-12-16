@@ -9,14 +9,19 @@ import (
 	"infinite-canvas/backend/internal/app"
 	"infinite-canvas/backend/internal/appearance"
 	"infinite-canvas/backend/internal/asset"
+	"infinite-canvas/backend/internal/assistantpersonalization"
 	"infinite-canvas/backend/internal/canvas"
 	"infinite-canvas/backend/internal/cloudsync"
+	"infinite-canvas/backend/internal/depthcapture"
 	"infinite-canvas/backend/internal/diagnostics"
+	"infinite-canvas/backend/internal/director"
 	"infinite-canvas/backend/internal/operations"
 	localplayback "infinite-canvas/backend/internal/playback"
 	localproject "infinite-canvas/backend/internal/project"
 	"infinite-canvas/backend/internal/prompts"
+	"infinite-canvas/backend/internal/repository"
 	"infinite-canvas/backend/internal/skills"
+	"infinite-canvas/backend/internal/storagecleanup"
 	"infinite-canvas/backend/internal/transcription"
 	"infinite-canvas/backend/internal/websearch"
 	"infinite-canvas/backend/internal/workspacesettings"
@@ -76,7 +81,7 @@ func registerDesktopCanvasAPI(api *gin.RouterGroup, svc CanvasAPIService, depend
 	// root supplies it; standalone route registration must not create a child
 	// whose lifetime has no owner.
 	backendManagedAutoDownload := dependencies.WorkspaceSettings != nil
-	if dependencies.WorkspaceSettings == nil && svc != nil && strings.TrimSpace(svc.DataDir()) != "" {
+	if !dependencies.WebMode && dependencies.WorkspaceSettings == nil && svc != nil && strings.TrimSpace(svc.DataDir()) != "" {
 		dependencies.WorkspaceSettings = workspacesettings.NewService(svc.DataDir())
 	}
 	workspaceSettingsSvc := dependencies.WorkspaceSettings
@@ -151,11 +156,39 @@ func registerDesktopCanvasAPI(api *gin.RouterGroup, svc CanvasAPIService, depend
 	}
 	RegisterDesktopSkillRoutes(api, svc, skillsDomain)
 	RegisterDesktopUserDataRoutes(api, svc, canvasDomain, promptDomain, assetLibrary, resourceDomain, playbackDomain, svc, svc, svc, uiBridge)
+	var directorReconstructor *director.Reconstructor
+	if resourceDomain != nil {
+		var credProvider director.CloudCredentialProvider
+		if dependencies.BeefTV != nil {
+			credProvider = dependencies.BeefTV
+		}
+		var localDepth director.LocalDepthProvider
+		if !dependencies.WebMode {
+			if dp, ok := any(svc).(interface {
+				DepthComponents() *depthcapture.Service
+			}); ok {
+				localDepth = dp.DepthComponents()
+			}
+		}
+		directorReconstructor = &director.Reconstructor{
+			Resources:   resourceDomain,
+			Credentials: credProvider,
+			LocalDepth:  localDepth,
+		}
+	}
+	RegisterDirectorRoutes(api, svc, canvasDomain, resourceDomain, directorReconstructor, uiBridge)
 	RegisterLocalMountRoutes(api, svc, dependencies.LocalMounts, resourceDomain)
 	cloudSyncSvc := dependencies.CloudSync
-	if cloudSyncSvc == nil && svc != nil && svc.Database() != nil && dataDir != "" {
+	if !dependencies.WebMode && cloudSyncSvc == nil && svc != nil && svc.Database() != nil && dataDir != "" {
 		cloudSyncSvc = cloudsync.NewService(svc.Database(), asset.NewFileStore(dataDir), canvasDomain, cloudsync.NewBeefTVCredentialProvider(dependencies.BeefTV), "")
 		cloudSyncSvc.SetTempDir(cloudsync.DefaultTempDir(dataDir))
+	}
+	if cloudSyncSvc != nil && workspaceSettingsSvc != nil {
+		cloudSyncSvc.SetConcurrencyProvider(workspaceSettingsSvc.CloudSyncConcurrency)
+	}
+	if cloudSyncSvc != nil && dataDir != "" {
+		cloudSyncSvc.SetPreferencesSources(dataDir, workspaceSettingsSvc, assistantpersonalization.NewService(dataDir))
+		cloudSyncSvc.SetSessionBridge(newAgentHostSessionBridge(dependencies.AssistantHost, dataDir))
 	}
 	if cloudSyncSvc != nil {
 		cloudSyncSvc.SetOnCanvasChanged(func(userID, canvasID string, revision int64) {
@@ -163,6 +196,42 @@ func registerDesktopCanvasAPI(api *gin.RouterGroup, svc CanvasAPIService, depend
 		})
 	}
 	RegisterCloudSyncRoutes(api, svc, cloudSyncSvc)
+	if dependencies.CloudSpace != nil {
+		dependencies.CloudSpace.SetOnCanvasChanged(func(userID, canvasID string, revision int64) {
+			uiBridge.PublishRevision(userID, canvasID, revision)
+		})
+		var cloudPolicies runtimePolicies
+		if svc != nil {
+			cloudPolicies = svc
+		}
+		cloudMedia := dependencies.CloudMedia
+		if cloudMedia == nil && resourceDomain != nil {
+			cloudMedia = resourceDomain.CloudMedia()
+		}
+		registerWebCloudSpaceRoutes(api, dependencies.CloudSpace, cloudMedia, dependencies.BeefTV, cloudPolicies)
+	}
+	storageCleanupSvc := dependencies.StorageCleanup
+	if !dependencies.WebMode && storageCleanupSvc == nil && svc != nil && svc.Database() != nil && dataDir != "" {
+		drainingCheck := func() bool {
+			if drainer, ok := any(svc).(interface{ IsDraining() bool }); ok {
+				return drainer.IsDraining()
+			}
+			return false
+		}
+		var syncActive func() bool
+		if cloudSyncSvc != nil {
+			syncActive = cloudSyncSvc.IsSyncActive
+		}
+		storageCleanupSvc = storagecleanup.New(storagecleanup.Options{
+			DataDir:         dataDir,
+			Repo:            repository.New(svc.Database()),
+			Assets:          resourceDomain,
+			Playback:        playbackDomain,
+			CloudSyncActive: syncActive,
+			MigrationActive: drainingCheck,
+		})
+	}
+	RegisterStorageCleanupRoutes(api, svc, storageCleanupSvc)
 	RegisterCreativeBibleRoutes(api, svc)
 	// 登记表在进程内单实例（避免每请求新建导致并发丢记录）。
 	// 凭据管理属于组合根职责：路由注册不产生文件副作用。
@@ -178,6 +247,11 @@ func registerDesktopCanvasAPI(api *gin.RouterGroup, svc CanvasAPIService, depend
 				opsRegistry.SetMediaProcessor(processor)
 			}
 			opsRegistry.SetCanvasUIBridge(uiBridge)
+			if directorReconstructor != nil {
+				opsRegistry.SetDirectorStageServices(directorReconstructor, resourceDomain)
+			} else if resourceDomain != nil {
+				opsRegistry.SetDirectorStageServices(nil, resourceDomain)
+			}
 			if webSearchSvc != nil {
 				opsRegistry.SetWebSearchHost(webSearchSvc)
 			}
@@ -186,6 +260,17 @@ func registerDesktopCanvasAPI(api *gin.RouterGroup, svc CanvasAPIService, depend
 			}
 			if workspaceSettingsHost != nil {
 				opsRegistry.SetWorkspaceSettingsHost(workspaceSettingsHost)
+			}
+			if storageCleanupSvc != nil {
+				opsRegistry.SetStorageCleanupHost(storageCleanupSvc)
+			}
+			if cloudSyncSvc != nil {
+				opsRegistry.SetCloudSyncHost(cloudSyncSvc)
+			}
+			if !dependencies.WebMode {
+				if diag := svc.DiagnosticsDomain(); diag != nil {
+					opsRegistry.SetDiagnosticsHost(diag)
+				}
 			}
 			opsRegistry.SetEcosystemHost(newEcosystemHostAdapter(svc, dependencies))
 			if dependencies.OnAgentOpsRegistry != nil {

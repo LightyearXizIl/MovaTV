@@ -6,10 +6,31 @@ import type { CanvasMediaPerformanceMode } from "@/types/canvas";
 import type { ThemePreference } from "@/stores/use-theme-store";
 
 export type VideoDefaultAudioPreference = "model" | "on" | "off";
+export type CloseWindowBehavior = "tray" | "quit";
+
+export function normalizeCloseWindowBehavior(raw: unknown): CloseWindowBehavior {
+    return raw === "quit" ? "quit" : "tray";
+}
 
 export const DEFAULT_TASK_WORKER_CONCURRENCY = 24;
 export const MIN_TASK_WORKER_CONCURRENCY = 1;
 export const MAX_TASK_WORKER_CONCURRENCY = 100;
+
+export const DEFAULT_CLOUD_SYNC_CONCURRENCY = 6;
+export const MIN_CLOUD_SYNC_CONCURRENCY = 1;
+export const MAX_CLOUD_SYNC_CONCURRENCY = 12;
+
+export function clampCloudSyncConcurrency(raw: number): number {
+    if (!Number.isFinite(raw)) return DEFAULT_CLOUD_SYNC_CONCURRENCY;
+    return Math.min(MAX_CLOUD_SYNC_CONCURRENCY, Math.max(MIN_CLOUD_SYNC_CONCURRENCY, Math.round(raw)));
+}
+
+export function normalizeCloudSyncConcurrency(raw: unknown): number {
+    if (typeof raw !== "number" || !Number.isFinite(raw)) return DEFAULT_CLOUD_SYNC_CONCURRENCY;
+    const rounded = Math.round(raw);
+    if (rounded < MIN_CLOUD_SYNC_CONCURRENCY || rounded > MAX_CLOUD_SYNC_CONCURRENCY) return DEFAULT_CLOUD_SYNC_CONCURRENCY;
+    return rounded;
+}
 
 export function clampTaskWorkerConcurrency(raw: number): number {
     if (!Number.isFinite(raw)) {
@@ -38,9 +59,12 @@ export type WorkspacePreferences = {
     taskCompletionSoundPreset?: TaskCompletionSoundPreset;
     taskCompletionSoundVolume?: number;
     taskWorkerConcurrency?: number;
+    cloudSyncConcurrency?: number;
     videoDefaultAudio: VideoDefaultAudioPreference;
     autoDownloadEnabled: boolean;
     autoDownloadCustomDir?: string;
+    autoDownloadUpdates?: boolean;
+    closeWindowBehavior?: CloseWindowBehavior;
     canvasMinimap: boolean;
     canvasSnapToGrid: boolean;
     canvasShowConnections: boolean;
@@ -95,9 +119,12 @@ export type WorkspaceSettingsPatch = {
     taskCompletionSoundPreset?: TaskCompletionSoundPreset;
     taskCompletionSoundVolume?: number;
     taskWorkerConcurrency?: number;
+    cloudSyncConcurrency?: number;
     videoDefaultAudio?: VideoDefaultAudioPreference;
     autoDownloadEnabled?: boolean;
     autoDownloadDirectory?: string;
+    autoDownloadUpdates?: boolean;
+    closeWindowBehavior?: CloseWindowBehavior;
     canvasMinimap?: boolean;
     canvasSnapToGrid?: boolean;
     canvasShowConnections?: boolean;
@@ -133,6 +160,7 @@ function parseSnapshot(raw: string): WorkspaceSettingsSnapshot | null {
 export function subscribeWorkspaceSettingsEvents(callbacks: {
     onSnapshot: (snapshot: WorkspaceSettingsSnapshot, meta?: { fromReady?: boolean }) => void;
     onAutoDownloadError?: (message: string) => void;
+    onBeefTVConnectionChanged?: () => void;
 }): () => void {
     if (typeof window === "undefined" || typeof globalThis.fetch !== "function") return () => {};
     let disposed = false;
@@ -161,13 +189,18 @@ export function subscribeWorkspaceSettingsEvents(callbacks: {
                     // Ignore malformed error frame.
                 }
             };
+            const handleBeefTVChanged = () => {
+                callbacks.onBeefTVConnectionChanged?.();
+            };
             source.addEventListener("ready", handleReady as EventListener);
             source.addEventListener("settings.updated", handleUpdated as EventListener);
             source.addEventListener("auto_download.error", handleAutoErr as EventListener);
+            source.addEventListener("beeftv.connection_changed", handleBeefTVChanged as EventListener);
             return () => {
                 source.removeEventListener("ready", handleReady as EventListener);
                 source.removeEventListener("settings.updated", handleUpdated as EventListener);
                 source.removeEventListener("auto_download.error", handleAutoErr as EventListener);
+                source.removeEventListener("beeftv.connection_changed", handleBeefTVChanged as EventListener);
                 source.close();
             };
         }
@@ -250,6 +283,8 @@ export function subscribeWorkspaceSettingsEvents(callbacks: {
                             } catch {
                                 // Ignore malformed payload.
                             }
+                        } else if (lines.some((line) => line.trim() === "event: beeftv.connection_changed")) {
+                            callbacks.onBeefTVConnectionChanged?.();
                         }
                         boundary = buffer.indexOf("\n\n");
                     }

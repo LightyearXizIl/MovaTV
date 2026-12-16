@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 
 	"infinite-canvas/backend/internal/protocol"
@@ -398,7 +399,7 @@ func TestApplyCatalogSnapshotPropagatesInputModalitiesAndOfficialDefaults(t *tes
 		t.Fatal(err)
 	}
 	models := []CatalogModel{
-		{ID: "omni-review-2", ModelType: "text", SupportedEndpointTypes: []string{"openai"}, InputModalities: []string{"text", "image", "video", "audio"}},
+		{ID: "omni-review-2", ModelType: "text", SupportedEndpointTypes: []string{"openai"}, InputModalities: []string{"text", "image", "video", "audio"}, ReasoningEfforts: []string{"off", "minimal", "low", "medium", "high"}},
 		{ID: "wand-vega-vl-1.0-flash", ModelType: "text", SupportedEndpointTypes: []string{"openai"}},
 		{ID: "plain-chat", ModelType: "text", SupportedEndpointTypes: []string{"openai"}},
 	}
@@ -413,6 +414,11 @@ func TestApplyCatalogSnapshotPropagatesInputModalitiesAndOfficialDefaults(t *tes
 	gotOmni, _ := json.Marshal(omni["inputModalities"])
 	if string(gotOmni) != string(wantOmni) {
 		t.Fatalf("omni inputModalities=%s want=%s", gotOmni, wantOmni)
+	}
+	wantEfforts, _ := json.Marshal([]string{"none", "minimal", "low", "medium", "high"})
+	gotEfforts, _ := json.Marshal(omni["reasoningEfforts"])
+	if string(gotEfforts) != string(wantEfforts) {
+		t.Fatalf("omni reasoningEfforts=%s want=%s", gotEfforts, wantEfforts)
 	}
 	official, ok := lookupCatalogProfile(t, store, "wand-vega-vl-1.0-flash")
 	if !ok {
@@ -429,5 +435,39 @@ func TestApplyCatalogSnapshotPropagatesInputModalitiesAndOfficialDefaults(t *tes
 	}
 	if plain["inputModalities"] != nil {
 		t.Fatalf("plain text model must not gain review inputModalities: %#v", plain["inputModalities"])
+	}
+}
+
+func TestBuildWebModelConfigZeroDiskAndRedacted(t *testing.T) {
+	svc, err := NewWebService(WebOptions{Origin: ProductionOrigin, ClientVersion: "2.11.0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.SetWebCredentialResolver(func(_ context.Context, userID, _ string) (Credential, error) {
+		return Credential{AccountID: userID, APIKey: "secret-user-key-do-not-leak"}, nil
+	})
+	svc.fetchCatalog = func(apiKey, _ string) ([]CatalogModel, error) {
+		if apiKey != "secret-user-key-do-not-leak" {
+			t.Fatalf("expected user credential passed to catalog fetch, got %q", apiKey)
+		}
+		return []CatalogModel{
+			{ID: DefaultManagedAssistantModel, ModelType: "text", SupportedEndpointTypes: []string{"openai"}},
+			{ID: DefaultManagedMediaReviewModel, ModelType: "text", SupportedEndpointTypes: []string{"openai"}, InputModalities: []string{"text", "image", "video", "audio"}},
+		}, nil
+	}
+	ctx := svc.WithResolvedUserCredential(context.Background(), "web-u1", "team-1")
+	cfg, err := svc.BuildWebModelConfig(ctx)
+	if err != nil {
+		t.Fatalf("BuildWebModelConfig: %v", err)
+	}
+	raw, _ := json.Marshal(cfg)
+	if strings.Contains(string(raw), "secret-user-key-do-not-leak") {
+		t.Fatalf("BuildWebModelConfig leaked credential: %s", raw)
+	}
+	if cfg["assistantModel"] != "beeftv::"+DefaultManagedAssistantModel {
+		t.Fatalf("assistantModel = %v", cfg["assistantModel"])
+	}
+	if cfg["mediaReviewModel"] != "beeftv::"+DefaultManagedMediaReviewModel {
+		t.Fatalf("mediaReviewModel = %v", cfg["mediaReviewModel"])
 	}
 }

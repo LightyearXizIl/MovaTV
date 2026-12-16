@@ -9,7 +9,6 @@ import { CanvasProjectNodePrompt } from "./canvas-project-node-prompt";
 import { canvasNodeRetryPlan } from "./canvas-generation-orchestration";
 import { useCanvasContextMenu } from "./use-canvas-context-menu";
 import { canvasKeyboardEnabled, useCanvasKeyboard } from "./use-canvas-keyboard";
-import { useDirector3DPluginEnabled } from "@/lib/plugins/builtin/director-3d-plugin";
 import { useCanvasDirector } from "./use-canvas-director";
 import { useCanvasNodeMediaShareActions } from "./use-canvas-node-media-share-actions";
 import { starterAssistantHandler, useCanvasStarterNavigation } from "./use-canvas-starter-navigation";
@@ -20,6 +19,7 @@ import { projectCancelledCanvasSubmission } from "@/lib/canvas/canvas-generation
 import { canvasNodeFailureView } from "@/lib/canvas/canvas-node-failure-view";
 import { canRecoverManagedToolNode, isVideoSubtitleEraseNode } from "@/lib/canvas/canvas-ai-upscale-task";
 import { removeCanvasDrawing } from "@/lib/canvas/canvas-drawing-storage";
+import { hasCanvasImagePreviewMedia } from "@/lib/canvas/canvas-batch-preview";
 import { resolveCanvasNodeImageHistory } from "@/lib/canvas/canvas-image-history";
 import { resolveCanvasEmptyStateKind } from "@/lib/canvas/canvas-starter";
 import { generationErrorMessage } from "@/lib/generation-error";
@@ -51,6 +51,7 @@ type ProjectActionsParams = {
     localOnly: boolean;
     readOnly: boolean;
     internalAssistantEnabled: boolean;
+    assistantWorking?: boolean;
     projectLoaded: boolean;
     focusMode: boolean;
     config: AiConfig;
@@ -95,6 +96,7 @@ export function useCanvasProjectActions({
     localOnly,
     readOnly,
     internalAssistantEnabled,
+    assistantWorking = false,
     projectLoaded,
     focusMode,
     config,
@@ -200,18 +202,15 @@ export function useCanvasProjectActions({
     const director = useCanvasDirector({
         pageUi,
         projectId,
-        domainProjectId: currentProject?.projectId,
         directorNodeId,
-        directorScenes: currentProject?.directorScenes || [],
         nodesRef,
         connectionsRef,
         getCanvasCenter: viewportController.getCanvasCenter,
         setNodes,
         setConnections,
         setDirectorNodeId,
-        updateProject,
     });
-    const { addDirectorReferenceToCanvas, createDirectorShot, openDirectorWorkbench } = director;
+    const { createDirectorShot, openDirectorWorkbench, exportDirectorDrafts } = director;
 
     useCanvasStarterNavigation({
         projectLoaded,
@@ -245,11 +244,10 @@ export function useCanvasProjectActions({
         clearCanvasFiles();
     }, [clearCanvasFiles, deselectCanvas, message, nodesRef, projectId, resetForClearCanvas, setAngleNodeId, setAnnotationNodeId, setColorGradeNodeId, setConnections, setCropNodeId, setEmotionNodeId, setLightingNodeId, setMaskEditNodeId, setNodes, setRunningNodeId]);
 
-    const director3DEnabled = useDirector3DPluginEnabled();
     useCanvasKeyboard({
         pageUi,
         projectId,
-        enabled: canvasKeyboardEnabled({ projectLoaded, previewActive: Boolean(versions.preview), directorNodeId: director3DEnabled ? directorNodeId : null, folderBrowserNodeId: nodeEditor.folderBrowserNodeId }),
+        enabled: canvasKeyboardEnabled({ projectLoaded, previewActive: Boolean(versions.preview), directorNodeId, folderBrowserNodeId: nodeEditor.folderBrowserNodeId }),
         onToggleAssistant: focusMode || !internalAssistantEnabled ? undefined : toggleAssistant,
         nodesRef,
         selectedNodeIdsRef,
@@ -351,12 +349,13 @@ export function useCanvasProjectActions({
             workflowInstances={workflowInstances}
             pageUi={pageUi}
             nodeDropTargetId={nodeDropTargetId}
-            directorScenes={currentProject?.directorScenes}
             onFocusImage={focusCanvasImageNode}
             onOpenDirector={openDirectorWorkbench}
+            onCreateDirectorV2={() => createDirectorShot()}
+            onExportDirectorDrafts={exportDirectorDrafts}
             onNodeMouseDown={handleNodeMouseDown}
         />
-    ), [projectId, readOnly, theme, viewport.k, document, dialogs, renderModel.configInputsById, generation, nodeEditor, mediaTools, connectionController, uploads, workflowInstances, pageUi, nodeDropTargetId, currentProject?.directorScenes, focusCanvasImageNode, openDirectorWorkbench, handleNodeMouseDown]);
+    ), [projectId, readOnly, theme, viewport.k, document, dialogs, renderModel.configInputsById, generation, nodeEditor, mediaTools, connectionController, uploads, workflowInstances, pageUi, nodeDropTargetId, focusCanvasImageNode, openDirectorWorkbench, createDirectorShot, exportDirectorDrafts, handleNodeMouseDown]);
 
     const retryCanvasNode = useCallback(
         (node: CanvasNodeData) => {
@@ -481,7 +480,7 @@ export function useCanvasProjectActions({
             toggleBatchExpanded(node.id);
             return;
         }
-        if (node.type === CanvasNodeType.Image && (Boolean(node.metadata?.content) || resolveCanvasNodeImageHistory(node).length > 0)) {
+        if (node.type === CanvasNodeType.Image && (hasCanvasImagePreviewMedia(node) || resolveCanvasNodeImageHistory(node).length > 0)) {
             viewCanvasNodeImage(node);
         }
     }, [handleFrameToggle, nodesRef, readOnly, toggleBatchExpanded, viewCanvasNodeImage]);
@@ -522,11 +521,15 @@ export function useCanvasProjectActions({
     });
     const emptyCanvasState =
         emptyStateKind === "freeform" ? (
-            <CanvasFreeformEmptyState commands={freeformCreateCommands} onOpenAssistant={internalAssistantEnabled ? openAssistant : undefined} />
+            <CanvasFreeformEmptyState
+                commands={freeformCreateCommands}
+                onOpenAssistant={internalAssistantEnabled ? openAssistant : undefined}
+                assistantWorking={assistantWorking}
+            />
         ) : emptyStateKind === "linked" ? (
             <CanvasLinkedProjectEmptyState
-                projectName={linkedProjectQuery.data?.project.name || workspaceTitle || "项目画布"}
-                hasChapter={Boolean(linkedProjectQuery.data?.units.length)}
+                projectName={linkedProjectQuery.data?.project?.name || workspaceTitle || "项目画布"}
+                hasChapter={Boolean(linkedProjectQuery.data?.units?.length)}
                 onAddFirstChapter={() => {
                     const first = linkedProjectQuery.data?.units.slice().sort((left, right) => left.position - right.position)[0];
                     if (first) void handleProjectChapterInsert({ id: first.id, projectId: linkedProjectId, title: first.title, position: first.position });
@@ -539,7 +542,6 @@ export function useCanvasProjectActions({
     return {
         styles,
         director,
-        addDirectorReferenceToCanvas,
         createDirectorShot,
         openDirectorWorkbench,
         clearCanvas,

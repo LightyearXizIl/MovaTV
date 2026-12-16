@@ -51,6 +51,15 @@ const COMMERCIAL_SKILLS = [
         status: 1,
         isAdded: true,
     },
+    {
+        skillId: "14811816970252",
+        versionId: "v-drama-series-1",
+        contentHash: "e".repeat(64),
+        skillName: "剧本资产视频一条龙创作",
+        version: "1.0.0",
+        status: 1,
+        isAdded: true,
+    },
 ];
 
 let browser: Browser;
@@ -605,23 +614,25 @@ test("/create 首页渲染极简 Agent 启动台、单行工作流胶囊与导�
 
     const starters = page.locator(".canvas-assistant-page-starters");
     const viralCard = starters.getByRole("button", { name: "爆款视频复刻" });
+    const shortDramaCard = starters.getByRole("button", { name: "短剧连载创作" });
     const ugcCard = starters.getByRole("button", { name: "产品图多语种 UGC 带货" });
     const talkingHeadCard = starters.getByRole("button", { name: "口播视频自动精剪包装" });
     const dramaPrecheckCard = starters.getByRole("button", { name: "微短剧过审与精品预检" });
     expect(await viralCard.isVisible()).toBe(true);
+    expect(await shortDramaCard.isVisible()).toBe(true);
     expect(await ugcCard.isVisible()).toBe(true);
     expect(await talkingHeadCard.isVisible()).toBe(true);
     expect(await dramaPrecheckCard.isVisible()).toBe(true);
 
-    // 桌面端呈克制单行胶囊排布（4 个工作流 + 1 个导演风格菜单）
+    // 桌面端呈克制单行胶囊排布（5 个工作流 + 1 个导演风格菜单）
     const pillBoxes = await starters.locator(".canvas-assistant-page-starter-pill").evaluateAll((els) =>
         els.map((el) => {
             const rect = el.getBoundingClientRect();
             return { x: Math.round(rect.x), y: Math.round(rect.y), width: Math.round(rect.width) };
         }),
     );
-    expect(pillBoxes).toHaveLength(5);
-    expect(Math.abs(pillBoxes[0]!.y - pillBoxes[4]!.y)).toBeLessThanOrEqual(2);
+    expect(pillBoxes).toHaveLength(6);
+    expect(Math.abs(pillBoxes[0]!.y - pillBoxes[5]!.y)).toBeLessThanOrEqual(2);
 
     // /create 挂载仅拉取一次 /api/skills/added，无重复请求
     await page.waitForTimeout(80);
@@ -699,16 +710,19 @@ test("/create 首页渲染极简 Agent 启动台、单行工作流胶囊与导�
     await execution.click();
     await page.getByRole("button", { name: /预算内自动执行.*首条发送后自动按 ¥50 启用预算包/ }).waitFor();
     await execution.click();
-    const continuationsResponse = page.waitForResponse(
-        (response) => response.url().includes("/api/assistant/continuations") && response.status() === 200,
-    );
     const send = page.getByRole("button", { name: "发送", exact: true });
     expect(await send.evaluate(element => getComputedStyle(element).backgroundColor)).toBe("rgb(245, 245, 245)");
     await send.click();
-    await page.getByText(/已收到创作需求：.*电影级实拍动作/).waitFor({ timeout: 10000 });
-    await continuationsResponse;
-    expect(createdMandates).toHaveLength(1);
-    expect(createdMandates[0]).toEqual({ canvasId: createdCanvases[0]!.id, maxAmountCny: 50 });
+    await page.getByTestId("canvas-editor-target").waitFor({ timeout: 10000 });
+    expect(createdCanvases).toHaveLength(1);
+    const handoff = await page.evaluate(() => (window as { __lastCanvasHandoff?: { pathname?: string; state?: { openAssistant?: boolean; fromLaunchpad?: boolean; autoFollow?: boolean; launchpadSubmission?: { text?: string; autoSend?: boolean; initialMandate?: { maxAmountCny?: number } } } } }).__lastCanvasHandoff);
+    expect(handoff?.pathname).toBe(`/canvas/${encodeURIComponent(createdCanvases[0]!.id)}`);
+    expect(handoff?.state?.openAssistant).toBe(true);
+    expect(handoff?.state?.fromLaunchpad).toBe(true);
+    expect(handoff?.state?.autoFollow).toBe(true);
+    expect(handoff?.state?.launchpadSubmission?.autoSend).toBe(true);
+    expect(handoff?.state?.launchpadSubmission?.text).toContain("电影级实拍动作");
+    expect(handoff?.state?.launchpadSubmission?.initialMandate).toMatchObject({ maxAmountCny: 50 });
 
     expect(pageErrors).toEqual([]);
     await context.close();
@@ -789,7 +803,8 @@ test("创作对话框合并添加入口并将资产引用和技能交给助手",
             await add.click();
             const addMenu = page.locator(".canvas-assistant-studio-add-popup");
             await waitForMenuBelow(page, add, addMenu);
-            expect(Math.abs(await addMenu.evaluate(element => element.offsetHeight) - 152)).toBeLessThanOrEqual(6);
+            expect(Math.abs(await addMenu.evaluate(element => element.offsetHeight) - 180)).toBeLessThanOrEqual(6);
+            expect(await page.getByRole("menuitem", { name: /模版/ }).isVisible()).toBe(true);
             const chooserPromise = page.waitForEvent("filechooser");
             const option = page.getByRole("menuitem", { name: action, exact: true });
             expect(await option.innerText()).toBe(action);
@@ -812,7 +827,7 @@ test("创作对话框合并添加入口并将资产引用和技能交给助手",
         await add.press("Enter");
         const firstAddOption = page.getByRole("menuitem", { name: "文件和素材", exact: true });
         await page.waitForFunction(element => element === document.activeElement, await firstAddOption.elementHandle());
-        for (const name of ["文件夹", "资产库", "技能"]) {
+        for (const name of ["文件夹", "资产库", "模版", "技能"]) {
             await page.keyboard.press("ArrowDown");
             const option = page.getByRole("menuitem", { name, exact: true });
             await page.waitForFunction(element => element === document.activeElement, await option.elementHandle());
@@ -854,10 +869,21 @@ test("创作对话框合并添加入口并将资产引用和技能交给助手",
         const attachedSkill = page.getByRole("button", { name: /移除技能.*多语种 UGC 带货/ });
         expect(await attachedSkill.evaluate(el => el.closest(".canvas-assistant-chips")?.nextElementSibling?.matches(".canvas-assistant-composer-bar"))).toBe(true);
         await send.click();
-        await page.getByText(/已收到创作需求/).waitFor();
-        await verifyConversationComposerLayout(page);
-        expect(chatRequests[0]?.references).toEqual([{ kind: "asset", id: "composer-storyboard" }]);
-        expect(chatRequests[0]?.skills.map(skill => skill.skillId)).toEqual(["product-multilingual-ugc"]);
+        await page.getByTestId("canvas-editor-target").waitFor();
+        expect(createdCanvases).toHaveLength(1);
+        const handoff = await page.evaluate(() => (window as { __lastCanvasHandoff?: { pathname?: string; state?: Record<string, unknown> } }).__lastCanvasHandoff);
+        expect(handoff?.pathname).toBe(`/canvas/${encodeURIComponent(createdCanvases[0]!.id)}`);
+        expect(handoff?.state).toMatchObject({
+            openAssistant: true,
+            fromLaunchpad: true,
+            autoFollow: true,
+            launchpadSubmission: {
+                text: "参考现有素材，列出三个镜头的画面和动作。\n\n@[asset:composer-storyboard]",
+                references: [{ kind: "asset", id: "composer-storyboard" }],
+                skills: [{ skillId: "product-multilingual-ugc" }],
+                autoSend: true,
+            },
+        });
     } finally {
         await page.close();
     }
@@ -882,14 +908,20 @@ test("启动工作流等待已安装技能，缺失时由用户明确选择仅�
         expect(await send.isDisabled()).toBe(true);
         await page.getByRole("button", { name: "仅发送提示词" }).click();
         await send.click();
-        await page.getByText("已收到创作需求：旧片新剪").waitFor();
-        expect(chatRequests.map(request => request.skills)).toEqual([[]]);
+        await page.getByTestId("canvas-editor-target").waitFor();
+        const handoff = await page.evaluate(() => (window as { __lastCanvasHandoff?: { state?: Record<string, unknown> } }).__lastCanvasHandoff);
+        expect(handoff?.state).toMatchObject({
+            openAssistant: true,
+            fromLaunchpad: true,
+            autoFollow: true,
+            launchpadSubmission: { text: "旧片新剪", skills: [], autoSend: true },
+        });
     } finally {
         await page.close();
     }
 }, 15000);
 
-test("/launch 深链参数水合技能与提示词，首次发送自动建画布并直连真实 assistant/chat 且开放画布跳转", async () => {
+test("/launch 深链参数水合技能与提示词，首次发送自动建画布并直达画布右侧导演栏且支持 ?canvasId 回放", async () => {
     const context = await browser.newContext({ viewport: { width: 1280, height: 840 } });
     const page = await context.newPage();
     const pageErrors: string[] = [];
@@ -911,56 +943,53 @@ test("/launch 深链参数水合技能与提示词，首次发送自动建画布
     await composer.press("Home");
     await page.getByRole("button", { name: "引用 视频 1 · clip.mp4" }).click();
     await page.getByRole("button", { name: "发送", exact: true }).click();
-    await page.getByText(/^已收到创作需求：/).waitFor({ timeout: 10000 });
-    expect(await page.getByText("对话还没读回来").count()).toBe(0);
+    await page.getByTestId("canvas-editor-target").waitFor({ timeout: 10000 });
 
     expect(createdCanvases).toHaveLength(1);
     const createdId = createdCanvases[0]!.id;
     expect(createdCanvases[0]!.title).toBe("@视频 1 帮我复刻一条美妆开箱爆款短视频");
-    expect(chatRequests).toHaveLength(1);
-    expect(chatRequests[0]).toMatchObject({
-        canvasId: createdId,
-        message: "@[attachment:clip-res:clip-asset] 帮我复刻一条美妆开箱爆款短视频",
-    });
-    expect(chatRequests[0]!.skills.map((item) => item.skillId)).toEqual(["viral-video-clone"]);
     expect(legacyConversationRequests).toEqual([]);
-
-    // URL 已替换为 ?canvasId=<id>，顶栏「在画布中打开」指向 /canvas/<id>（无重复技能/历史画布/外部素材入口）
-    const currentUrl = new URL(page.url());
-    expect(currentUrl.searchParams.get("canvasId")).toBe(createdId);
-    const openCanvasLink = page.getByRole("link", { name: "在画布中打开" });
-    await openCanvasLink.waitFor();
-    expect(await openCanvasLink.getAttribute("href")).toBe(`/canvas/${encodeURIComponent(createdId)}`);
-    const projectHeading = page.locator(".canvas-assistant-header").getByRole("heading");
-    const projectBible = page.getByRole("button", { name: "创作设定集" });
-    for (const width of [1280, 390]) {
-        await page.setViewportSize({ width, height: 840 });
-        const titleBox = (await projectHeading.boundingBox())!;
-        const compact = (await openCanvasLink.boundingBox())!;
-        expect(compact.width).toBe(28);
-        expect(compact.x - titleBox.x - titleBox.width).toBeCloseTo(6, 0);
-
-        await openCanvasLink.hover();
-        const link = await openCanvasLink.elementHandle();
-        await page.waitForFunction((element) => element!.getBoundingClientRect().width > 64, link);
-        const expanded = (await openCanvasLink.boundingBox())!;
-        const bibleBox = (await projectBible.boundingBox())!;
-        expect(expanded.x + expanded.width).toBeLessThanOrEqual(bibleBox.x);
-
-        await page.mouse.move(0, 190);
-        await page.waitForFunction((element) => element!.getBoundingClientRect().width === 28, link);
-    }
-    await openCanvasLink.click();
-    await page.getByTestId("canvas-editor-target").waitFor();
-    expect(await page.getByRole("link", { name: "打开技能市场和我的投稿" }).count()).toBe(0);
+    const handoff = await page.evaluate(() => (window as { __lastCanvasHandoff?: { pathname?: string; state?: Record<string, unknown> } }).__lastCanvasHandoff);
+    expect(handoff?.pathname).toBe(`/canvas/${encodeURIComponent(createdId)}`);
+    expect(handoff?.state).toMatchObject({
+        openAssistant: true,
+        fromLaunchpad: true,
+        autoFollow: true,
+        launchpadSubmission: {
+            text: "@[attachment:clip-res:clip-asset] 帮我复刻一条美妆开箱爆款短视频",
+            skills: [{ skillId: "viral-video-clone" }],
+            autoSend: true,
+        },
+    });
 
     await page.goto(`${server.url}create`);
     await page.getByRole("heading", { name: "和 BeefTV Agent 一起创作" }).waitFor({ timeout: 5000 });
     expect(await page.getByRole("link", { name: "在画布中打开" }).count()).toBe(0);
 
+    turnsByCanvas.set(createdId, [{
+        turnId: "turn-seeded-1",
+        userText: "@[attachment:clip-res:clip-asset] 帮我复刻一条美妆开箱爆款短视频",
+        selectedNodeIds: [],
+        reply: "已收到创作需求：@[attachment:clip-res:clip-asset] 帮我复刻一条美妆开箱爆款短视频",
+        toolCalls: [],
+        reasoning: [],
+        change: null,
+        proposals: [],
+        scriptProposals: [],
+        outputs: [],
+        plan: null,
+        error: null,
+        cancelled: false,
+        supplements: [],
+        attachments: [],
+        skills: [],
+        createdAt: new Date().toISOString(),
+    }]);
     await page.goto(`${server.url}create?canvasId=${encodeURIComponent(createdId)}`);
     await page.getByText(/^已收到创作需求：/).waitFor({ timeout: 5000 });
-    expect(await page.getByRole("link", { name: "在画布中打开" }).getAttribute("href")).toBe(`/canvas/${encodeURIComponent(createdId)}`);
+    const openCanvasLink = page.getByRole("link", { name: "在画布中打开" });
+    await openCanvasLink.waitFor();
+    expect(await openCanvasLink.getAttribute("href")).toBe(`/canvas/${encodeURIComponent(createdId)}`);
 
     expect(pageErrors).toEqual([]);
     await context.close();

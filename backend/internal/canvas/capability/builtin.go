@@ -49,10 +49,10 @@ func newBuiltinRegistry() *Registry {
 			PatchFields: editableNodeFields("metadata.content", "Markdown 正文", "Markdown 正文"),
 		},
 		generatedMediaDescriptor("image", "3", "图片", 720, 405, "image", ConnectionPolicy{
-			CanSource: true, CanTarget: true, CanReference: true, AcceptedInputKinds: []string{"text", "image", "upscale-result"},
+			CanSource: true, CanTarget: true, CanReference: true, AcceptedInputKinds: []string{"text", "image", "upscale-result", "director"},
 		}),
 		generatedMediaDescriptor("video", "3", "视频", 720, 405, "video", ConnectionPolicy{
-			CanSource: true, CanTarget: true, CanReference: true, AcceptedInputKinds: []string{"text", "image", "video", "audio", "upscale-result"},
+			CanSource: true, CanTarget: true, CanReference: true, AcceptedInputKinds: []string{"text", "image", "video", "audio", "upscale-result", "director"},
 		}),
 		{
 			Type: "upscale", Version: "1", Label: "AI超分", DefaultWidth: 420, DefaultHeight: 240,
@@ -63,7 +63,7 @@ func newBuiltinRegistry() *Registry {
 			CreateMetadata: func(string) map[string]any { return map[string]any{"status": "idle"} },
 		},
 		generatedMediaDescriptor("audio", "3", "音频", 340, 120, "audio", ConnectionPolicy{
-			CanSource: true, CanTarget: true, CanReference: true, AcceptedInputKinds: []string{"text", "image", "audio"},
+			CanSource: true, CanTarget: true, CanReference: true, AcceptedInputKinds: []string{"text", "image", "video", "audio"},
 		}),
 		{
 			Type: "frame", Version: "1", Label: "背板", DefaultWidth: 760, DefaultHeight: 520,
@@ -116,6 +116,39 @@ func newBuiltinRegistry() *Registry {
 				return map[string]any{"status": "idle", "workflowKind": "script", "storyboard": map[string]any{"rows": []any{}, "visibleColumns": []any{"shotNumber", "durationSeconds", "videoMotionPrompt", "dialogue", "assets"}, "referenceNodeIds": []any{}}}
 			},
 		},
+		{
+			Type: "director", Version: "2", Label: "3D 导演片场", DefaultWidth: 340, DefaultHeight: 280,
+			Purpose:       "声明式 3D 导演片场：导入单图自动重建 3D 空间并完成多机位、多角色走位预演，一键生成精修首帧与电影感运镜视频草稿。",
+			GoodFor:       []string{"多机位视角切换（含 180°/环绕/过肩）", "多角色站位与走位关系锁定", "固定景别与运镜构图", "两步法出图与成片视频"},
+			NotIdealFor:   []string{"纯文本记录", "无需空间走位控制的单人头像生成"},
+			Tradeoffs:     []string{"需先定片场或传入参考图建立 3D 空间，但能稳定锁住景别、机位与角色位置"},
+			Actions:       []string{"create_stage", "block_cast", "direct_camera", "inspect_stage", "export_pack"},
+			InputKind:     "director",
+			Connection:    ConnectionPolicy{CanSource: true, CanTarget: true, AcceptedInputKinds: []string{"text", "image"}},
+			CanUpdate:     true,
+			SummaryFields: []string{"directorStage"}, DetailFields: []string{"directorStage"},
+			ProjectionKind: "director_stage", ProjectionField: "directorStage",
+			PatchFields: map[string]PatchField{
+				"title": {Path: "title", Kind: patchKindString, Label: "片场名称", Order: 10, Description: "3D 导演片场标题", MaxRunes: maxAgentNodeTitleRunes},
+			},
+			CreateMetadata: func(title string) map[string]any {
+				return map[string]any{
+					"status": "idle",
+					"directorStage": map[string]any{
+						"version":      2,
+						"title":        title,
+						"aspectRatio":  "16:9",
+						"activeShotId": "shot-1",
+						"stage":        map[string]any{"kind": "template", "templateId": "empty_studio", "reconstructionMode": "cloud", "actorStyle": "capsule", "fovDeg": 55},
+						"cast":         []any{},
+						"props":        []any{},
+						"shots": []any{
+							map[string]any{"id": "shot-1", "name": "镜 1", "durationSec": 5, "fps": 24, "shotSize": "medium", "angle": "eye_level", "focalLengthMm": 35, "cameraMove": "static"},
+						},
+					},
+				}
+			},
+		},
 	})
 	if err != nil {
 		panic(err)
@@ -146,7 +179,7 @@ func generatedDraftFields(kind string) map[string]PatchField {
 	names := []string{"model"}
 	switch kind {
 	case "image":
-		names = append(names, "size", "quality", "transparentBackground", "seedreamOptimize", "seedreamOutputFormat", "seedreamWatermark")
+		names = append(names, "size", "quality", "transparentBackground", "seedreamMode", "seedreamOptimize", "seedreamOutputFormat", "seedreamWatermark")
 		fields["count"] = PatchField{Path: "metadata.count", Kind: patchKindNumber, Label: "生成数量", Order: 30}
 	case "video":
 		names = append(names, "size", "seconds", "vquality", "generateAudio", "watermark", "returnLastFrame", "videoWebSearch", "videoScenePreset", "videoEditOperation", "videoStartFrameNodeId", "videoEndFrameNodeId", "videoMiddleFrameNodeId")
@@ -166,13 +199,31 @@ func generatedDraftFields(kind string) map[string]PatchField {
 			Path: "metadata.videoMiddleFrameTime", Kind: patchKindNumber, Label: "中间帧时间", Order: 73,
 			Description: "中间关键帧时间点（秒）", Clearable: true,
 		}
+		fields["videoTranslationTargetLanguage"] = PatchField{
+			Path: "metadata.videoTranslationTargetLanguage", Kind: patchKindString, Label: "翻译目标语言", Order: 74,
+			Description: "视频翻译目标语种代码（如 en、ja、ko、es）", MaxRunes: 32, Clearable: true,
+		}
+		fields["videoTranslationDialogueEnhancement"] = PatchField{
+			Path: "metadata.videoTranslationDialogueEnhancement", Kind: patchKindString, Label: "对白增强", Order: 75,
+			Description: "视频翻译人声对白增强档位", MaxRunes: 32, Clearable: true,
+		}
+		fields["videoTranslationSubtitleText"] = PatchField{
+			Path: "metadata.videoTranslationSubtitleText", Kind: patchKindString, Label: "目标字幕 SRT", Order: 76,
+			Description: "视频翻译外挂 SRT 字幕正文（与术语表互斥）", MaxRunes: 65536, Clearable: true,
+		}
+		fields["videoTranslationGlossaries"] = PatchField{
+			Path: "metadata.videoTranslationGlossaries", Kind: patchKindArray, Label: "翻译术语表", Order: 77,
+			Description: "视频翻译专有名词术语表（[{source,target}]，最多 20 组，与外挂字幕互斥）", Clearable: true,
+		}
 	case "audio":
-		names = append(names, "audioVoice", "audioFormat", "audioSpeed", "audioPitch", "audioVolume", "audioInstructions")
+		names = append(names, "audioVoice", "audioEmotion", "audioFormat", "audioSampleRate", "audioSpeed", "audioPitch", "audioVolume", "audioInstructions", "audioRefText", "audioLanguage", "audioOperation")
 	}
 	for index, name := range names {
 		max := 256
 		if name == "audioInstructions" {
 			max = 4096
+		} else if name == "audioRefText" {
+			max = 500
 		}
 		fields[name] = PatchField{Path: "metadata." + name, Kind: patchKindString, Label: name, Order: 40 + index,
 			Description: "草稿参数", MaxRunes: max}

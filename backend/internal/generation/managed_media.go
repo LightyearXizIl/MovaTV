@@ -26,7 +26,7 @@ func legacyMediaError(err error) error {
 		if upstream.Body != "" {
 			body = []byte(upstream.Body)
 		}
-		return HTTPError{StatusCode: upstream.StatusCode, Body: string(body), RequestID: upstream.RequestID}
+		return HTTPError{StatusCode: upstream.StatusCode, Body: string(body), RequestID: upstream.RequestID, LimitScope: upstream.LimitScope}
 	}
 	return err
 }
@@ -111,7 +111,7 @@ func executeManagedMedia(ctx context.Context, client *beeftv.MediaClient, reques
 		if errors.As(err, &upload) {
 			return nil, RequestPreparationError{Cause: referenceMediaUploadError(ctx, err)}
 		}
-		if beeftv.IsDefiniteMediaRejection(err) || beeftv.IsUserConcurrencyLimitError(err) {
+		if beeftv.IsDefiniteMediaRejection(err) || beeftv.IsPreHandlerMediaLimitError(err) {
 			return nil, err
 		}
 		if sent, lookupErr := runtime.ManagedMedia.Sent(ctx); lookupErr != nil || sent {
@@ -129,7 +129,12 @@ func managedReference(media Media, role string) beeftv.LocalMediaReference {
 func managedImageOptions(input Input) map[string]any {
 	config := input.Config
 	options := map[string]any{}
-	if size := managedImageSize(input.ImageCapability, config.Size); size != "" {
+	family := providerpreset.SeedreamFamily(config.Model)
+	if family != "" && config.SeedreamMode == "layers" {
+		if resolved, err := providerpreset.ResolveSeedreamSize(family, config.Size, true); err == nil && resolved != "" {
+			options["size"] = resolved
+		}
+	} else if size := managedImageSize(input.ImageCapability, config.Size); size != "" {
 		options["size"] = size
 	}
 	if quality := managedImageQuality(input.ImageCapability, config.Quality); quality != "" {
@@ -138,7 +143,6 @@ func managedImageOptions(input Input) map[string]any {
 	if n, err := strconv.Atoi(config.Count); err == nil && n > 0 {
 		options["n"] = n
 	}
-	family := providerpreset.SeedreamFamily(config.Model)
 	if format := resolvedImageOutputFormat(input.ImageCapability, config, false); format != "" {
 		if family != "" && strings.EqualFold(format, "webp") {
 			format = "png"
@@ -420,6 +424,7 @@ func newMediaProtocolClient(ctx context.Context, config Config, includeManagedAu
 	// Official BeefTV upload cache, OAuth credential refresh, and account hints must
 	// never attach to third-party or custom-key managed-media-v1 gateways.
 	if includeManagedAuth {
+		client.TeamID = strings.TrimSpace(config.ManagedTeamID)
 		if cachePort, ok := runtime.ManagedMedia.(beeftv.MediaUploadCachePort); ok {
 			client.UploadCache = cachePort.UploadCache()
 		}

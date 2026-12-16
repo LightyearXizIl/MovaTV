@@ -14,6 +14,7 @@ import { awaitBusinessTasks, cancelBusinessTaskWait, isToolPark } from './await-
 import { timelineDeliveryTool } from './timeline-delivery.mjs';
 import { SKILL_PAGE_MAX_LINES, renderSkillPage } from './skill-resource.mjs';
 import { redactSensitiveToolArgs } from './durable-approval.mjs';
+import { resolveActiveContext } from './multitenant-context.mjs';
 
 const CANVAS_NODE_UPDATE = 'canvas.node.update';
 
@@ -29,6 +30,7 @@ const REBASABLE_WRITES = new Set([
   'canvas.video.extract_frames',
   'canvas.video.separate_audio',
   'canvas.video.add_label',
+  'canvas.video.proof_reel',
   'canvas.video.split_shots',
   'canvas.image.split_grid',
   'canvas.media.upscale',
@@ -155,17 +157,30 @@ export function createOperationBridge({
   async function opsRequest(method, apiPath, body, signal, turnId) {
     const timeoutMs = apiPath === '/ops/skill.script.run'
       ? SKILL_SCRIPT_REQUEST_TIMEOUT_MS
-      : apiPath === '/ops/media.transcribe'
-        ? 600000
-        : apiPath.startsWith('/ops/canvas.video.') || apiPath.startsWith('/ops/canvas.media.') || apiPath.startsWith('/ops/canvas.image.')
-          ? 185000
-          : apiPath.startsWith('/ops/media.')
-            ? 95000
-            : apiPath === '/assistant/runtime/tool-precheck'
-              ? 45000
-              : 30000;
+      : apiPath === '/ops/canvas.video.separate_audio'
+        || apiPath === '/ops/canvas.video.add_label'
+        || apiPath === '/ops/canvas.video.split_shots'
+        || apiPath === '/ops/media.transcribe'
+        ? 960000
+        : apiPath === '/ops/workspace.cloud_sync.push'
+          || apiPath === '/ops/workspace.cloud_sync.pull'
+          || apiPath === '/ops/workspace.cloud_sync.restore'
+          ? 600000
+          : apiPath.startsWith('/ops/canvas.video.') || apiPath.startsWith('/ops/canvas.media.') || apiPath.startsWith('/ops/canvas.image.')
+            ? 185000
+          : apiPath === '/ops/workspace.storage.cleanup'
+            ? 120000
+            : apiPath.startsWith('/ops/media.')
+              ? 95000
+              : apiPath.startsWith('/ops/workspace.cloud_sync.') || apiPath === '/ops/workspace.storage.inspect'
+                ? 60000
+                : apiPath === '/assistant/runtime/tool-precheck'
+                  ? 45000
+                  : 30000;
     const combinedSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs);
+    const { opsForwardHeaders } = resolveActiveContext(turnBudgetContext);
     const headers = {
+      ...opsForwardHeaders,
       'Content-Type': 'application/json',
       'X-Beeftv-Agent-Token': hostToken,
       ...(turnId ? { 'X-Beeftv-Agent-Turn': turnId } : {}),
@@ -453,8 +468,12 @@ export function createOperationBridge({
             : descriptor.id === 'canvas.nodes.get'
               ? canvasNodesGetView(data)
               : canvasWriteView(data, descriptor.id, params);
+          const activeAuth = resolveActiveContext(turnBudgetContext).runtimeAuth;
+          const activeMediaModel = activeAuth?.modelId
+            ? { api: activeAuth.modelApi, modelId: activeAuth.modelId, inputModalities: activeAuth.inputModalities }
+            : mediaModel;
           const converted = mediaToolResult(projected, descriptor.id, {
-            ...mediaModel,
+            ...activeMediaModel,
             originTurnId: turn.turnId,
             canvasId,
             sessionId: identityPrefix,

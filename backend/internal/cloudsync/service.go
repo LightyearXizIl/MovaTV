@@ -9,13 +9,16 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"infinite-canvas/backend/internal/asset"
+	"infinite-canvas/backend/internal/assistantpersonalization"
 	"infinite-canvas/backend/internal/canvas"
 	"infinite-canvas/backend/internal/kernel"
 	"infinite-canvas/backend/internal/model"
 	"infinite-canvas/backend/internal/repository"
+	"infinite-canvas/backend/internal/workspacesettings"
 
 	"gorm.io/gorm"
 )
@@ -46,8 +49,40 @@ type Service struct {
 	deviceName    string
 	tempDir       string
 
-	mu              sync.RWMutex
-	onCanvasChanged func(userID, canvasID string, revision int64)
+	mu                  sync.RWMutex
+	onCanvasChanged     func(userID, canvasID string, revision int64)
+	concurrencyProvider func() int
+	prefsStateDir       string
+	workspaceSettings   *workspacesettings.Service
+	personalization     *assistantpersonalization.Service
+	sessionBridge       AssistantSessionBridge
+	progress            progressTracker
+	activeOps           atomic.Int32
+	materializeMu       sync.Mutex
+}
+
+func (s *Service) beginSyncOp() func() {
+	if s == nil {
+		return func() {}
+	}
+	s.activeOps.Add(1)
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.activeOps.Add(-1)
+		})
+	}
+}
+
+// IsSyncActive reports whether any PushCanvas, PullCanvas, RestoreRevision, or
+// blob transfer is currently in progress (covering the entire window through
+// ApplySyncedCanvasDocument so background/manual storage cleanup never races
+// newly materialized resources before the canvas row commits).
+func (s *Service) IsSyncActive() bool {
+	if s == nil {
+		return false
+	}
+	return s.activeOps.Load() > 0 || s.Progress().Active
 }
 
 func NewService(db *gorm.DB, fileStore *asset.FileStore, canvasApplier CanvasApplier, creds CredentialProvider, deviceName string) *Service {
@@ -79,6 +114,26 @@ func (s *Service) SetTempDir(dir string) {
 	s.tempDir = strings.TrimSpace(dir)
 }
 
+func (s *Service) ActiveSpaceSummary() ActiveSpaceSummary {
+	if s == nil || s.creds == nil {
+		return ActiveSpaceSummary{Mode: "personal"}
+	}
+	if switcher, ok := s.creds.(SpaceSwitcher); ok {
+		return switcher.ActiveSpaceSummary()
+	}
+	return ActiveSpaceSummary{Mode: "personal"}
+}
+
+func (s *Service) SetActiveSpace(ctx context.Context, teamID string) (ActiveSpaceSummary, error) {
+	if s == nil || s.creds == nil {
+		return ActiveSpaceSummary{Mode: "personal"}, ErrNotConnected()
+	}
+	if switcher, ok := s.creds.(SpaceSwitcher); ok {
+		return switcher.SetActiveSpace(ctx, teamID)
+	}
+	return ActiveSpaceSummary{Mode: "personal"}, kernel.NewAppError(http.StatusNotImplemented, "当前环境不支持切换工作空间")
+}
+
 func (s *Service) SetOnCanvasChanged(fn func(userID, canvasID string, revision int64)) {
 	if s == nil {
 		return
@@ -104,16 +159,21 @@ func (s *Service) resolveCred() (Credential, error) {
 	return s.creds.ResolveCloudSyncCredential()
 }
 
-func (s *Service) countLocalSynced(localUserID string) int {
+func (s *Service) countLocalSynced(localUserID, teamID string) int {
 	var count int64
 	_ = s.db.Model(&model.CloudSyncCanvasState{}).
-		Where("user_id = ? AND last_synced_cloud_rev > 0", localUserID).
+		Where("user_id = ? AND team_id = ? AND last_synced_cloud_rev > 0", localUserID, strings.TrimSpace(teamID)).
 		Count(&count).Error
 	return int(count)
 }
 
 func (s *Service) Status(ctx context.Context, localUserID string) (SyncStatus, error) {
-	localCount := s.countLocalSynced(localUserID)
+	return s.StatusForSpace(ctx, localUserID, "")
+}
+
+func (s *Service) StatusForSpace(ctx context.Context, localUserID, teamID string) (SyncStatus, error) {
+	teamID = strings.TrimSpace(teamID)
+	localCount := s.countLocalSynced(localUserID, teamID)
 	cred, err := s.resolveCred()
 	if err != nil {
 		var appErr *kernel.AppError
@@ -121,15 +181,25 @@ func (s *Service) Status(ctx context.Context, localUserID string) (SyncStatus, e
 			return SyncStatus{
 				Connected:        false,
 				Enabled:          false,
+				TeamID:           teamID,
 				DeviceName:       s.deviceName,
 				LocalSyncedCount: localCount,
 			}, nil
 		}
 		return SyncStatus{}, err
 	}
-	status, err := s.client.GetStatus(ctx, cred)
+	status, err := s.client.GetStatus(ctx, cred.WithTeam(teamID))
 	if err != nil {
 		return SyncStatus{}, err
+	}
+	if status.SpaceType == "" {
+		defaultTrue := true
+		if status.CanWrite == nil {
+			status.CanWrite = &defaultTrue
+		}
+		if status.CanPurgeTrash == nil {
+			status.CanPurgeTrash = &defaultTrue
+		}
 	}
 	status.Connected = true
 	status.DeviceName = s.deviceName
@@ -138,6 +208,11 @@ func (s *Service) Status(ctx context.Context, localUserID string) (SyncStatus, e
 }
 
 func (s *Service) ListCanvases(ctx context.Context, localUserID string) ([]MergedCanvasItem, error) {
+	return s.ListCanvasesForSpace(ctx, localUserID, "")
+}
+
+func (s *Service) ListCanvasesForSpace(ctx context.Context, localUserID, teamID string) ([]MergedCanvasItem, error) {
+	teamID = strings.TrimSpace(teamID)
 	var localProjects []model.CanvasProject
 	if err := s.db.Where("user_id = ?", localUserID).Order("updated_at DESC").Find(&localProjects).Error; err != nil {
 		return nil, fmt.Errorf("读取本地画布列表失败: %w", err)
@@ -145,6 +220,10 @@ func (s *Service) ListCanvases(ctx context.Context, localUserID string) ([]Merge
 	var states []model.CloudSyncCanvasState
 	if err := s.db.Where("user_id = ?", localUserID).Find(&states).Error; err != nil {
 		return nil, fmt.Errorf("读取云同步状态失败: %w", err)
+	}
+	localFolders, err := s.loadLocalFolderMap(localUserID)
+	if err != nil {
+		return nil, fmt.Errorf("读取本地项目文件夹失败: %w", err)
 	}
 	stateByID := make(map[string]model.CloudSyncCanvasState, len(states))
 	for _, st := range states {
@@ -157,7 +236,7 @@ func (s *Service) ListCanvases(ctx context.Context, localUserID string) ([]Merge
 
 	remoteByID := map[string]CloudCanvasSummary{}
 	if cred, credErr := s.resolveCred(); credErr == nil {
-		remoteItems, err := s.client.ListCanvases(ctx, cred)
+		remoteItems, err := s.client.ListCanvases(ctx, cred.WithTeam(teamID))
 		if err != nil {
 			return nil, err
 		}
@@ -183,15 +262,43 @@ func (s *Service) ListCanvases(ctx context.Context, localUserID string) ([]Merge
 	for id := range allIDs {
 		localProj, hasLocal := localByID[id]
 		remoteProj, hasRemote := remoteByID[id]
-		state, hasState := stateByID[id]
+		rawState, hasRawState := stateByID[id]
+		stateMatchesSpace := hasRawState && strings.TrimSpace(rawState.TeamID) == teamID
+		var state model.CloudSyncCanvasState
+		hasState := false
+		if stateMatchesSpace {
+			state = rawState
+			hasState = true
+		}
+
+		var localFolder *model.CanvasLibraryFolder
+		if hasLocal {
+			if fid := strings.TrimSpace(localProj.LibraryFolderID); fid != "" {
+				if folder, ok := localFolders[fid]; ok {
+					folderCopy := folder
+					localFolder = &folderCopy
+				}
+			}
+		}
 
 		item := MergedCanvasItem{
 			CanvasID:    id,
 			LocalExists: hasLocal,
 			CloudExists: hasRemote,
+			TeamID:      teamID,
+		}
+		if hasRawState && rawState.SyncEnabled && rawState.LastSyncedCloudRev > 0 && strings.TrimSpace(rawState.TeamID) != teamID {
+			item.SyncedElsewhere = true
+			item.SyncedTeamID = strings.TrimSpace(rawState.TeamID)
 		}
 		if hasLocal {
 			item.Title = localProj.Title
+			item.FolderID = strings.TrimSpace(localProj.LibraryFolderID)
+			if localFolder != nil {
+				item.FolderName = strings.TrimSpace(localFolder.Name)
+			} else if item.FolderID != "" && hasRemote && strings.TrimSpace(remoteProj.FolderID) == item.FolderID {
+				item.FolderName = strings.TrimSpace(remoteProj.FolderName)
+			}
 			item.LocalRevision = localProj.Revision
 			ts := localProj.UpdatedAt.UTC()
 			item.LocalUpdatedAt = &ts
@@ -199,6 +306,15 @@ func (s *Service) ListCanvases(ctx context.Context, localUserID string) ([]Merge
 		if hasRemote {
 			if item.Title == "" {
 				item.Title = remoteProj.Title
+			}
+			if !hasLocal {
+				item.FolderID = strings.TrimSpace(remoteProj.FolderID)
+				item.FolderName = strings.TrimSpace(remoteProj.FolderName)
+				if item.FolderID != "" {
+					if lf, ok := localFolders[item.FolderID]; ok && strings.TrimSpace(lf.Name) != "" {
+						item.FolderName = strings.TrimSpace(lf.Name)
+					}
+				}
 			}
 			item.CloudRevision = remoteProj.CloudRevision
 			item.LastEditorName = remoteProj.LastEditorName
@@ -215,7 +331,7 @@ func (s *Service) ListCanvases(ctx context.Context, localUserID string) ([]Merge
 			item.LastSyncedAt = state.LastSyncedAt
 			item.LastError = state.LastError
 		}
-		item.SyncState = s.classifyCanvasSyncState(localUserID, localProj, hasLocal, remoteProj, hasRemote, state, hasState)
+		item.SyncState = s.classifyCanvasSyncState(localUserID, localProj, hasLocal, localFolder, remoteProj, hasRemote, state, hasState)
 		items = append(items, item)
 	}
 
@@ -245,6 +361,7 @@ func (s *Service) classifyCanvasSyncState(
 	localUserID string,
 	local model.CanvasProject,
 	hasLocal bool,
+	localFolder *model.CanvasLibraryFolder,
 	remote CloudCanvasSummary,
 	hasRemote bool,
 	state model.CloudSyncCanvasState,
@@ -259,9 +376,21 @@ func (s *Service) classifyCanvasSyncState(
 		return SyncStateSynced
 	}
 
-	// Fast path: avoid loading drawings and full-payload re-hashing when local
-	// revision has not advanced past the last synced watermark.
-	if hasState && state.LastSyncedCloudRev > 0 && local.Revision <= state.LastSyncedLocalRev {
+	localFolderID := strings.TrimSpace(local.LibraryFolderID)
+	remoteFolderID := strings.TrimSpace(remote.FolderID)
+	localFolderName := ""
+	if localFolder != nil {
+		localFolderName = strings.TrimSpace(localFolder.Name)
+	}
+	remoteFolderName := strings.TrimSpace(remote.FolderName)
+	folderChanged := localFolderID != remoteFolderID ||
+		(localFolder != nil && localFolderName != remoteFolderName) ||
+		isLocalFolderModifiedAfterSync(localFolder, state) ||
+		strings.TrimSpace(state.LastError) != ""
+
+	// Fast path: avoid loading drawings and full-payload re-hashing when neither
+	// the local canvas revision nor its project-folder metadata has changed.
+	if hasState && state.LastSyncedCloudRev > 0 && local.Revision <= state.LastSyncedLocalRev && !folderChanged {
 		if remote.CloudRevision > state.LastSyncedCloudRev {
 			return SyncStateBehind
 		}
@@ -269,7 +398,9 @@ func (s *Service) classifyCanvasSyncState(
 	}
 
 	drawings, _ := s.loadLocalDrawings(localUserID, local.ID)
-	localHash := ComputeContentHash(local.Title, local.PayloadJSON, drawingsToRefs(drawings))
+	drawingRefs := drawingsToRefs(drawings)
+	wirePayload := BuildSyncPayload(local.PayloadJSON, local.LibraryFolderID, localFolder)
+	localHash := ComputeContentHash(local.Title, wirePayload, drawingRefs)
 
 	if !hasState || state.LastSyncedCloudRev <= 0 {
 		if remote.ContentHash != "" && remote.ContentHash == localHash {
@@ -278,8 +409,11 @@ func (s *Service) classifyCanvasSyncState(
 		return SyncStateDiverged
 	}
 
-	localChanged := state.LastSyncedContentHash == "" || localHash != state.LastSyncedContentHash
+	localChanged := isLocalCanvasModifiedSinceSync(local, localFolder, drawingRefs, localHash, state)
 	cloudChanged := remote.CloudRevision > state.LastSyncedCloudRev
+	if !cloudChanged && localFolderID != "" && (remoteFolderID != localFolderID || (localFolderName != "" && remoteFolderName != localFolderName)) {
+		localChanged = true
+	}
 
 	switch {
 	case localChanged && cloudChanged:
@@ -294,14 +428,17 @@ func (s *Service) classifyCanvasSyncState(
 }
 
 func (s *Service) PushCanvas(ctx context.Context, localUserID, canvasID string, opts PushOptions) (PushResult, error) {
+	defer s.beginSyncOp()()
 	canvasID = strings.TrimSpace(canvasID)
 	if canvasID == "" {
 		return PushResult{}, kernel.BadAuthRequest("画布 ID 必填")
 	}
+	teamID := strings.TrimSpace(opts.TeamID)
 	cred, err := s.resolveCred()
 	if err != nil {
 		return PushResult{}, err
 	}
+	cred = cred.WithTeam(teamID)
 
 	project, err := s.loadLocalCanvas(localUserID, canvasID)
 	if err != nil {
@@ -311,7 +448,7 @@ func (s *Service) PushCanvas(ctx context.Context, localUserID, canvasID string, 
 	if err != nil {
 		return PushResult{}, err
 	}
-	state := s.loadSyncState(localUserID, canvasID)
+	state := s.loadSyncStateForSpace(localUserID, canvasID, teamID)
 	baseRev := state.LastSyncedCloudRev
 	basePayload := state.LastSyncedPayloadJSON
 	baseDrawings := decodeDrawingsJSON(state.LastSyncedDrawingsJSON)
@@ -322,7 +459,20 @@ func (s *Service) PushCanvas(ctx context.Context, localUserID, canvasID string, 
 	var allConflicts []ConflictNodeInfo
 
 	for attempt := 0; attempt <= maxConflictMergeRetries; attempt++ {
-		resourceIDs, err := collectCanvasResourceIDs(project.PayloadJSON, drawings)
+		folderID := strings.TrimSpace(project.LibraryFolderID)
+		localFolder, err := s.loadLocalFolder(localUserID, folderID)
+		if err != nil {
+			return PushResult{}, err
+		}
+		folderName := ""
+		coverResourceID := ""
+		if localFolder != nil {
+			folderName = strings.TrimSpace(localFolder.Name)
+			coverResourceID = strings.TrimSpace(localFolder.CoverResourceID)
+		}
+		wirePayload := BuildSyncPayload(project.PayloadJSON, folderID, localFolder)
+
+		resourceIDs, err := collectCanvasResourceIDs(wirePayload, drawings, coverResourceID)
 		if err != nil {
 			return PushResult{}, err
 		}
@@ -332,7 +482,7 @@ func (s *Service) PushCanvas(ctx context.Context, localUserID, canvasID string, 
 		}
 		up, re, err := s.uploadMissingBlobs(ctx, cred, prepared)
 		if err != nil {
-			s.recordSyncError(localUserID, canvasID, err)
+			s.recordSyncErrorForSpace(localUserID, canvasID, teamID, err)
 			return PushResult{}, err
 		}
 		totalUploaded += up
@@ -355,7 +505,9 @@ func (s *Service) PushCanvas(ctx context.Context, localUserID, canvasID string, 
 		putResp, putErr := s.client.PutCanvas(ctx, cred, canvasID, PutCanvasRequest{
 			BaseRevision: baseRev,
 			Title:        project.Title,
-			PayloadJSON:  project.PayloadJSON,
+			FolderID:     &folderID,
+			FolderName:   &folderName,
+			PayloadJSON:  wirePayload,
 			Drawings:     drawingRefs,
 			Resources:    resourceRefs,
 			DeviceName:   s.deviceName,
@@ -366,15 +518,16 @@ func (s *Service) PushCanvas(ctx context.Context, localUserID, canvasID string, 
 			if !putResp.UpdatedAt.IsZero() {
 				now = putResp.UpdatedAt.Time.UTC()
 			}
-			contentHash := ComputeContentHash(project.Title, project.PayloadJSON, drawingRefs)
+			contentHash := ComputeContentHash(project.Title, wirePayload, drawingRefs)
 			if saveErr := s.saveSyncState(model.CloudSyncCanvasState{
 				CanvasID:               canvasID,
 				UserID:                 localUserID,
+				TeamID:                 teamID,
 				SyncEnabled:            true,
 				LastSyncedCloudRev:     putResp.CloudRevision,
 				LastSyncedLocalRev:     project.Revision,
 				LastSyncedContentHash:  contentHash,
-				LastSyncedPayloadJSON:  project.PayloadJSON,
+				LastSyncedPayloadJSON:  wirePayload,
 				LastSyncedDrawingsJSON: encodeDrawingsJSON(drawingRefs),
 				LastSyncedAt:           &now,
 				LastError:              "",
@@ -382,24 +535,27 @@ func (s *Service) PushCanvas(ctx context.Context, localUserID, canvasID string, 
 			}); saveErr != nil {
 				return PushResult{}, saveErr
 			}
+			syncedSessions, sessionWarn := s.pushCanvasSessionsBestEffort(ctx, cred, canvasID)
 			return PushResult{
-				CanvasID:      canvasID,
-				Title:         project.Title,
-				CloudRevision: putResp.CloudRevision,
-				LocalRevision: project.Revision,
-				ContentHash:   putResp.ContentHash,
-				UploadedBlobs: totalUploaded,
-				ReusedBlobs:   totalReused,
-				Merged:        merged,
-				ConflictCount: len(allConflicts),
-				ConflictNodes: allConflicts,
-				UpdatedAt:     now,
+				CanvasID:           canvasID,
+				Title:              project.Title,
+				CloudRevision:      putResp.CloudRevision,
+				LocalRevision:      project.Revision,
+				ContentHash:        putResp.ContentHash,
+				UploadedBlobs:      totalUploaded,
+				ReusedBlobs:        totalReused,
+				SyncedSessions:     syncedSessions,
+				SessionSyncWarning: sessionWarn,
+				Merged:             merged,
+				ConflictCount:      len(allConflicts),
+				ConflictNodes:      allConflicts,
+				UpdatedAt:          now,
 			}, nil
 		}
 
 		var conflictErr *ConflictError
 		if !errors.As(putErr, &conflictErr) || !opts.AutoResolve || attempt >= maxConflictMergeRetries {
-			s.recordSyncError(localUserID, canvasID, putErr)
+			s.recordSyncErrorForSpace(localUserID, canvasID, teamID, putErr)
 			return PushResult{}, putErr
 		}
 
@@ -413,7 +569,7 @@ func (s *Service) PushCanvas(ctx context.Context, localUserID, canvasID string, 
 				baseDrawings = nil
 				continue
 			}
-			s.recordSyncError(localUserID, canvasID, err)
+			s.recordSyncErrorForSpace(localUserID, canvasID, teamID, err)
 			return PushResult{}, err
 		}
 		if remoteDetail.Deleted {
@@ -422,8 +578,9 @@ func (s *Service) PushCanvas(ctx context.Context, localUserID, canvasID string, 
 			baseDrawings = nil
 			continue
 		}
+		remoteDetail.PayloadJSON = NormalizeRemotePayloadFolder(remoteDetail.PayloadJSON, remoteDetail.FolderID, remoteDetail.FolderName)
 		if _, _, dlErr := s.ensureRemoteResourcesLocal(ctx, cred, localUserID, remoteDetail.Resources); dlErr != nil {
-			s.recordSyncError(localUserID, canvasID, dlErr)
+			s.recordSyncErrorForSpace(localUserID, canvasID, teamID, dlErr)
 			return PushResult{}, dlErr
 		}
 
@@ -432,7 +589,7 @@ func (s *Service) PushCanvas(ctx context.Context, localUserID, canvasID string, 
 			localUserID, canvasID, basePayload, baseDrawings, remoteDetail, actorLabel,
 		)
 		if mergeErr != nil {
-			s.recordSyncError(localUserID, canvasID, mergeErr)
+			s.recordSyncErrorForSpace(localUserID, canvasID, teamID, mergeErr)
 			return PushResult{}, mergeErr
 		}
 
@@ -443,6 +600,7 @@ func (s *Service) PushCanvas(ctx context.Context, localUserID, canvasID string, 
 		if saveErr := s.saveSyncState(model.CloudSyncCanvasState{
 			CanvasID:               canvasID,
 			UserID:                 localUserID,
+			TeamID:                 teamID,
 			SyncEnabled:            true,
 			LastSyncedCloudRev:     remoteDetail.CloudRevision,
 			LastSyncedLocalRev:     applied.Project.Revision - 1,
@@ -470,30 +628,34 @@ func (s *Service) PushCanvas(ctx context.Context, localUserID, canvasID string, 
 }
 
 func (s *Service) PullCanvas(ctx context.Context, localUserID, canvasID string, opts PullOptions) (PullResult, error) {
+	defer s.beginSyncOp()()
 	canvasID = strings.TrimSpace(canvasID)
 	if canvasID == "" {
 		return PullResult{}, kernel.BadAuthRequest("画布 ID 必填")
 	}
+	teamID := strings.TrimSpace(opts.TeamID)
 	cred, err := s.resolveCred()
 	if err != nil {
 		return PullResult{}, err
 	}
+	cred = cred.WithTeam(teamID)
 
 	remoteDetail, err := s.client.GetCanvas(ctx, cred, canvasID)
 	if err != nil {
-		s.recordSyncError(localUserID, canvasID, err)
+		s.recordSyncErrorForSpace(localUserID, canvasID, teamID, err)
 		return PullResult{}, err
 	}
 	if remoteDetail.Deleted {
 		return PullResult{}, kernel.NotFound("云端画布已被移除")
 	}
+	remoteDetail.PayloadJSON = NormalizeRemotePayloadFolder(remoteDetail.PayloadJSON, remoteDetail.FolderID, remoteDetail.FolderName)
 	downloaded, reused, err := s.ensureRemoteResourcesLocal(ctx, cred, localUserID, remoteDetail.Resources)
 	if err != nil {
-		s.recordSyncError(localUserID, canvasID, err)
+		s.recordSyncErrorForSpace(localUserID, canvasID, teamID, err)
 		return PullResult{}, err
 	}
 
-	state := s.loadSyncState(localUserID, canvasID)
+	state := s.loadSyncStateForSpace(localUserID, canvasID, teamID)
 	baseDrawings := decodeDrawingsJSON(state.LastSyncedDrawingsJSON)
 	remoteHash := ComputeContentHash(remoteDetail.Title, remoteDetail.PayloadJSON, remoteDetail.Drawings)
 
@@ -523,12 +685,17 @@ func (s *Service) PullCanvas(ctx context.Context, localUserID, canvasID string, 
 				return PullResult{}, err
 			}
 			localDrawingRefs := drawingsToRefs(localDrawings)
-			localHash := ComputeContentHash(localProj.Title, localProj.PayloadJSON, localDrawingRefs)
+			localFolder, err := s.loadLocalFolder(localUserID, localProj.LibraryFolderID)
+			if err != nil {
+				return PullResult{}, err
+			}
+			localWirePayload := BuildSyncPayload(localProj.PayloadJSON, localProj.LibraryFolderID, localFolder)
+			localHash := ComputeContentHash(localProj.Title, localWirePayload, localDrawingRefs)
 
 			hasLocalUnsynced := false
 			if !opts.ForceOverwrite && localHash != remoteHash {
 				if state.LastSyncedCloudRev > 0 {
-					hasLocalUnsynced = localProj.Revision > state.LastSyncedLocalRev && (state.LastSyncedContentHash == "" || localHash != state.LastSyncedContentHash)
+					hasLocalUnsynced = isLocalCanvasModifiedSinceSync(*localProj, localFolder, localDrawingRefs, localHash, state)
 				} else if strings.TrimSpace(localProj.PayloadJSON) != "" {
 					hasLocalUnsynced = true
 				}
@@ -536,7 +703,7 @@ func (s *Service) PullCanvas(ctx context.Context, localUserID, canvasID string, 
 
 			if hasLocalUnsynced {
 				actorLabel := s.resolveActorLabel(opts.ActorLabel, cred)
-				mergeRes, mergeErr := MergeCanvasPayloads(state.LastSyncedPayloadJSON, remoteDetail.PayloadJSON, localProj.PayloadJSON, actorLabel)
+				mergeRes, mergeErr := MergeCanvasPayloads(state.LastSyncedPayloadJSON, remoteDetail.PayloadJSON, localWirePayload, actorLabel)
 				if mergeErr != nil {
 					return PullResult{}, mergeErr
 				}
@@ -553,6 +720,10 @@ func (s *Service) PullCanvas(ctx context.Context, localUserID, canvasID string, 
 			}
 		}
 
+		if err := ctx.Err(); err != nil {
+			return PullResult{}, err
+		}
+		targetFolderID, targetFolderMeta := ExtractFolderMetaFromPayload(targetPayload, remoteDetail.FolderID, remoteDetail.FolderName)
 		res, applyErr := s.canvasApplier.ApplySyncedCanvasDocument(localUserID, canvas.ApplySyncedCanvasInput{
 			CanvasID:           canvasID,
 			ExpectedRevision:   expectedRev,
@@ -561,7 +732,10 @@ func (s *Service) PullCanvas(ctx context.Context, localUserID, canvasID string, 
 			Drawings:           toCanvasSyncedDrawings(targetDrawings),
 			ReconcileDrawings:  true,
 			SnapshotReason:     snapshotReason,
-			AllowReviveDeleted: opts.ForceOverwrite,
+			AllowReviveDeleted: !hasLocal || opts.ForceOverwrite,
+			HasFolder:          true,
+			FolderID:           targetFolderID,
+			FolderMeta:         targetFolderMeta,
 		})
 		if applyErr == nil {
 			applied = res
@@ -575,16 +749,22 @@ func (s *Service) PullCanvas(ctx context.Context, localUserID, canvasID string, 
 
 	now := time.Now().UTC()
 	syncedLocalRev := applied.Project.Revision
+	savedContentHash := remoteHash
 	if merged {
 		syncedLocalRev = applied.Project.Revision - 1
+	} else {
+		appliedFolder, _ := s.loadLocalFolder(localUserID, applied.Project.LibraryFolderID)
+		appliedWirePayload := BuildSyncPayload(applied.Project.PayloadJSON, applied.Project.LibraryFolderID, appliedFolder)
+		savedContentHash = ComputeContentHash(applied.Project.Title, appliedWirePayload, drawingsToRefs(applied.Drawings))
 	}
 	if err := s.saveSyncState(model.CloudSyncCanvasState{
 		CanvasID:               canvasID,
 		UserID:                 localUserID,
+		TeamID:                 teamID,
 		SyncEnabled:            true,
 		LastSyncedCloudRev:     remoteDetail.CloudRevision,
 		LastSyncedLocalRev:     syncedLocalRev,
-		LastSyncedContentHash:  remoteHash,
+		LastSyncedContentHash:  savedContentHash,
 		LastSyncedPayloadJSON:  remoteDetail.PayloadJSON,
 		LastSyncedDrawingsJSON: encodeDrawingsJSON(remoteDetail.Drawings),
 		LastSyncedAt:           &now,
@@ -594,20 +774,35 @@ func (s *Service) PullCanvas(ctx context.Context, localUserID, canvasID string, 
 		return PullResult{}, err
 	}
 
+	syncedSessions, sessionWarn := s.pullCanvasSessionsBestEffort(ctx, cred, canvasID)
 	s.notifyCanvasChanged(localUserID, canvasID, applied.Project.Revision)
 	return PullResult{
-		CanvasID:        canvasID,
-		Title:           applied.Project.Title,
-		CloudRevision:   remoteDetail.CloudRevision,
-		LocalRevision:   applied.Project.Revision,
-		ContentHash:     remoteDetail.ContentHash,
-		DownloadedBlobs: downloaded,
-		ReusedBlobs:     reused,
-		Merged:          merged,
-		ConflictCount:   len(conflictNodes),
-		ConflictNodes:   conflictNodes,
-		UpdatedAt:       now,
+		CanvasID:           canvasID,
+		Title:              applied.Project.Title,
+		CloudRevision:      remoteDetail.CloudRevision,
+		LocalRevision:      applied.Project.Revision,
+		ContentHash:        remoteDetail.ContentHash,
+		DownloadedBlobs:    downloaded,
+		ReusedBlobs:        reused,
+		SyncedSessions:     syncedSessions,
+		SessionSyncWarning: sessionWarn,
+		Merged:             merged,
+		ConflictCount:      len(conflictNodes),
+		ConflictNodes:      conflictNodes,
+		UpdatedAt:          now,
 	}, nil
+}
+
+func (s *Service) PurgeTrash(ctx context.Context, localUserID string) (TrashPurgeResult, error) {
+	return s.PurgeTrashForSpace(ctx, localUserID, "")
+}
+
+func (s *Service) PurgeTrashForSpace(ctx context.Context, _ string, teamID string) (TrashPurgeResult, error) {
+	cred, err := s.resolveCred()
+	if err != nil {
+		return TrashPurgeResult{}, err
+	}
+	return s.client.PurgeTrash(ctx, cred.WithTeam(teamID))
 }
 
 func (s *Service) resolveActorLabel(override string, cred Credential) string {

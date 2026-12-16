@@ -14,7 +14,7 @@ func (w *taskWorkerCoordinator) processTimelineTranscription(task *model.Task, c
 	s := w.service
 	return localtask.ProcessTimelineTranscription(ctx, s.repo, s.beefTV, s.ReadLocalModelConfig, s.protocolRegistry(), func() error {
 		return s.RequireFeature(FeatureTimelineTranscription)
-	}, s.transcriptionExecutor, s.logInfo, task)
+	}, s.transcriptionExecutor, s.logInfo, task, s.resourceDomain())
 }
 
 func (w *taskWorkerCoordinator) failTimelineTask(task *model.Task, stage string, message string) error {
@@ -33,10 +33,6 @@ type TimelineTranscriptionCreateRequest = localtask.TimelineTranscriptionCreateR
 
 func (s *Service) CreateTimelineTranscriptionTask(userID string, req TimelineTranscriptionCreateRequest) (*model.Task, error) {
 	return s.taskDomain().CreateTimelineTranscriptionTask(userID, req)
-}
-
-func (s *Service) bindTranscriptionModel(modelID string) (string, error) {
-	return localtask.BindTranscriptionModelWithConfig(s.beefTV, s.ReadLocalModelConfig, s.protocolRegistry(), modelID)
 }
 
 type TimelineRenderCreateRequest = localtask.TimelineRenderCreateRequest

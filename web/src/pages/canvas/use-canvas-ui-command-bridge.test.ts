@@ -3,6 +3,7 @@ import test from "node:test";
 
 import { canRecoverManagedToolNode } from "@/lib/canvas/canvas-ai-upscale-task";
 import { createCanvasPageUiStore } from "@/stores/canvas/use-canvas-page-ui-store";
+import { useSettingsModalStore } from "@/stores/use-settings-modal-store";
 import { notifyCanvasUiCommand, subscribeCanvasUiCommand, type CanvasUiCommand } from "@/services/canvas-external-writes";
 import { CanvasNodeType, type CanvasNodeData } from "@/types/canvas";
 import { executeCanvasUiCommand, type CanvasUiCommandBridgeTarget } from "./use-canvas-ui-command-bridge";
@@ -95,6 +96,7 @@ function createTestTarget(readOnly = false) {
         },
         openAssistant: () => record("openAssistant"),
         closeAssistant: () => record("closeAssistant"),
+        setCloudSyncOpen: (open) => record("setCloudSyncOpen", open),
         openSettings: (section) => record("openSettings", section),
         workflowsRef: {
             current: {
@@ -152,6 +154,11 @@ test("opens, seeks, and closes timeline editor and node panels", () => {
     assert.equal(executeCanvasUiCommand({ id: "10b", canvasId: "c1", action: "open_panel", panel: "workflows" }, target), true);
     assert.equal(callsOf("openLibrary").length, 1);
 
+    assert.equal(executeCanvasUiCommand({ id: "10f", canvasId: "c1", action: "open_panel", panel: "cloud_sync" }, target), true);
+    assert.deepEqual(callsOf("setCloudSyncOpen"), [[true]]);
+    assert.equal(executeCanvasUiCommand({ id: "10g", canvasId: "c1", action: "close_panel", panel: "cloud_sync" }, target), true);
+    assert.deepEqual(callsOf("setCloudSyncOpen"), [[true], [false]]);
+
     assert.equal(executeCanvasUiCommand({ id: "10c", canvasId: "c1", action: "open_panel", panel: "mask_edit", nodeId: "node-image-1" }, target), true);
     assert.deepEqual(callsOf("setMaskEditNodeId"), [["node-image-1"]]);
     assert.equal(executeCanvasUiCommand({ id: "10d", canvasId: "c1", action: "open_panel", panel: "angle", nodeId: "node-image-1" }, target), true);
@@ -169,8 +176,9 @@ test("opens, seeks, and closes timeline editor and node panels", () => {
     assert.equal(callsOf("closeAssistant").length, 1);
 
     assert.equal(executeCanvasUiCommand({ id: "11b", canvasId: "c1", action: "open_settings", settingsSection: "storage" }, target), true);
-    assert.equal(executeCanvasUiCommand({ id: "11c", canvasId: "c1", action: "open_settings" }, target), true);
-    assert.deepEqual(callsOf("openSettings"), [["storage"], ["general"]]);
+    assert.equal(executeCanvasUiCommand({ id: "11c", canvasId: "c1", action: "open_settings", settingsSection: "mcp" }, target), true);
+    assert.equal(executeCanvasUiCommand({ id: "11d", canvasId: "c1", action: "open_settings" }, target), true);
+    assert.deepEqual(callsOf("openSettings"), [["storage"], ["mcp"], ["general"]]);
 });
 
 test("respects readOnly mode, enforces node types, and recognizes managed recovery metadata", () => {
@@ -181,8 +189,10 @@ test("respects readOnly mode, enforces node types, and recognizes managed recove
 
     assert.equal(executeCanvasUiCommand({ id: "12b", canvasId: "c1", action: "open_panel", panel: "text_editor", nodeId: "node-text-1" }, target), false);
     assert.equal(executeCanvasUiCommand({ id: "12c", canvasId: "c1", action: "open_panel", panel: "director", nodeId: "node-video-1" }, target), false);
+    assert.equal(executeCanvasUiCommand({ id: "12d", canvasId: "c1", action: "open_panel", panel: "cloud_sync" }, target), false);
     assert.equal(callsOf("openTextNodeEditor").length, 0);
     assert.equal(callsOf("setDirectorNodeId").length, 0);
+    assert.equal(callsOf("setCloudSyncOpen").length, 0);
 
     assert.equal(executeCanvasUiCommand({ id: "13", canvasId: "c1", action: "focus_node", nodeId: "does-not-exist" }, target), false);
     assert.equal(callsOf("focusCanvasNode").length, 0);
@@ -243,4 +253,57 @@ test("routes canvas UI commands by canvasId without leaking across canvases", ()
 
     unsubA();
     unsubB();
+});
+
+test("routes open_settings mcp directly through the default settings modal path when no custom handler is injected", () => {
+    const { target } = createTestTarget();
+    const { openSettings: _ignored, ...defaultTarget } = target;
+    const prevHostMounted = useSettingsModalStore.getState().hostMounted;
+    useSettingsModalStore.getState().setHostMounted(true);
+    useSettingsModalStore.getState().closeSettings();
+    try {
+        assert.equal(executeCanvasUiCommand({ id: "mcp-default", canvasId: "c1", action: "open_settings", settingsSection: "mcp" }, defaultTarget), true);
+        assert.equal(useSettingsModalStore.getState().open, true);
+        assert.equal(useSettingsModalStore.getState().section, "mcp");
+    } finally {
+        useSettingsModalStore.getState().closeSettings();
+        useSettingsModalStore.getState().setHostMounted(prevHostMounted);
+    }
+});
+
+test("opens V2 director panel and dispatches lazy director_render command", () => {
+    const { target, callsOf } = createTestTarget(false);
+    target.nodesRef.current.push({
+        id: "node-director-1",
+        type: CanvasNodeType.Director,
+        title: "片场 1",
+        position: { x: 0, y: 0 },
+        width: 340,
+        height: 280,
+        metadata: {},
+    });
+    assert.equal(executeCanvasUiCommand({ id: "dir-open", canvasId: "c1", action: "open_panel", panel: "director", nodeId: "node-director-1" }, target), true);
+    assert.deepEqual(callsOf("setDirectorNodeId"), [["node-director-1"]]);
+
+    assert.equal(executeCanvasUiCommand({
+        id: "dir-render",
+        canvasId: "c1",
+        action: "director_render",
+        directorRender: {
+            requestId: "req-1",
+            canvasId: "c1",
+            nodeId: "node-director-1",
+            kind: "inspect_contact_sheet",
+            shotId: "shot-1",
+            spec: {
+                version: 2,
+                title: "Test",
+                stage: { kind: "template", templateId: "empty_studio", reconstructionMode: "cloud" },
+                cast: [],
+                props: [],
+                shots: [{ id: "shot-1", name: "Shot 1", durationSec: 5, fps: 24, shotSize: "medium", angle: "eye_level", focalLengthMm: 35, cameraMove: "static" }],
+                activeShotId: "shot-1",
+            },
+        },
+    }, target), true);
 });

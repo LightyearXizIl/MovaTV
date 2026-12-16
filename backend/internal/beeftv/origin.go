@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"infinite-canvas/backend/internal/channelurl"
+	"infinite-canvas/backend/internal/outbound"
 	"net"
 	"net/url"
 	"os"
@@ -146,6 +147,25 @@ func IsManagedChannel(channelID, credentialRef, _ string) bool {
 	return strings.TrimSpace(credentialRef) == CredentialRef || strings.TrimSpace(channelID) == ChannelID
 }
 
+// WithTeamHeader attaches or strips X-BeefTV-Team-ID on outbound headers for
+// managed official channels. Non-managed / BYOK channels are returned unchanged.
+func WithTeamHeader(headers []outbound.OutboundHeader, channelID, baseURL, teamID string) []outbound.OutboundHeader {
+	if !IsManagedChannel(channelID, "", baseURL) {
+		return headers
+	}
+	out := make([]outbound.OutboundHeader, 0, len(headers)+1)
+	for _, h := range headers {
+		if strings.EqualFold(strings.TrimSpace(h.Name), TeamIDHeader) {
+			continue
+		}
+		out = append(out, h)
+	}
+	if trimmed := strings.TrimSpace(teamID); trimmed != "" {
+		out = append(out, outbound.OutboundHeader{Name: TeamIDHeader, Value: trimmed})
+	}
+	return out
+}
+
 func IsManagedTaskInput(inputJSON string) bool {
 	var input struct {
 		Config struct {
@@ -182,6 +202,18 @@ func ManagedTaskAccountID(inputJSON string) string {
 		return ""
 	}
 	return strings.TrimSpace(input.Config.ManagedAccountID)
+}
+
+func ManagedTaskTeamID(inputJSON string) string {
+	var input struct {
+		Config struct {
+			ManagedTeamID string `json:"managedTeamId"`
+		} `json:"config"`
+	}
+	if json.Unmarshal([]byte(inputJSON), &input) != nil {
+		return ""
+	}
+	return strings.TrimSpace(input.Config.ManagedTeamID)
 }
 
 func ManagedTaskAccountEmail(inputJSON string) string {

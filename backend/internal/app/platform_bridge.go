@@ -48,6 +48,7 @@ func (s *Service) platformDomain() *platform.Service {
 			s.platform = platform.NewForMode(s.repo, s.coordinator, newPlatformHost(s), s.IsLocalMode())
 		}
 	})
+	s.platform.SetWebMode(s.beefTV != nil && s.beefTV.IsWebMode())
 	return s.platform
 }
 func (s *Service) SetLocalWorkerConcurrencyProvider(fn func() int) {
@@ -103,6 +104,5 @@ func ChannelSlotFailureDetails(err error) (string, string) {
 	return platform.ChannelSlotFailureDetails(err)
 }
 func megabytes(value int64) int64                { return kernel.Megabytes(value) }
-func gigabytes(value int64) int64                { return kernel.Gigabytes(value) }
 func selfUseRuntimePolicy() RuntimePolicySetting { return platform.SelfUseRuntimePolicy() }
 func defaultRuntimePolicy() RuntimePolicySetting { return platform.DefaultRuntimePolicy() }

@@ -1,4 +1,4 @@
-import { audioSpeechProfile, type AudioSpeechProfile } from "@/lib/audio-generation";
+import { audioSpeechProfile, resolveEffectiveAudioReferenceCounts, type AudioSpeechProfile } from "@/lib/audio-generation";
 import { audioModelSupportsVideoReference } from "@/lib/audio-mode-bundle";
 import { isBeefTVEndpoint } from "@/lib/beeftv-video-contracts";
 import { channelForId } from "@/lib/channel-identity";
@@ -85,6 +85,20 @@ function declaredAudioMediaCapability(config: AiConfig, model: string): MediaCap
     return sanitizeMediaCapabilities(profile.mediaCapabilities)?.audio;
 }
 
+function resolveVoicePreviewUrl(rawUrl?: string, channelBaseUrl?: string): string | undefined {
+    const trimmed = String(rawUrl || "").trim();
+    if (!trimmed) return undefined;
+    if (/^https?:\/\//i.test(trimmed)) return trimmed;
+    if (!trimmed.startsWith("/") || trimmed.startsWith("//")) return undefined;
+    const base = String(channelBaseUrl || "").trim();
+    if (!/^https?:\/\//i.test(base)) return undefined;
+    try {
+        return new URL(trimmed, new URL(base).origin).toString();
+    } catch {
+        return undefined;
+    }
+}
+
 export function resolvedAudioSpeechProfile(config: AiConfig, model: string): AudioSpeechProfile {
     const channel = config?.channels?.length ? resolveModelChannel(config, model) : undefined;
     const modelProfile = channel ? channelModelProfile(channel, modelOptionName(model)) : undefined;
@@ -95,7 +109,99 @@ export function resolvedAudioSpeechProfile(config: AiConfig, model: string): Aud
         sanitized?.audio ??
         (sanitized?.video?.operations.includes("video_translation") ? sanitized.video : undefined);
     const customAudio = modelProfile?.capabilityConfig?.audio;
-    return audioSpeechProfile(model, declaredMedia, customAudio);
+    const profile = audioSpeechProfile(model, declaredMedia, customAudio);
+    if (!profile.voices.some((item) => item.previewUrl)) return profile;
+    return {
+        ...profile,
+        voices: profile.voices.map((item) => {
+            if (!item.previewUrl) return item;
+            const resolved = resolveVoicePreviewUrl(item.previewUrl, channel?.baseUrl);
+            return resolved ? { ...item, previewUrl: resolved } : { value: item.value, label: item.label };
+        }),
+    };
+}
+
+export type CatalogPresetVoiceOption = {
+    voiceKey: string;
+    label: string;
+    provider: string;
+    modelLabel: string;
+    previewUrl?: string;
+};
+
+export type CatalogPresetVoiceGroup = {
+    key: string;
+    label: string;
+    options: CatalogPresetVoiceOption[];
+};
+
+/**
+ * Collect concrete preset voices (excluding dynamic "auto") from all configured
+ * audio models in the active workspace config, deduplicating sibling models
+ * that expose the exact same voice set.
+ */
+export function collectCatalogPresetVoices(config: AiConfig): CatalogPresetVoiceGroup[] {
+    if (!config?.channels?.length) return [];
+    const audioModels = selectableModelsByCapability(config, "audio");
+    if (!audioModels.length) return [];
+
+    type PendingGroup = {
+        signature: string;
+        modelLabels: string[];
+        options: CatalogPresetVoiceOption[];
+    };
+    const bySignature = new Map<string, PendingGroup>();
+    const optionByVoiceKey = new Map<string, CatalogPresetVoiceOption>();
+
+    for (const model of audioModels) {
+        const profile = resolvedAudioSpeechProfile(config, model);
+        if (!profile.showVoice || !profile.voices.length) continue;
+        const concreteVoices = profile.voices.filter((item) => item.value.trim() && item.value.trim().toLowerCase() !== "auto");
+        if (!concreteVoices.length) continue;
+
+        const modelLabel = configuredModelDisplayName(config, model);
+        const signature = concreteVoices.map((item) => item.value).join("\u0000");
+        const existing = bySignature.get(signature);
+        if (existing) {
+            if (!existing.modelLabels.includes(modelLabel)) existing.modelLabels.push(modelLabel);
+            // Upgrade missing preview URLs strictly by voice key (never positional index).
+            for (const voice of concreteVoices) {
+                const target = optionByVoiceKey.get(voice.value);
+                if (voice.previewUrl && target && !target.previewUrl) {
+                    target.previewUrl = voice.previewUrl;
+                }
+            }
+            continue;
+        }
+
+        const freshOptions: CatalogPresetVoiceOption[] = [];
+        for (const voice of concreteVoices) {
+            const seen = optionByVoiceKey.get(voice.value);
+            if (seen) {
+                if (voice.previewUrl && !seen.previewUrl) {
+                    seen.previewUrl = voice.previewUrl;
+                }
+                continue;
+            }
+            const opt: CatalogPresetVoiceOption = {
+                voiceKey: voice.value,
+                label: voice.label,
+                provider: modelOptionName(model),
+                modelLabel,
+                ...(voice.previewUrl ? { previewUrl: voice.previewUrl } : {}),
+            };
+            optionByVoiceKey.set(voice.value, opt);
+            freshOptions.push(opt);
+        }
+        if (!freshOptions.length) continue;
+        bySignature.set(signature, { signature, modelLabels: [modelLabel], options: freshOptions });
+    }
+
+    return Array.from(bySignature.values()).map((group) => ({
+        key: group.signature,
+        label: group.modelLabels.join(" / "),
+        options: group.options,
+    }));
 }
 
 export function audioModelsSupportReferenceKind(config: AiConfig, kind: "image" | "audio" | "video"): boolean {
@@ -206,19 +312,17 @@ export function modelCompatibilityIssue(config: AiConfig, model: string, require
         }
     }
     const audioCapability = declaredAudioMediaCapability(config, model);
-    const voiceSampleChars = input.characterVoiceAudioCount ?? 0;
-    const multiSpeakerVoiceSamples =
-        input.characterCount > 1 &&
-        input.imageCount === 0 &&
-        voiceSampleChars >= input.characterCount &&
-        Boolean(audioCapability?.referenceKinds.includes("audio"));
-    if (input.characterCount > 1 && !multiSpeakerVoiceSamples) {
+    const audioRefs = resolveEffectiveAudioReferenceCounts(input, audioCapability);
+    if (input.characterCount > 1 && !audioRefs.multiSpeakerVoiceSamples) {
         return { reason: "角色配音一次只能引用一个角色卡", shortReason: "最多支持 1 个角色卡" };
     }
     if (!audioCapability) return null;
-    const totalAudioCount = input.characterVoiceSamplesHydrated ? input.audioCount : input.audioCount + voiceSampleChars;
-    if (input.imageCount > 0 && !audioCapability.referenceKinds.includes("image")) return { reason: "不支持参考图片", shortReason: "不支持参考图片" };
-    if (totalAudioCount > 0 && !audioCapability.referenceKinds.includes("audio")) return { reason: "不支持参考音频", shortReason: "不支持参考音频" };
+    if (input.imageCount > 0 && !audioRefs.supportsImageRef) return { reason: "不支持参考图片", shortReason: "不支持参考图片" };
+    if (audioRefs.totalAudioCount > 0 && !audioRefs.supportsAudioRef) return { reason: "不支持参考音频", shortReason: "不支持参考音频" };
+    const maxAudios = audioCapability.controls?.audio_urls?.max;
+    if (audioRefs.supportsAudioRef && typeof maxAudios === "number" && maxAudios > 0 && audioRefs.totalAudioCount > maxAudios) {
+        return { reason: `最多支持 ${maxAudios} 个参考音频`, shortReason: `最多 ${maxAudios} 个参考音频` };
+    }
     return null;
 }
 
@@ -233,7 +337,18 @@ export function modelRequestOptions(config: AiConfig, capability: ModelCapabilit
         case "video":
             return { size: config.size, videoSeconds: Number(config.videoSeconds), vquality: config.vquality, videoGenerateAudio: config.videoGenerateAudio === "true", videoWatermark: config.videoWatermark === "true" };
         case "audio":
-            return { audioVoice: config.audioVoice, audioFormat: config.audioFormat, audioSpeed: Number(config.audioSpeed), audioPitch: Number(config.audioPitch), audioVolume: Number(config.audioVolume) };
+            return {
+                audioVoice: config.audioVoice,
+                audioEmotion: config.audioEmotion,
+                audioFormat: config.audioFormat,
+                audioSampleRate: config.audioSampleRate,
+                audioSpeed: Number(config.audioSpeed),
+                audioPitch: Number(config.audioPitch),
+                audioVolume: Number(config.audioVolume),
+                audioInstructions: config.audioInstructions,
+                audioRefText: config.audioRefText,
+                audioLanguage: config.audioLanguage,
+            };
         default:
             return {};
     }
@@ -287,6 +402,40 @@ export function mergedImageCapabilityConfig(config: AiConfig, selected: string):
 export function imageModelAllowsEmptyPrompt(config: AiConfig, model: string): boolean {
     return hasDeclaredModelCapability(config, model, "image")
         && imageCapabilityAllowsEmptyPrompt(mergedImageCapabilityConfig(config, model));
+}
+
+const UNDECLARED_BYOK_IMAGE_TOOL_RE = /(birefnet|remove[-_ ]?bg|matting|upscale|flashvsr|segment|抠图|去背|超分)/i;
+
+/**
+ * 判断生图模型是否为纯参考图工具模型（如 BiRefNet 一键抠图 / 专用超分工具）：
+ * - 已声明能力目录的渠道严格以服务端 `imageCapabilities`（不允许无图生图）为准，不按模型名硬编码；
+ * - 仅对无服务端能力声明的自定义 BYOK 渠道保留名称兜底。
+ */
+export function isReferenceOnlyImageToolModel(
+    config: Pick<AiConfig, "channels" | "models"> & Partial<AiConfig>,
+    model: string,
+): boolean {
+    const fullConfig = config as AiConfig;
+    if (hasDeclaredModelCapability(fullConfig, model, "image")) {
+        return imageCapabilityAllowsEmptyPrompt(mergedImageCapabilityConfig(fullConfig, model));
+    }
+    const channel = resolveModelChannel(fullConfig, model);
+    if (channel.scope === "system") return false;
+    const option = modelOptionName(model);
+    const displayName = channelModelProfile(channel, option)?.displayName?.trim() || "";
+    return UNDECLARED_BYOK_IMAGE_TOOL_RE.test(`${option} ${displayName}`);
+}
+
+/**
+ * 过滤掉默认生图与无参考图生图下拉中的工具模型；若渠道仅剩工具模型则保留兜底。
+ */
+export function filterDefaultImageModels(
+    config: Pick<AiConfig, "channels" | "models"> & Partial<AiConfig>,
+    models: ReadonlyArray<string>,
+): string[] {
+    if (models.length === 0) return [];
+    const filtered = models.filter((model) => !isReferenceOnlyImageToolModel(config, model));
+    return filtered.length > 0 ? filtered : [...models];
 }
 
 // 切换模型后初始化图片参数为该模型能力默认值，避免旧参数在目标模型族不兼容导致无法切换。
@@ -434,7 +583,7 @@ export function resolveModelVideoBooleanOptions(config: AiConfig, model: string,
     const profile = modelCapabilityConfigFor(config, model).video!;
     const defaults = resolveModelGenerationDefaults(config, model, "video", explicit, fallback);
     return {
-        videoGenerateAudio: profile.generateAudio.supported ? (defaults.videoGenerateAudio ?? String(profile.generateAudio.default)) : "false",
+        videoGenerateAudio: profile.generateAudio.supported ? (defaults.videoGenerateAudio ?? String(profile.generateAudio.default)) : String(profile.generateAudio.default),
         videoWatermark: profile.watermark.supported ? (defaults.videoWatermark ?? String(profile.watermark.default)) : "false",
     };
 }

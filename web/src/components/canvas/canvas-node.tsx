@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { ReactNode } from "react";
-import { AlertCircle, CheckCircle2, ChevronRight, Clock3, Copy, Download, Lock, Maximize2, RefreshCw, ScanSearch, Star, Trash2, WandSparkles } from "lucide-react";
+import { AlertCircle, CheckCircle2, Clock3, Lock, Maximize2 } from "lucide-react";
 
 import { useCanvasNodeActions } from "./canvas-node-action-context";
+import { BatchChildActionBar, BatchPrimaryBadge, BatchRootActionBar, BatchToggleBadge } from "./canvas-node-batch-controls";
 import { CanvasHistoryStackBadge } from "./canvas-node-history-stack";
+import { hasCanvasImagePreviewMedia } from "@/lib/canvas/canvas-batch-preview";
 import { resolveCanvasNodeImageHistory, stepCanvasNodeImageHistory } from "@/lib/canvas/canvas-image-history";
 import { canvasNodeFailureView } from "@/lib/canvas/canvas-node-failure-view";
 import { nodeBadgeFromOutcome, taskStopActionKind, type CanvasNodeStatusBadge } from "@/lib/task-outcome";
@@ -172,6 +174,7 @@ export const CanvasNode = React.memo(function CanvasNode({
     const canEditTitle = !readOnly && !data.metadata?.locked && !data.metadata?.reusableWorkflow && !isBoundEntityCard && Boolean(onTitleChange);
     const { download: downloadNode, duplicate: duplicateNode, deleteNode, updateNode, stepImageHistory, sendAnnotationToAssistant } = useCanvasNodeActions();
     const hasImageContent = data.type === CanvasNodeType.Image && Boolean(data.metadata?.content);
+    const hasImageMedia = hasCanvasImagePreviewMedia(data);
     const hasVideoContent = data.type === CanvasNodeType.Video && Boolean(data.metadata?.content);
     const hasAudioContent = data.type === CanvasNodeType.Audio && Boolean(data.metadata?.content || data.metadata?.storageKey);
     const isComposerNode = data.type === CanvasNodeType.Config;
@@ -468,7 +471,8 @@ export const CanvasNode = React.memo(function CanvasNode({
                     background: hasImageContent || hasVideoContent || isDirectorNode ? "transparent" : theme.node.fill,
                     // 固定占位但不绘制描边，避免聚焦切换时边框宽度变化造成白边跳动。
                     border: isComposerNode || isDirectorNode ? "0" : `1px solid ${isSelected || isFocusRelated || isConnectionTarget ? theme.node.activeStroke : "transparent"}`,
-                    boxShadow: isComposerNode || isDirectorNode ? "none" : isSelected || isFocusRelated ? theme.node.hoverShadow : theme.node.shadow,
+                    boxShadow: isComposerNode || isDirectorNode ? "none" : undefined,
+                    "--canvas-node-shadow": isComposerNode || isDirectorNode ? "none" : isSelected || isFocusRelated ? theme.node.hoverShadow : theme.node.shadow,
                     "--connection-tilt-x": `${connectionTilt?.rotateX || 0}deg`,
                     "--connection-tilt-y": `${connectionTilt?.rotateY || 0}deg`,
                     transformOrigin: connectionTilt?.origin,
@@ -504,14 +508,14 @@ export const CanvasNode = React.memo(function CanvasNode({
                 }}
                 onDoubleClick={(event) => {
                     if (imageToolActive) return;
+                    if ((event.target as Element).closest("button, a, input, textarea, select, [contenteditable='true']")) return;
                     if (isBatchRoot) {
                         event.stopPropagation();
                         onToggleBatch?.(data.id);
                         return;
                     }
                     if (data.type === CanvasNodeType.Image) {
-                        if ((event.target as Element).closest("button, a, input, textarea, select, [contenteditable='true']")) return;
-                        if ((hasImageContent || hasImageHistory) && data.metadata?.status !== "error") {
+                        if ((hasImageMedia || hasImageHistory) && data.metadata?.status !== "error") {
                             event.stopPropagation();
                             onViewImage?.(data);
                             return;
@@ -521,7 +525,7 @@ export const CanvasNode = React.memo(function CanvasNode({
                             setIsEditingTitle(true);
                             return;
                         }
-                        if (hasImageContent || hasImageHistory) {
+                        if (hasImageMedia || hasImageHistory) {
                             event.stopPropagation();
                             onViewImage?.(data);
                             return;
@@ -638,7 +642,7 @@ export const CanvasNode = React.memo(function CanvasNode({
                     >
                         <button
                             type="button"
-                            className="canvas-node-inline-action inline-flex h-9 items-center gap-2 px-3 text-xs font-medium backdrop-blur-xl transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2"
+                            className="canvas-node-inline-action inline-flex h-9 items-center gap-2 px-3 text-xs font-medium transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2"
                             style={{ outlineColor: theme.accent.primary }}
                             tabIndex={isSelected ? 0 : -1}
                             onClick={(event) => { event.stopPropagation(); onOpenTextEditor?.(data); }}
@@ -655,7 +659,7 @@ export const CanvasNode = React.memo(function CanvasNode({
                         type="button"
                         // 版本徽标必须能在节点参数面板打开时继续点击；它是版本对比的稳定入口，
                         // 不能被 resize handle 或面板的 textarea 覆盖。
-                        className="absolute left-3 top-3 z-[var(--node-z-overlay)] grid size-7 place-items-center rounded-[var(--r-full)] border p-0.5 text-[var(--node-badge-fs)] font-semibold leading-none backdrop-blur-md transition-[transform,background,border-color,box-shadow] hover:-translate-y-px focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 motion-reduce:hover:translate-y-0"
+                        className="absolute left-3 top-3 z-[var(--node-z-overlay)] grid size-7 place-items-center rounded-[var(--r-full)] border p-0.5 text-[var(--node-badge-fs)] font-semibold leading-none transition-[transform,background-color,border-color,box-shadow] hover:-translate-y-px focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 motion-reduce:hover:translate-y-0"
                         style={{
                             background: data.metadata.versionPrimary ? theme.accent.primarySoft : theme.toolbar.panel,
                             borderColor: data.metadata.versionPrimary ? theme.accent.primary : theme.toolbar.border,
@@ -687,31 +691,38 @@ export const CanvasNode = React.memo(function CanvasNode({
                         {data.metadata?.locked ? <NodeLockBadge theme={theme} /> : null}
                     </div>
                 ) : null}
-                {/* 批次子图操作条：成功子项提供下载/副本/设为主图，失败子项提供重试/删除 */}
-                {isBatchChild && !readOnly && (hasImageContent || data.metadata?.status === "error") && (hovered || isSelected) ? (
-                    <div
-                        className="absolute inset-x-0 bottom-2 z-[var(--node-z-overlay)] flex justify-center"
-                        onMouseDown={(event) => event.stopPropagation()}
-                        onPointerDown={(event) => event.stopPropagation()}
-                    >
-                        <div className="flex items-center gap-0.5 rounded-[var(--r-md)] border px-1 py-1 backdrop-blur-xl" style={{ background: theme.toolbar.panel, borderColor: theme.toolbar.border }}>
-                            {hasImageContent ? <BatchChildActionButton theme={theme} label="下载图片" icon={<Download className="size-3.5" />} onClick={() => downloadNode?.(data)} /> : null}
-                            {hasImageContent ? <BatchChildActionButton theme={theme} label="创建副本" icon={<Copy className="size-3.5" />} onClick={() => duplicateNode?.(data)} /> : null}
-                            {hasImageContent ? (
-                                <BatchChildActionButton theme={theme} label={batchPrimary ? "当前主图" : "设为主图"} icon={<Star className={`size-3.5 ${batchPrimary ? "fill-current" : ""}`} style={{ color: theme.accent.primary }} />} onClick={() => onSetBatchPrimary?.(data)} />
-                            ) : null}
-                            {isBatchChild && failureView.canReload ? <BatchChildActionButton theme={theme} label="继续取回" icon={<Download className="size-3.5" />} onClick={() => onReloadResource?.(data)} /> : null}
-                            {isBatchChild && failureView.batchRegenerateVisible ? <BatchChildActionButton theme={theme} label="重新生成" icon={<RefreshCw className="size-3.5" />} onClick={() => onRetry?.(data)} /> : null}
-                            {data.metadata?.status === "error" && data.metadata.taskId && onOpenTaskDetails ? <BatchChildActionButton theme={theme} label="查看原任务" icon={<ScanSearch className="size-3.5" />} onClick={() => onOpenTaskDetails(data)} /> : null}
-                            {data.metadata?.status === "error" ? <BatchChildActionButton theme={theme} label="删除" icon={<Trash2 className="size-3.5" />} danger onClick={() => deleteNode?.(data)} /> : null}
-                        </div>
-                    </div>
+                {/* 批次子图操作条：成功子项提供放大预览/下载/副本/设为主图，失败子项提供重试/删除 */}
+                {isBatchChild && (hovered || isSelected) ? (
+                    <BatchChildActionBar
+                        data={data}
+                        theme={theme}
+                        readOnly={readOnly}
+                        hasImageContent={hasImageContent}
+                        hasImageMedia={hasImageMedia}
+                        batchPrimary={batchPrimary}
+                        canReload={failureView.canReload}
+                        batchRegenerateVisible={failureView.batchRegenerateVisible}
+                        onViewImage={onViewImage}
+                        onDownload={downloadNode}
+                        onDuplicate={duplicateNode}
+                        onSetBatchPrimary={onSetBatchPrimary}
+                        onReloadResource={onReloadResource}
+                        onRetry={onRetry}
+                        onOpenTaskDetails={onOpenTaskDetails}
+                        onDelete={deleteNode}
+                    />
                 ) : null}
-                {/* 批次主图位（折叠根节点封面）常驻下载按钮 */}
-                {isBatchRoot && hasImageContent && !readOnly ? (
-                    <div className="absolute bottom-2 right-2 z-[var(--node-z-overlay)]" onMouseDown={(event) => event.stopPropagation()} onPointerDown={(event) => event.stopPropagation()}>
-                        <BatchChildActionButton theme={theme} label="下载主图" icon={<Download className="size-3.5" />} onClick={() => downloadNode?.(data)} />
-                    </div>
+                {/* 批次主图位（折叠根节点封面）常驻操作按钮 */}
+                {isBatchRoot ? (
+                    <BatchRootActionBar
+                        data={data}
+                        theme={theme}
+                        readOnly={readOnly}
+                        hasImageContent={hasImageContent}
+                        hasImageMedia={hasImageMedia}
+                        onViewImage={onViewImage}
+                        onDownload={downloadNode}
+                    />
                 ) : null}
                 {!readOnly && data.type !== CanvasNodeType.Upscale && !data.metadata?.locked && (isSelected || hovered) ? <>
                     <ResizeHandle corner="top-left" onMouseDown={handleResizeMouseDown} />
@@ -793,7 +804,7 @@ function StaleEntityBadge({ summary }: { summary: string }) {
     return (
         <span
             data-stale-entity-badge="true"
-            className="pointer-events-none inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-amber-500/45 bg-amber-500/90 px-2 text-xs font-medium text-white shadow-sm backdrop-blur"
+            className="pointer-events-none inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-amber-600/60 bg-amber-700/95 px-2 text-xs font-medium text-white shadow-sm"
             title={`所引用主体卡已升版（${summary}），建议重新生成此镜头以保持一致`}
         >
             <AlertCircle className="size-3" />
@@ -803,43 +814,7 @@ function StaleEntityBadge({ summary }: { summary: string }) {
 }
 
 function NodeLockBadge({ theme }: { theme: CanvasTheme }) {
-    return <span className="pointer-events-none grid size-7 shrink-0 place-items-center rounded-md border backdrop-blur" style={{ background: theme.toolbar.panel, borderColor: theme.toolbar.border, color: theme.node.muted }} title="节点已锁定"><Lock className="size-3.5" /></span>;
-}
-
-function BatchToggleBadge({ count, expanded, theme, onToggle }: { count: number; expanded: boolean; theme: CanvasTheme; onToggle: () => void }) {
-    return (
-        <button type="button" className="canvas-node-tool-button inline-flex h-7 shrink-0 items-center gap-1 rounded-md border px-2 text-[var(--fs-tiny)] font-semibold backdrop-blur-md" style={{ background: theme.toolbar.panel, borderColor: theme.toolbar.border, color: theme.node.text }} aria-expanded={expanded} aria-label={expanded ? "收起图片组" : "展开图片组"} onClick={(event) => { event.stopPropagation(); onToggle(); }} onMouseDown={(event) => event.stopPropagation()} onPointerDown={(event) => event.stopPropagation()}>
-            <span className="leading-none" style={{ color: theme.accent.primary }}>{count}</span>
-            <ChevronRight className={`size-3 opacity-55 transition-transform ${expanded ? "rotate-90" : ""}`} />
-        </button>
-    );
-}
-
-function BatchPrimaryBadge({ visible, selected, theme, onSelect }: { visible: boolean; selected: boolean; theme: CanvasTheme; onSelect: () => void }) {
-    return (
-        <button type="button" className={`canvas-node-tool-button inline-flex h-7 shrink-0 items-center gap-1 rounded-md border px-2 text-[var(--fs-tiny)] font-medium backdrop-blur-md transition-opacity ${visible ? "opacity-100" : "pointer-events-none opacity-0"}`} style={{ background: theme.toolbar.panel, borderColor: selected ? theme.accent.primary : theme.toolbar.border, color: selected ? theme.accent.primary : theme.node.text }} aria-label={selected ? "当前主图" : "设置为主图"} aria-pressed={selected} onClick={(event) => { event.stopPropagation(); onSelect(); }} onMouseDown={(event) => event.stopPropagation()} onPointerDown={(event) => event.stopPropagation()}>
-            <Star className={`size-3 ${selected ? "fill-current" : ""}`} style={{ color: theme.accent.primary }} />
-            {selected ? "当前主图" : "主图"}
-        </button>
-    );
-}
-
-function BatchChildActionButton({ theme, label, icon, onClick, danger = false }: { theme: CanvasTheme; label: string; icon: ReactNode; onClick: () => void; danger?: boolean }) {
-    return (
-        <button
-            type="button"
-            data-canvas-no-zoom
-            className="canvas-node-inline-action grid size-8 place-items-center rounded-[var(--r-sm)] p-0 backdrop-blur-xl transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2"
-            style={{ color: danger ? theme.accent.danger : theme.node.text, outlineColor: theme.accent.primary }}
-            title={label}
-            aria-label={label}
-            onClick={(event) => { event.stopPropagation(); onClick(); }}
-            onMouseDown={(event) => event.stopPropagation()}
-            onPointerDown={(event) => event.stopPropagation()}
-        >
-            {icon}
-        </button>
-    );
+    return <span className="pointer-events-none grid size-7 shrink-0 place-items-center rounded-md border" style={{ background: theme.toolbar.panel, borderColor: theme.toolbar.border, color: theme.node.muted }} title="节点已锁定"><Lock className="size-3.5" /></span>;
 }
 
 function ResizeHandle({ corner, onMouseDown }: { corner: ResizeCorner; onMouseDown: (event: React.MouseEvent, corner: ResizeCorner) => void }) {
@@ -859,7 +834,7 @@ function NodeStatusBadge({ badge, theme }: { badge: CanvasNodeStatusBadge; theme
         return (
             <div
                 data-node-status-badge="neutral"
-                className="pointer-events-none absolute left-2 top-2 z-20 flex items-center gap-1 rounded-full border px-2 py-0.5 backdrop-blur-sm"
+                className="pointer-events-none absolute left-2 top-2 z-20 flex items-center gap-1 rounded-full border px-2 py-0.5"
                 style={{ background: theme.toolbar.panel, borderColor: theme.toolbar.border, color: theme.node.text }}
                 aria-label={badge.ariaLabel}
             >
@@ -872,8 +847,8 @@ function NodeStatusBadge({ badge, theme }: { badge: CanvasNodeStatusBadge; theme
         return (
             <div
                 data-node-status-badge="error"
-                className="pointer-events-none absolute left-2 top-2 z-20 flex items-center gap-1 rounded-full px-2 py-0.5 backdrop-blur-sm"
-                style={{ background: "color-mix(in oklch, var(--status-error) 20%, transparent)", color: "var(--status-error)" }}
+                className="pointer-events-none absolute left-2 top-2 z-20 flex items-center gap-1 rounded-full px-2 py-0.5"
+                style={{ background: "color-mix(in oklch, var(--status-error) 18%, var(--background))", color: "var(--status-error)" }}
                 aria-label={badge.ariaLabel}
             >
                 <AlertCircle className="size-3" strokeWidth={2} />
@@ -885,8 +860,8 @@ function NodeStatusBadge({ badge, theme }: { badge: CanvasNodeStatusBadge; theme
     return (
         <div
             data-node-status-badge="success"
-            className="pointer-events-none absolute left-2 top-2 z-20 flex items-center gap-1 rounded-full px-2 py-0.5 backdrop-blur-sm"
-            style={{ background: "color-mix(in oklch, var(--status-success) 20%, transparent)", color: "var(--status-success)", animation: "canvas-status-success-fade 2s ease-out forwards" }}
+            className="pointer-events-none absolute left-2 top-2 z-20 flex items-center gap-1 rounded-full px-2 py-0.5"
+            style={{ background: "color-mix(in oklch, var(--status-success) 18%, var(--background))", color: "var(--status-success)", animation: "canvas-status-success-fade 2s ease-out forwards" }}
             aria-label={badge.ariaLabel}
         >
             <CheckCircle2 className="size-3" strokeWidth={2} />

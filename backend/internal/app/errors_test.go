@@ -3,11 +3,13 @@ package app
 import (
 	"errors"
 	"testing"
+
+	"infinite-canvas/backend/internal/kernel"
 )
 
 func TestAppErrorPreservesSafeProjectionAndCause(t *testing.T) {
 	cause := errors.New("database password=secret")
-	err := WrapAppError(503, "服务暂时不可用", cause)
+	err := kernel.WrapAppError(503, "服务暂时不可用", cause)
 	err.Code = 10001
 	err.Retryable = true
 
@@ -31,7 +33,7 @@ func TestAuthErrorAliasRemainsCompatible(t *testing.T) {
 }
 
 func TestQuotaExceededUsesStableCodeAndReason(t *testing.T) {
-	err := QuotaExceeded("账号素材数量已达到 1 个上限")
+	err := kernel.QuotaExceeded("账号素材数量已达到 1 个上限")
 	if err.Status != 403 || err.Code != CodeQuotaExceeded || err.Reason != ReasonQuotaExceeded {
 		t.Fatalf("QuotaExceeded = %#v", err)
 	}

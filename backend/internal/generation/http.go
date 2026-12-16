@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"infinite-canvas/backend/internal/beeftv"
 	"infinite-canvas/backend/internal/kernel"
 	"infinite-canvas/backend/internal/outbound"
 	"infinite-canvas/backend/internal/protocol"
@@ -116,6 +117,7 @@ func PostForm(ctx context.Context, config Config, path string, contentType strin
 	req.Header.Set("Authorization", "Bearer "+config.APIKey)
 	req.Header.Set("Content-Type", contentType)
 	outbound.ApplyOutboundHeaders(req, config.Headers)
+	applyManagedTeamHeader(req, config)
 	return DoJSON(req, target)
 }
 
@@ -189,6 +191,7 @@ func PostGeminiJSON(ctx context.Context, config Config, path string, body interf
 	}
 	req.Header.Set("x-goog-api-key", config.APIKey)
 	outbound.ApplyOutboundHeaders(req, config.Headers)
+	applyManagedTeamHeader(req, config)
 	return DoJSON(req, target)
 }
 
@@ -199,6 +202,7 @@ func GetGeminiJSON(ctx context.Context, config Config, path string, target inter
 	}
 	req.Header.Set("x-goog-api-key", config.APIKey)
 	outbound.ApplyOutboundHeaders(req, config.Headers)
+	applyManagedTeamHeader(req, config)
 	return DoJSON(req, target)
 }
 
@@ -220,7 +224,20 @@ func newJSONRequest(ctx context.Context, method, rawURL string, config Config, b
 		req.Header.Set("Content-Type", "application/json")
 	}
 	outbound.ApplyOutboundHeaders(req, config.Headers)
+	applyManagedTeamHeader(req, config)
 	return req, nil
+}
+
+func applyManagedTeamHeader(req *http.Request, config Config) {
+	if req == nil || req.Method == http.MethodGet || req.Method == http.MethodHead {
+		return
+	}
+	if !managedConnection(config) {
+		return
+	}
+	if teamID := strings.TrimSpace(config.ManagedTeamID); teamID != "" {
+		req.Header.Set(beeftv.TeamIDHeader, teamID)
+	}
 }
 
 func DoJSON(req *http.Request, target interface{}) error {
@@ -481,6 +498,7 @@ func doBinaryWithAdmission(req *http.Request, onChunk func(string, []byte), admi
 			Body:                string(data),
 			RetryAfter:          ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
 			IdempotencyReplayed: strings.EqualFold(resp.Header.Get("Idempotency-Replayed"), "true"),
+			LimitScope:          strings.TrimSpace(resp.Header.Get("X-BeefAPI-Limit-Scope")),
 		}
 		observation.StatusCode = resp.StatusCode
 		if gatewayReferenceNotSubmitted(req, resp, data) {

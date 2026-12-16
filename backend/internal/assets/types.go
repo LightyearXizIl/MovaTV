@@ -21,8 +21,10 @@ type ResourceStream struct {
 }
 
 type ResourceDeliveryOptions struct {
-	ForceDirect bool
-	ForceProxy  bool
+	ForceDirect   bool
+	ForceProxy    bool
+	ForceDownload bool
+	Variant       string
 }
 
 type ResourceDelivery struct {

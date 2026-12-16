@@ -157,10 +157,79 @@ func settingKey(userID, scopeKind, scopeID string) string {
 // ResolveScopeForCanvas maps a canvas to its owning project's shared Creative Bible
 // when the canvas belongs to a project, or to the shared workspaceProjectId group
 // for multi-canvas projects (verified owned by userID), falling back to the canvas ID.
-func ResolveScopeForCanvas(db *gorm.DB, userID, canvasID string) (string, string, error) {
+// CanvasLookupFunc resolves an owned canvas record without querying canvas_projects directly.
+type CanvasLookupFunc func(userID, canvasID string) (*model.CanvasProject, error)
+
+func firstCanvasLookup(lookups []CanvasLookupFunc) CanvasLookupFunc {
+	for _, fn := range lookups {
+		if fn != nil {
+			return fn
+		}
+	}
+	return nil
+}
+
+func extractCanvasScopeIDs(payloadJSON string) (string, string) {
+	trimmed := strings.TrimSpace(payloadJSON)
+	if trimmed == "" || (!strings.Contains(trimmed, "projectId") && !strings.Contains(trimmed, "workspaceProjectId")) {
+		return "", ""
+	}
+	var doc struct {
+		ProjectID          string `json:"projectId"`
+		WorkspaceProjectID string `json:"workspaceProjectId"`
+	}
+	if json.Unmarshal([]byte(trimmed), &doc) != nil {
+		return "", ""
+	}
+	return strings.TrimSpace(doc.ProjectID), strings.TrimSpace(doc.WorkspaceProjectID)
+}
+
+// ResolveScopeForCanvas determines the owning Creative Bible scope for canvasID,
+// returning (ScopeProject, projectID) when nested under a project or workspace root,
+// or (ScopeCanvas, canvasID) when standalone. When an optional lookup is provided,
+// canvas metadata is resolved via lookup instead of querying canvas_projects.
+func ResolveScopeForCanvas(db *gorm.DB, userID, canvasID string, lookups ...CanvasLookupFunc) (string, string, error) {
 	cleanCanvasID := strings.TrimSpace(canvasID)
 	if cleanCanvasID == "" {
 		return "", "", kernel.BadAuthRequest("canvasId 必填")
+	}
+	lookup := firstCanvasLookup(lookups)
+	if lookup != nil {
+		proj, err := lookup(userID, cleanCanvasID)
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return "", "", kernel.NotFound("画布不存在")
+			}
+			return "", "", err
+		}
+		if proj == nil {
+			return "", "", kernel.NotFound("画布不存在")
+		}
+		payloadPID, wsID := extractCanvasScopeIDs(proj.PayloadJSON)
+		pid := payloadPID
+		if pid == "" {
+			colPID := strings.TrimSpace(proj.ProjectID)
+			if colPID != "" && colPID != wsID {
+				pid = colPID
+			}
+		}
+		if pid != "" {
+			return ScopeProject, pid, nil
+		}
+		if wsID != "" && len(wsID) <= 128 {
+			if wsID == cleanCanvasID {
+				return ScopeCanvas, wsID, nil
+			}
+			root, rootErr := lookup(userID, wsID)
+			if rootErr == nil && root != nil {
+				rootPayloadPID, rootWSID := extractCanvasScopeIDs(root.PayloadJSON)
+				rootColPID := strings.TrimSpace(root.ProjectID)
+				if rootPayloadPID == "" && (rootColPID == "" || rootColPID == rootWSID) {
+					return ScopeCanvas, wsID, nil
+				}
+			}
+		}
+		return ScopeCanvas, cleanCanvasID, nil
 	}
 	if db == nil {
 		return ScopeCanvas, cleanCanvasID, nil
@@ -170,8 +239,12 @@ func ResolveScopeForCanvas(db *gorm.DB, userID, canvasID string) (string, string
 		ProjectID          string
 		WorkspaceProjectID string
 	}
+	selectExpr := "id, project_id, CASE WHEN json_valid(payload_json) THEN TRIM(COALESCE(CAST(json_extract(payload_json, '$.workspaceProjectId') AS TEXT), '')) ELSE '' END AS workspace_project_id"
+	if db.Dialector != nil && db.Dialector.Name() != "sqlite" {
+		selectExpr = "id, project_id, CASE WHEN beeftv_safe_jsonb(payload_json) IS NOT NULL THEN TRIM(COALESCE(beeftv_safe_jsonb(payload_json) ->> 'workspaceProjectId', '')) ELSE '' END AS workspace_project_id"
+	}
 	err := db.Model(&model.CanvasProject{}).
-		Select("id, project_id, CASE WHEN json_valid(payload_json) THEN TRIM(COALESCE(CAST(json_extract(payload_json, '$.workspaceProjectId') AS TEXT), '')) ELSE '' END AS workspace_project_id").
+		Select(selectExpr).
 		Where("id = ? AND user_id = ?", cleanCanvasID, userID).
 		First(&row).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -204,14 +277,16 @@ func isSharedWorkspaceGroup(db *gorm.DB, userID, scopeKind, scopeID string) bool
 	if db == nil || strings.TrimSpace(scopeID) == "" {
 		return false
 	}
+	whereClause := `((json_valid(payload_json) AND TRIM(COALESCE(CAST(json_extract(payload_json, '$.workspaceProjectId') AS TEXT), '')) = ?)
+			  OR (id = ? AND (NOT json_valid(payload_json) OR TRIM(COALESCE(CAST(json_extract(payload_json, '$.workspaceProjectId') AS TEXT), '')) = '')))`
+	if db.Dialector != nil && db.Dialector.Name() != "sqlite" {
+		whereClause = `((beeftv_safe_jsonb(payload_json) IS NOT NULL AND TRIM(COALESCE(beeftv_safe_jsonb(payload_json) ->> 'workspaceProjectId', '')) = ?)
+			  OR (id = ? AND (beeftv_safe_jsonb(payload_json) IS NULL OR TRIM(COALESCE(beeftv_safe_jsonb(payload_json) ->> 'workspaceProjectId', '')) = '')))`
+	}
 	var count int64
 	if err := db.Model(&model.CanvasProject{}).
 		Where("user_id = ? AND TRIM(COALESCE(project_id, '')) = ''", userID).
-		Where(
-			`((json_valid(payload_json) AND TRIM(COALESCE(CAST(json_extract(payload_json, '$.workspaceProjectId') AS TEXT), '')) = ?)
-			  OR (id = ? AND (NOT json_valid(payload_json) OR TRIM(COALESCE(CAST(json_extract(payload_json, '$.workspaceProjectId') AS TEXT), '')) = '')))`,
-			scopeID, scopeID,
-		).
+		Where(whereClause, scopeID, scopeID).
 		Count(&count).Error; err != nil {
 		return false
 	}
@@ -221,9 +296,10 @@ func isSharedWorkspaceGroup(db *gorm.DB, userID, scopeKind, scopeID string) bool
 // GetForCanvas reads the resolved Creative Bible for canvasID, falling back cleanly
 // to any pre-existing per-canvas bible when a multi-canvas episode's shared workspace
 // bible has not been created yet (Revision == 0).
-func GetForCanvas(db *gorm.DB, userID, canvasID string) (Bible, error) {
+func GetForCanvas(db *gorm.DB, userID, canvasID string, lookups ...CanvasLookupFunc) (Bible, error) {
 	cleanCanvasID := strings.TrimSpace(canvasID)
-	scopeKind, scopeID, err := ResolveScopeForCanvas(db, userID, cleanCanvasID)
+	lookup := firstCanvasLookup(lookups)
+	scopeKind, scopeID, err := ResolveScopeForCanvas(db, userID, cleanCanvasID, lookup)
 	if err != nil {
 		return Bible{}, err
 	}
@@ -231,30 +307,41 @@ func GetForCanvas(db *gorm.DB, userID, canvasID string) (Bible, error) {
 	if err != nil {
 		return Bible{}, err
 	}
+	shared := scopeKind == ScopeProject
+	if lookup != nil {
+		shared = shared || scopeID != cleanCanvasID
+	} else {
+		shared = isSharedWorkspaceGroup(db, userID, scopeKind, scopeID)
+	}
 	if bible.Revision == 0 && bible.IsEmpty() && scopeKind == ScopeCanvas && scopeID != cleanCanvasID {
 		legacy, legacyErr := Get(db, userID, ScopeCanvas, cleanCanvasID)
 		if legacyErr == nil && !legacy.IsEmpty() {
 			legacy.ScopeKind = ScopeCanvas
 			legacy.ScopeID = scopeID
 			legacy.Revision = 0
-			legacy.Shared = isSharedWorkspaceGroup(db, userID, scopeKind, scopeID)
+			legacy.Shared = shared
 			return legacy, nil
 		}
 	}
-	bible.Shared = isSharedWorkspaceGroup(db, userID, scopeKind, scopeID)
+	bible.Shared = shared
 	return bible, nil
 }
 
 // SaveForCanvas resolves the shared scope for canvasID and transactionally promotes
 // any legacy per-canvas bible when the shared group bible does not yet exist (Revision == 0),
 // so partial updates from a child episode preserve legacy fields instead of dropping them.
-func SaveForCanvas(db *gorm.DB, userID, canvasID string, in UpdateInput) (Bible, error) {
+func SaveForCanvas(db *gorm.DB, userID, canvasID string, in UpdateInput, lookups ...CanvasLookupFunc) (Bible, error) {
 	cleanCanvasID := strings.TrimSpace(canvasID)
-	scopeKind, scopeID, err := ResolveScopeForCanvas(db, userID, cleanCanvasID)
+	lookup := firstCanvasLookup(lookups)
+	scopeKind, scopeID, err := ResolveScopeForCanvas(db, userID, cleanCanvasID, lookup)
 	if err != nil {
 		return Bible{}, err
 	}
-	return saveScope(db, userID, scopeKind, scopeID, cleanCanvasID, in)
+	saved, err := saveScope(db, userID, scopeKind, scopeID, cleanCanvasID, in)
+	if err == nil && lookup != nil {
+		saved.Shared = scopeKind == ScopeProject || scopeID != cleanCanvasID
+	}
+	return saved, err
 }
 
 // VerifyProjectOwnership confirms the project exists and belongs to userID.

@@ -12,16 +12,8 @@ func NewAppError(status int, message string) *AppError {
 	return kernel.NewAppError(status, message)
 }
 
-func WrapAppError(status int, message string, cause error) *AppError {
-	return kernel.WrapAppError(status, message, cause)
-}
-
 func RateLimited(message string) *AppError {
 	return kernel.RateLimited(message)
-}
-
-func QuotaExceeded(message string) *AppError {
-	return kernel.QuotaExceeded(message)
 }
 
 // AuthError 保留为兼容别名。
