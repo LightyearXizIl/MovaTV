@@ -1,8 +1,9 @@
+import { useWorkspaceSwitchFade } from "@/hooks/use-workspace-switch-fade";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { getCanvasHydrationHealth, subscribeCanvasHydrationHealth } from "@/services/canvas-hydration-health";
 import { useNavigate, useSearchParams } from "react-router";
-import { Alert, App, Button, Dropdown, Input } from "antd";
-import { AppModal } from "@/components/ui/product/app-modal";
+import { Alert, App, Button, Dropdown } from "antd";
+import { AppNameModal } from "@/components/ui/product/app-modal";
 import { Archive, ArrowUpDown, Check, CheckSquare, Cloud, Download, FolderClock, FolderInput, FolderMinus, FolderPlus, MoreHorizontal, Plus, Trash2, Upload } from "lucide-react";
 
 import { CollectionGrid, PageHeader, WorkspacePage } from "@/components/layout/workspace-page";
@@ -12,6 +13,7 @@ import { WorkspaceLoadingState, WorkspaceState } from "@/components/layout/works
 
 import { CanvasFolderCard } from "@/components/canvas/canvas-folder-card";
 import { CanvasDeleteConfirmation } from "@/components/canvas/canvas-delete-confirmation";
+import { collapseCanvasSidebarForNewCanvas } from "@/components/layout/workspace-sidebar-state";
 import { CanvasLibraryFolderTile } from "@/components/canvas/canvas-library-folder-tile";
 import { ImportExistingCanvasesModal } from "@/components/canvas/import-existing-canvases-modal";
 import { RecycleBinDialog } from "@/components/canvas/recycle-bin-dialog";
@@ -212,6 +214,7 @@ export default function CanvasPage() {
     const activeFolder = archivedView || folderFilter === "all" ? undefined : folders.find((folder) => folder.id === folderFilter);
     const effectiveFolderFilter = activeFolder ? activeFolder.id : "all";
     const activeFolderSortMode: ProjectCanvasSortMode = activeFolder ? (sortModesByFolder[activeFolder.id] ?? "name") : "updated";
+    const switchRef = useWorkspaceSwitchFade(`${archivedView}:${effectiveFolderFilter}:${activeFolderSortMode}`);
     useEffect(() => {
         if (!hydrated || archivedView || folderFilter === "all" || activeFolder) return;
         setFolderFilter("all");
@@ -221,7 +224,10 @@ export default function CanvasPage() {
         if (activeFolder) {
             void createCanvasInProjectFolder(activeFolder.id)
                 .then((created) => {
-                    if (searchParams.get("stay") !== "1") enterProject(created.id, searchParams.get("assetPicker") === "1");
+                    if (searchParams.get("stay") !== "1") {
+                        collapseCanvasSidebarForNewCanvas();
+                        enterProject(created.id, searchParams.get("assetPicker") === "1");
+                    }
                 })
                 .catch((error) => {
                     setCreationError(true);
@@ -232,7 +238,10 @@ export default function CanvasPage() {
         const { id, saved } = beginLocalCanvasProject("未命名画布");
         void saved.then(() => {
             // Only enter after the desktop repository has accepted the new canvas.
-            if (searchParams.get("stay") !== "1") enterProject(id, searchParams.get("assetPicker") === "1");
+            if (searchParams.get("stay") !== "1") {
+                collapseCanvasSidebarForNewCanvas();
+                enterProject(id, searchParams.get("assetPicker") === "1");
+            }
         }).catch((error) => {
             setCreationError(true);
             message.error(error instanceof Error ? error.message : "创建项目失败，请重试");
@@ -464,7 +473,10 @@ export default function CanvasPage() {
             return;
         }
         const { id, saved } = beginLocalCanvasProject("未命名画布");
-        void saved.then(() => enterProject(id, searchParams.get("assetPicker") === "1")).catch((error) => {
+        void saved.then(() => {
+            collapseCanvasSidebarForNewCanvas();
+            enterProject(id, searchParams.get("assetPicker") === "1");
+        }).catch((error) => {
             setCreationError(true);
             message.error(error instanceof Error ? error.message : "创建项目失败，请重试");
         });
@@ -611,7 +623,7 @@ export default function CanvasPage() {
                 )}
             />
 
-            <div className="collection-content">
+            <div ref={switchRef} className="collection-content">
                 {organizeMode || selectedIds.length || exportProgress ? (
                     <div className="collection-selection-bar">
                         <strong className="mr-auto font-medium">
@@ -779,19 +791,15 @@ export default function CanvasPage() {
             </div>
 
             <input ref={inputRef} type="file" accept="application/zip,.zip" className="hidden" onChange={(event) => void importCanvas(event.target.files?.[0])} />
-            <AppModal
-                className="libtv-folder-dialog"
-                wrapClassName="libtv-folder-dialog-wrap"
+            <AppNameModal
                 title="命名项目"
+                label="项目名称"
                 open={folderDialogOpen}
-                okText="保存"
-                okButtonProps={{ type: "default" }}
-                cancelText="取消"
+                value={folderName}
+                onChange={setFolderName}
                 onCancel={() => { setFolderDialogOpen(false); setEditingFolderId(null); setFolderName(""); }}
-                onOk={saveFolderRename}
-            >
-                <Input autoFocus value={folderName} placeholder="例如：霸总短剧 / 品牌广告系列" onFocus={(event) => event.currentTarget.select()} onChange={(event) => setFolderName(event.target.value)} onPressEnter={saveFolderRename} />
-            </AppModal>
+                onSave={saveFolderRename}
+            />
             <RecycleBinDialog open={historyOpen} onClose={() => setHistoryOpen(false)} />
             <CloudSyncModal
                 open={cloudSyncOpen}

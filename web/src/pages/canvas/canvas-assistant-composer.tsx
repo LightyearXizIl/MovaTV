@@ -1,6 +1,7 @@
 import { Button, Popover, Select, Tooltip } from "antd";
-import { ArrowUp, ImagePlus, Minimize2, Paperclip, SlidersHorizontal, Sparkles, Square, X } from "lucide-react";
+import { ArrowUp, ImagePlus, Minimize2, Paperclip, Scan, SlidersHorizontal, Sparkles, Square, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { formatShortcutLabel, useShortcutCombo } from "@/stores/use-shortcuts-store";
 
 import { CanvasResourceMentionTextarea } from "@/components/canvas/canvas-resource-mention-textarea";
 import { CANVAS_OUTLINE_NODE_DND_TYPE, parseCanvasNodeDragPayload } from "@/lib/canvas/canvas-node-dnd";
@@ -137,6 +138,7 @@ type Props = {
     compactNotice?: string | null;
     onCompact?: () => void;
     availableSkills?: Skill[];
+    suggestedSkillId?: string;
     availablePrompts?: AssistantPromptTemplate[];
     selectedSkills?: AssistantSkillSelection[];
     skillsLoading?: boolean;
@@ -153,6 +155,8 @@ type Props = {
     studioLaunchpad?: boolean;
     studioSidebar?: boolean;
     studioNotice?: React.ReactNode;
+    stageCaptureActive?: boolean;
+    onToggleStageCapture?: () => void;
 };
 
 export function CanvasAssistantComposer({
@@ -205,6 +209,7 @@ export function CanvasAssistantComposer({
     compactNotice,
     onCompact,
     availableSkills = [],
+    suggestedSkillId,
     availablePrompts = [],
     selectedSkills = [],
     skillsLoading = false,
@@ -221,7 +226,10 @@ export function CanvasAssistantComposer({
     studioLaunchpad = false,
     studioSidebar = false,
     studioNotice,
+    stageCaptureActive = false,
+    onToggleStageCapture,
 }: Props) {
+    const regionShortcutLabel = formatShortcutLabel(useShortcutCombo("assistant-region"));
     const isStudio = variant === "studio";
     const [contentHeight, setContentHeight] = useState(LINE_HEIGHT);
     const [editorFocused, setEditorFocused] = useState(false);
@@ -304,6 +312,7 @@ export function CanvasAssistantComposer({
             renderSkills={onSelectSlashSkill && onRequestSkills ? (close) => (
                 <CanvasAssistantSkillPicker
                     skills={availableSkills}
+                    suggestedId={suggestedSkillId}
                     selected={selectedSkills}
                     loading={skillsLoading}
                     error={skillsError}
@@ -355,6 +364,7 @@ export function CanvasAssistantComposer({
 
             {part !== "execution" && showThinkingSettings ? (
                 <Popover
+                    classNames={{ root: "app-menu-popup", container: "app-menu-surface" }}
                     open={settingsMenuOpen && !disabled}
                     onOpenChange={(next) => {
                         const willOpen = next && !disabled;
@@ -454,6 +464,8 @@ export function CanvasAssistantComposer({
                 className="canvas-assistant-composer"
                 data-variant={variant}
                 data-studio-launchpad={studioLaunchpad ? "true" : undefined}
+                data-studio-sidebar={studioSidebar ? "true" : undefined}
+                data-streaming={streaming ? "true" : undefined}
                 data-has-notice={isStudio && studioNotice ? "true" : undefined}
                 data-assistant-node-dropzone={!disabled && onDropNodes ? "true" : undefined}
                 data-node-drop-active={isNodeDropHighlighted ? "true" : undefined}
@@ -500,7 +512,7 @@ export function CanvasAssistantComposer({
             >
                 <input ref={fileInput} type="file" multiple hidden aria-label="添加文件或素材" onChange={event => { onFiles?.([...event.target.files || []]); event.target.value = ""; }} />
                 {isStudio && onFiles ? <input ref={input => { folderInput.current = input; input?.setAttribute("webkitdirectory", ""); }} type="file" multiple hidden aria-label="添加文件夹" onChange={event => { onFiles([...event.target.files || []]); event.target.value = ""; }} /> : null}
-                <div className="canvas-assistant-composer-main">
+                <div className="canvas-assistant-composer-main" data-assistant-composer-root="true">
                     {isNodeDropHighlighted ? (
                         <div className="canvas-assistant-drop-banner" role="status">松开添加到对话</div>
                     ) : null}
@@ -579,6 +591,22 @@ export function CanvasAssistantComposer({
                     <div className="canvas-assistant-composer-bar">
                         <div className="canvas-assistant-composer-tools">
                             {studioAdd}
+                            {onToggleStageCapture ? (
+                                <Tooltip styles={PASSIVE_TOOLTIP_STYLES} title={`框选画布或画面任意区域问助手（${regionShortcutLabel}）`}>
+                                    <button
+                                        type="button"
+                                        data-testid="assistant-stage-region-capture-btn"
+                                        className={isStudio ? "canvas-assistant-studio-add" : "canvas-assistant-icon-btn"}
+                                        aria-label="框选画面问助手"
+                                        aria-pressed={Boolean(stageCaptureActive)}
+                                        data-active={stageCaptureActive ? "true" : undefined}
+                                        disabled={disabled}
+                                        onClick={onToggleStageCapture}
+                                    >
+                                        <Scan size={14} aria-hidden="true" />
+                                    </button>
+                                </Tooltip>
+                            ) : null}
                             {isStudio ? runtimeControls("execution") : null}
                             {!isStudio && onFiles ? (
                                 <Tooltip styles={PASSIVE_TOOLTIP_STYLES} title="添加文件或素材">

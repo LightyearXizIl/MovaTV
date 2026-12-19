@@ -479,9 +479,10 @@ export function CanvasSubtitleDialog({ node, open, projectId, config, onClose, o
     return (
         <AppModal
             className="canvas-subtitle-dialog"
-            style={activeTheme === "light" ? {
+            style={{
                 "--editor-bg": theme.node.panel,
                 "--editor-panel": theme.timeline.trackFill,
+                "--editor-sample-bg": canvasThemes.dark.canvas.background,
                 "--editor-line": theme.toolbar.border,
                 "--editor-text": theme.node.text,
                 "--editor-muted": theme.node.muted,
@@ -491,7 +492,7 @@ export function CanvasSubtitleDialog({ node, open, projectId, config, onClose, o
                 "--editor-entry-border": theme.toolbar.border,
                 "--editor-entry-active-bg": theme.timeline.entryActive,
                 "--editor-entry-active-border": theme.node.activeStroke,
-            } as CSSProperties : undefined}
+            } as CSSProperties}
             title={title}
             open={open}
             centered
@@ -500,8 +501,15 @@ export function CanvasSubtitleDialog({ node, open, projectId, config, onClose, o
             destroyOnHidden
             onCancel={onClose}
             flush
+            stageDocked
         >
-            <div className="media-editor-body subtitle-editor-body flex flex-col text-sm" style={{ color: theme.node.text }}>
+            <div
+                data-agent-quote-source={`字幕「${node?.title || "字幕"}」`}
+                data-agent-quote-kind="text"
+                data-agent-quote-node-id={node?.id || ""}
+                className="media-editor-body subtitle-editor-body flex flex-col text-sm"
+                style={{ color: theme.node.text }}
+            >
                 {cloudSubs && (cloudSubs.originText || cloudSubs.translatedText) ? (
                     <div
                         className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2.5 text-xs"

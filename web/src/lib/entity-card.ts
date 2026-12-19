@@ -7,9 +7,9 @@ export const ENTITY_CATEGORIES: readonly EntityCategory[] = ["character", "envir
 export const MAX_ENTITY_REPRESENTATIONS = 8;
 
 export const ENTITY_CATEGORY_META: Record<EntityCategory, { label: string; shortLabel: string; placeholderTitle: string }> = {
-    character: { label: "角色卡", shortLabel: "角色", placeholderTitle: "例如：林晚（女主）" },
-    environment: { label: "场景卡", shortLabel: "场景", placeholderTitle: "例如：霓虹雨夜便利店" },
-    prop: { label: "道具卡", shortLabel: "道具", placeholderTitle: "例如：做旧黄铜怀表" },
+    character: { label: "角色卡", shortLabel: "角色", placeholderTitle: "例如，林晚" },
+    environment: { label: "场景卡", shortLabel: "场景", placeholderTitle: "例如，霓虹雨夜便利店" },
+    prop: { label: "道具卡", shortLabel: "道具", placeholderTitle: "例如，做旧黄铜怀表" },
 };
 
 export const ENTITY_REPRESENTATION_ROLES: Record<EntityCategory, Array<{ value: string; label: string }>> = {
@@ -65,9 +65,26 @@ export function entityCategoryShortLabel(category?: string): string {
     return ENTITY_CATEGORY_META[normalizeEntityCategory(category)].shortLabel;
 }
 
-export function entityRepresentationRoleLabel(role?: string): string {
+export function entityRepresentationRoleLabel(role?: string, category?: EntityCategory): string {
     const trimmed = (role || "").trim();
+    if (trimmed === "primary") {
+        if (category === "environment") return "主视角";
+        if (category === "prop") return "主视图";
+        if (category === "character") return "主定妆";
+    }
     return ROLE_LABEL_MAP[trimmed] || trimmed || "参考图";
+}
+
+export function entityRepresentationAnnotation(
+    rep: { role?: string; label?: string },
+    category?: EntityCategory,
+): string {
+    const roleLabel = entityRepresentationRoleLabel(rep.role, category);
+    const label = rep.label?.trim() || "";
+    if (!label) return roleLabel;
+    if (label === roleLabel || label.includes(roleLabel)) return label;
+    if (!rep.role?.trim() || rep.role.trim() === "primary") return label;
+    return `${roleLabel}·${label}`;
 }
 
 export function entityCardRepresentations(asset: Pick<EntityAsset, "coverUrl" | "data">): EntityRepresentation[] {
@@ -102,13 +119,29 @@ export function entityCardRepresentations(asset: Pick<EntityAsset, "coverUrl" | 
     return [];
 }
 
+// Keep the card cover and the first reference sent to the model in sync.
+export function preferredEntityRepresentation<T extends { role: string }>(reps: readonly T[]): T | undefined {
+    for (const role of ["primary", "turnaround_sheet", "front"]) {
+        const match = reps.find(item => item.role === role);
+        if (match) return match;
+    }
+    return reps[0];
+}
+
+// Keep thumbnail order stable when starring an image. Legacy cards still use their existing cover.
+export function withEntityPrimary(reps: EntityRepresentation[], category: EntityCategory, primaryId?: string): EntityRepresentation[] {
+    const chosen = primaryId ? reps.find(rep => rep.id === primaryId) : undefined;
+    const primary = chosen ?? preferredEntityRepresentation(reps);
+    const fallback = category === "character" ? "front" : "angle";
+    return reps.map(rep => {
+        const role = rep === primary ? "primary" : rep.role === "primary" ? fallback : rep.role;
+        return role === rep.role ? rep : { ...rep, role };
+    });
+}
+
 export function entityCardCover(asset: Pick<EntityAsset, "coverUrl" | "data">): { url: string; storageKey?: string; resourceId?: string } | null {
     const reps = entityCardRepresentations(asset);
-    const preferred =
-        reps.find((item) => item.role === "primary")
-        || reps.find((item) => item.role === "turnaround_sheet")
-        || reps.find((item) => item.role === "front")
-        || reps[0];
+    const preferred = preferredEntityRepresentation(reps);
     if (preferred) {
         const url = preferred.url || (preferred.resourceId ? resourceFileUrl(preferred.resourceId) : "");
         if (url || preferred.storageKey) {
@@ -245,6 +278,68 @@ export function applyEntityDefinitionDraftField(
     }
 }
 
+export function mergeEntityVisualAnchorParts(parts: ReadonlyArray<string | undefined>): string[] {
+    const out: string[] = [];
+    for (const raw of parts) {
+        const text = raw?.trim() || "";
+        if (!text) continue;
+        if (out.some((existing) => existing === text || existing.includes(text))) continue;
+        const firstSubsumed = out.findIndex((existing) => text.includes(existing));
+        if (firstSubsumed >= 0) {
+            out[firstSubsumed] = text;
+            for (let i = out.length - 1; i > firstSubsumed; i -= 1) {
+                if (text.includes(out[i]!)) out.splice(i, 1);
+            }
+        } else {
+            out.push(text);
+        }
+    }
+    return out;
+}
+
+export function buildEntityVisualAnchorDraft(
+    category: EntityCategory,
+    definition?: Record<string, unknown> | null,
+): string {
+    const draft = buildEntityDefinitionDraft(definition);
+    if (category === "environment") {
+        return mergeEntityVisualAnchorParts([
+            draft.description,
+            draft.lighting,
+            draft.atmosphere,
+            draft.architecture,
+            draft.consistencyPrompt,
+        ]).join("；");
+    }
+    if (category === "prop") {
+        return mergeEntityVisualAnchorParts([
+            draft.description,
+            draft.material,
+            draft.sizeScale,
+            draft.usage,
+            draft.consistencyPrompt,
+        ]).join("；");
+    }
+    return mergeEntityVisualAnchorParts([
+        draft.appearance,
+        draft.consistencyPrompt,
+    ]).join("；");
+}
+
+export function compileEntityVoiceStyle(
+    voice?: EntityVoiceBinding | null,
+    definition?: Record<string, unknown> | null,
+): string {
+    const def = definition || {};
+    const parts = mergeEntityVisualAnchorParts([
+        voice?.language?.trim() || trimmedField(def, "voiceLanguage"),
+        voice?.voiceAge?.trim() || trimmedField(def, "voiceAge"),
+        voice?.timbre?.trim() || trimmedField(def, "voiceTimbre"),
+        voice?.instructions?.trim(),
+    ]);
+    return parts.join("，");
+}
+
 export function entityCardSummaryLine(asset: Pick<EntityAsset, "title" | "category" | "coverUrl" | "data">): string {
     const category = normalizeEntityCategory(asset.category);
     const reps = entityCardRepresentations(asset);
@@ -253,11 +348,11 @@ export function entityCardSummaryLine(asset: Pick<EntityAsset, "title" | "catego
     if (reps.length > 0) parts.push(`${reps.length} 张参考图`);
     if (entityCardHasVoice(asset)) parts.push("已绑音色");
     const snippet =
-        definitionFieldValue(def, "role")
-        || definitionFieldValue(def, "appearance")
+        definitionFieldValue(def, "appearance")
         || definitionFieldValue(def, "description")
-        || definitionFieldValue(def, "material")
-        || definitionFieldValue(def, "consistencyPrompt");
+        || definitionFieldValue(def, "consistencyPrompt")
+        || definitionFieldValue(def, "role")
+        || definitionFieldValue(def, "material");
     if (snippet) {
         parts.push(snippet.length > 44 ? `${snippet.slice(0, 44)}…` : snippet);
     }
@@ -282,37 +377,37 @@ export function compileEntityReferencePrompt(asset: Pick<EntityAsset, "title" | 
     const title = asset.title?.trim() || "未命名主体";
 
     if (category === "environment") {
+        const description = definitionFieldValue(definition, "description");
+        const consistency = definitionFieldValue(definition, "consistencyPrompt");
         const parts = [
-            labeled("空间环境", definitionFieldValue(definition, "description")),
+            labeled("空间环境", description),
             labeled("光影与时段", definitionFieldValue(definition, "lighting")),
             labeled("氛围与色彩", definitionFieldValue(definition, "atmosphere")),
             labeled("建筑与陈设", definitionFieldValue(definition, "architecture")),
-            labeled("一致性要求", definitionFieldValue(definition, "consistencyPrompt")),
+            labeled("一致性要求", consistency && !description.includes(consistency) ? consistency : ""),
         ].filter(Boolean);
-        return [`【场景卡：${title}】`, ...parts].join("\n");
+        return parts.length ? [`【场景卡：${title}】`, ...parts].join("\n") : "";
     }
 
     if (category === "prop") {
+        const description = definitionFieldValue(definition, "description");
+        const consistency = definitionFieldValue(definition, "consistencyPrompt");
         const parts = [
-            labeled("外观与特征", definitionFieldValue(definition, "description")),
+            labeled("外观与特征", description),
             labeled("材质质感", definitionFieldValue(definition, "material")),
             labeled("尺寸比例", definitionFieldValue(definition, "sizeScale")),
             labeled("使用与状态", definitionFieldValue(definition, "usage")),
-            labeled("一致性要求", definitionFieldValue(definition, "consistencyPrompt")),
+            labeled("一致性要求", consistency && !description.includes(consistency) ? consistency : ""),
         ].filter(Boolean);
-        return [`【道具卡：${title}】`, ...parts].join("\n");
+        return parts.length ? [`【道具卡：${title}】`, ...parts].join("\n") : "";
     }
 
-    const parts = [
-        definitionFieldValue(definition, "role"),
+    // 角色卡只注入固定外貌与画风锚点，不再把随剧情变化的服装、道具、身份、性格强塞进镜头提示词。
+    const parts = mergeEntityVisualAnchorParts([
         definitionFieldValue(definition, "appearance"),
-        definitionFieldValue(definition, "physique"),
-        definitionFieldValue(definition, "clothing"),
-        definitionFieldValue(definition, "personality"),
-        definitionFieldValue(definition, "props"),
         definitionFieldValue(definition, "consistencyPrompt"),
-    ].filter(Boolean);
-    return [`【角色卡：${title}】`, ...parts].join("\n");
+    ]);
+    return parts.length ? [`【角色卡：${title}】`, ...parts].join("\n") : "";
 }
 
 function labeled(label: string, value: string): string {
@@ -569,7 +664,7 @@ export function entityAssetToInsertPayload(asset: EntityAsset): InsertAssetPaylo
                   timbre: voice.timbre || trimmedField(definition, "voiceTimbre"),
               }
             : undefined,
-        voiceInstructions: voice?.instructions || undefined,
+        voiceInstructions: category === "character" ? compileEntityVoiceStyle(voice, definition) || undefined : undefined,
     };
 }
 
@@ -674,11 +769,10 @@ export function buildEntityCardDraftFromNode(node: CanvasNodeData, category: Ent
     const definition: Record<string, string> = {};
     if (prompt) {
         if (category === "character") {
-            definition.appearance = prompt.slice(0, 360);
+            definition.appearance = prompt.slice(0, 480);
         } else {
-            definition.description = prompt.slice(0, 360);
+            definition.description = prompt.slice(0, 480);
         }
-        definition.consistencyPrompt = prompt.slice(0, 480);
     }
     return {
         title: isGenericTitle ? "" : rawTitle,

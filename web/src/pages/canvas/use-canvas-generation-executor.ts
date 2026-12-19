@@ -353,8 +353,9 @@ export function useCanvasGenerationExecutor({
                             const referenceLimits = mode === "audio"
                                 ? audioModelReferenceLimits(inputConfig, generationConfig.model)
                                 : modelGroupReferenceLimits(inputConfig, generationConfig.model, mode, requirements);
-                            const includeCharacterVoiceSamples = (mode === "video" || mode === "audio") && Boolean(referenceLimits?.maxAudios);
-                            rawGenerationContext = await waitForCanvasPreparation(() => hydrateNodeGenerationContext(baseContext, projectId, domainProjectId, mode, includeCharacterVoiceSamples, !promptOnly && mode !== "audio", referenceLimits), controller.signal);
+                            const videoAudioMuted = mode === "video" && generationConfig.videoGenerateAudio === "false" && sourceNode?.metadata?.videoEditOperation !== "audio_to_video";
+                            const includeCharacterVoiceSamples = (mode === "video" || mode === "audio") && Boolean(referenceLimits?.maxAudios) && !videoAudioMuted;
+                            rawGenerationContext = await waitForCanvasPreparation(() => hydrateNodeGenerationContext(baseContext, projectId, domainProjectId, mode, includeCharacterVoiceSamples, mode !== "audio", referenceLimits, undefined, undefined, { includeCharacterVoiceStyle: !videoAudioMuted }), controller.signal);
                             const hydratedCharacterVoiceAudioCount = (rawGenerationContext.characterReferenceBindings || []).filter((item) => item.audioIds.length > 0).length;
                             const hydratedRequirements = generationModelRequirements(mode, rawGenerationContext, sourceNode, generationConfig, preferredReferenceMode, mode === "audio", hydratedCharacterVoiceAudioCount, true);
                             if (hydratedRequirements?.input) {
@@ -461,7 +462,16 @@ export function useCanvasGenerationExecutor({
                                 };
                             }
                         }
-                        if (mode === "image" && !imageModelAllowsEmptyPrompt(generationConfig, generationConfig.model)) {
+                        const isVideoStyleExempt =
+                            mode === "video" &&
+                            (sourceNode?.metadata?.videoEditOperation === "draft_to_final"
+                                || Boolean(sourceNode?.metadata?.videoDraftTaskId));
+                        if (
+                            (mode === "image" || mode === "video")
+                            && Boolean(effectivePrompt.trim())
+                            && !isVideoStyleExempt
+                            && (mode === "video" || !imageModelAllowsEmptyPrompt(generationConfig, generationConfig.model))
+                        ) {
                             try {
                                 const styleRuntime = resolveCanvasStyleExecution(inputNodes, sourceNode, effectivePrompt, generationConfig, mode);
                                 if (styleRuntime) {
@@ -563,6 +573,7 @@ export function useCanvasGenerationExecutor({
                             options: {
                                 ...modelRequestOptions(generationConfig, mode),
                                 ...(videoGenerationMetadata?.videoScenePreset ? { videoScenePreset: videoGenerationMetadata.videoScenePreset } : {}),
+                                ...(videoGenerationMetadata?.videoDynamicRange ? { videoDynamicRange: videoGenerationMetadata.videoDynamicRange } : {}),
                                 ...(videoGenerationMetadata?.videoStartFrameNodeId ? { videoStartFrameNodeId: videoGenerationMetadata.videoStartFrameNodeId } : {}),
                                 ...(videoGenerationMetadata?.videoEndFrameNodeId ? { videoEndFrameNodeId: videoGenerationMetadata.videoEndFrameNodeId } : {}),
                                 ...(videoGenerationMetadata?.videoMiddleFrameNodeId ? { videoMiddleFrameNodeId: videoGenerationMetadata.videoMiddleFrameNodeId } : {}),

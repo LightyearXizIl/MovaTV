@@ -7,7 +7,9 @@ import { CanvasBatchTableNodeContent } from "@/components/canvas/canvas-batch-ta
 import { DirectorLegacyCard } from "@/components/canvas/director-v2/director-legacy-card";
 import { DirectorNodeCard } from "@/components/canvas/director-v2/director-node-card";
 import { normalizeDirectorStageSpec } from "@/lib/director-v2/compiler";
+import { resolveDirectorNodePreviewUrl } from "@/lib/director-v2/preview-url";
 import { ReusableWorkflowNode } from "@/components/canvas/nodes/reusable-workflow-node";
+import { UpscaleNodePanel } from "@/components/canvas/nodes/upscale-node";
 import { storyboardMinNodeHeight } from "@/lib/canvas/canvas-storyboard-layout";
 import { deriveStoryboardPipelineProgress } from "@/lib/canvas/canvas-storyboard-progress";
 import { isCanvasNodeGenerating } from "@/lib/canvas/canvas-node-task-state";
@@ -58,7 +60,7 @@ type Props = {
     onFocusImage: (nodeId: string) => void;
     onOpenDirector: (nodeId: string) => void;
     onCreateDirectorV2?: () => void;
-    onExportDirectorDrafts?: (nodeId: string) => void;
+    onExportDirectorDrafts?: (nodeId: string, options?: { sequence?: boolean }) => void;
     onNodeMouseDown: ReturnType<typeof useCanvasSelectionController>["handleNodeMouseDown"];
 };
 
@@ -88,6 +90,10 @@ export function CanvasProjectNodeContent({ node: contentNode, projectId, readOnl
     const canvasIdRef = useRef(projectId);
     canvasIdRef.current = projectId;
     const { lifetime, mountedRef } = useCanvasOwnerLifetime(projectId);
+    const upscaleSelected = pageUi(state => contentNode.type === CanvasNodeType.Upscale && state.selectedNodeIds.has(contentNode.id));
+    if (contentNode.type === CanvasNodeType.Upscale) {
+        return <UpscaleNodePanel node={contentNode} theme={theme} readOnly={readOnly} active={upscaleSelected} />;
+    }
     if (contentNode.metadata?.reusableWorkflow || contentNode.metadata?.workflowSlot) {
         return <ReusableWorkflowNode node={contentNode} nodes={nodesRef.current} readOnly={readOnly} onResultDrag={handleNodeMouseDown} onUpdate={workflowInstances.update} dropTarget={nodeDropTargetId === contentNode.id} onAction={workflowInstances.action} onValue={workflowInstances.setValue} onUploadBusy={workflowInstances.uploadBusy} onError={error => { void message.error(error); }} />;
     }
@@ -189,15 +195,7 @@ export function CanvasProjectNodeContent({ node: contentNode, projectId, readOnl
             );
         }
         const spec = normalizeDirectorStageSpec(contentNode.metadata?.directorStage, contentNode.title);
-        const sourceNode = spec.stage.sourceImageNodeId
-            ? nodesRef.current.find((item) => item.id === spec.stage.sourceImageNodeId)
-            : undefined;
-        const sourceResId = sourceNode?.metadata?.storageKey?.startsWith("resource:")
-            ? sourceNode.metadata.storageKey.slice("resource:".length)
-            : undefined;
-        const sourceImageUrl =
-            sourceNode?.metadata?.content ||
-            (sourceResId ? `/api/resources/${sourceResId}/file` : undefined);
+        const sourceImageUrl = resolveDirectorNodePreviewUrl(contentNode, spec, nodesRef.current);
         return (
             <DirectorNodeCard
                 node={contentNode}
@@ -206,7 +204,7 @@ export function CanvasProjectNodeContent({ node: contentNode, projectId, readOnl
                 sourceImageUrl={sourceImageUrl}
                 professional={workspaceMode === "professional"}
                 onOpen={() => openDirectorWorkbench(contentNode.id)}
-                onExportDrafts={readOnly ? undefined : () => onExportDirectorDrafts?.(contentNode.id)}
+                onExportDrafts={readOnly ? undefined : () => onExportDirectorDrafts?.(contentNode.id, { sequence: spec.shots.length > 1 })}
             />
         );
     }

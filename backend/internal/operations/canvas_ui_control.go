@@ -329,11 +329,7 @@ func (b *CanvasUIBridge) RequestDirectorRender(ctx context.Context, userID, canv
 
 	timeout := b.renderTimeout
 	if timeout <= 0 {
-		if req.Kind == "export_pack" {
-			timeout = 60 * time.Second
-		} else {
-			timeout = 30 * time.Second
-		}
+		timeout = directorRenderTimeout(req.Kind, req.DurationSec)
 	}
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
@@ -349,6 +345,20 @@ func (b *CanvasUIBridge) RequestDirectorRender(ctx context.Context, userID, canv
 	case <-timer.C:
 		return DirectorRenderResult{}, errors.New("3D 导演视口渲染超时，请确保画布窗口处于打开状态后重试")
 	}
+}
+
+func directorRenderTimeout(kind string, durationSec float64) time.Duration {
+	if kind != "export_pack" {
+		return 30 * time.Second
+	}
+	timeout := 60 * time.Second
+	if durationSec > 15 {
+		dynamic := time.Duration(math.Ceil(durationSec)+45) * time.Second
+		if dynamic > timeout {
+			timeout = dynamic
+		}
+	}
+	return timeout
 }
 
 // HasPendingDirectorRender checks whether a render callback matches an active pending render request.
@@ -474,11 +484,11 @@ func friendlyActivityWriteSummary(opName, rawSummary string) string {
 		return "修改节点内容"
 	case "canvas.node.configure", "canvas.nodes.configure":
 		return "配置节点生成参数"
-	case "canvas.edge.create":
+	case "canvas.edge.create", "canvas.edges.create":
 		return "连接画布节点"
-	case "canvas.edge.delete":
+	case "canvas.edge.delete", "canvas.edges.delete":
 		return "移除节点连线"
-	case "canvas.node.move":
+	case "canvas.node.move", "canvas.nodes.move":
 		return "调整节点位置"
 	case "canvas.node.delete":
 		return "删除画布节点"
@@ -543,9 +553,17 @@ func buildWriteAgentActivity(opName, canvasID, turnID string, caller Caller, wri
 			NodeIDs    []string `json:"nodeIds"`
 			FromNodeID string   `json:"fromNodeId"`
 			ToNodeID   string   `json:"toNodeId"`
+			Edges      []struct {
+				FromNodeID string `json:"fromNodeId"`
+				ToNodeID   string `json:"toNodeId"`
+			} `json:"edges"`
 		}
 		if json.Unmarshal(params, &target) == nil {
-			activity.FocusNodeIDs = dedupeNonEmptyStrings([]string{target.NodeID, target.FromNodeID, target.ToNodeID}, target.NodeIDs)
+			edgeNodes := make([]string, 0, len(target.Edges)*2)
+			for _, edge := range target.Edges {
+				edgeNodes = append(edgeNodes, edge.FromNodeID, edge.ToNodeID)
+			}
+			activity.FocusNodeIDs = dedupeNonEmptyStrings([]string{target.NodeID, target.FromNodeID, target.ToNodeID}, target.NodeIDs, edgeNodes)
 		}
 	}
 	return activity, true

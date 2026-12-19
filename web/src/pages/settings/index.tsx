@@ -3,6 +3,7 @@ import { ArrowLeft } from "lucide-react";
 import { useEffect, useLayoutEffect, useState } from "react";
 import { Navigate, useNavigate, useSearchParams } from "react-router";
 
+import { SettingsTheme } from "@/components/account-settings/settings-theme";
 import { AccountSettingsModal, SettingsWorkspaceContent } from "@/components/account-settings/account-settings-modal";
 import "@/components/account-settings/account-settings.css";
 import { isWebWorkspaceMode } from "@/services/workspace-mode";
@@ -11,11 +12,12 @@ import type { SettingsModalSection } from "@/stores/use-settings-modal-store";
 import { useUserStore } from "@/stores/use-user-store";
 import { channelValidationError, focusInvalidChannelField, isChannelReady } from "./channel-settings-pane";
 
-type ConfigSectionKey = "general" | "channels" | "prompts" | "storage" | "diagnostics" | "account" | "mcp";
+type ConfigSectionKey = "general" | "shortcuts" | "channels" | "prompts" | "storage" | "diagnostics" | "account" | "mcp";
 
 export function isConfigSection(value: string | null): value is ConfigSectionKey {
     return (
         value === "general" ||
+        value === "shortcuts" ||
         value === "channels" ||
         value === "prompts" ||
         value === "storage" ||
@@ -28,7 +30,7 @@ export function isConfigSection(value: string | null): value is ConfigSectionKey
 function resolveModalSection(value: string | null): SettingsModalSection {
     if (value === "channels" || value === "models") return "models";
     if (value === "preferences" || value === "prompts") return "prompts";
-    if (value === "general" || value === "account" || value === "storage" || value === "diagnostics") {
+    if (value === "general" || value === "account" || value === "shortcuts" || value === "storage" || value === "diagnostics") {
         return value;
     }
     if (value === "mcp") {
@@ -42,6 +44,10 @@ function toUrlSection(section: SettingsModalSection): ConfigSectionKey {
 }
 
 export default function SettingsPage() {
+    return <SettingsTheme><SettingsPageContent /></SettingsTheme>;
+}
+
+function SettingsPageContent() {
     const { message } = App.useApp();
     const navigate = useNavigate();
     const [searchParams, setSearchParams] = useSearchParams();
@@ -123,7 +129,6 @@ export default function SettingsPage() {
                     onSelect={selectSection}
                     showShortcut={false}
                     diagnosticsContext={taskId || projectId ? { taskId, projectId } : null}
-                    onOpenDiagnostics={() => selectSection("diagnostics")}
                 />
             </div>
         </main>

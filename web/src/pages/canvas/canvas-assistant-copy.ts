@@ -108,7 +108,14 @@ export function assistantActionLabel(tool: string | undefined): string {
         case "canvas.timeline.update":
             return "修改时间线";
         case "canvas.edge.create":
+        case "canvas.edges.create":
             return "连线";
+        case "canvas.edge.delete":
+        case "canvas.edges.delete":
+            return "移除连线";
+        case "canvas.node.move":
+        case "canvas.nodes.move":
+            return "调整节点位置";
         case "canvas.get":
         case "canvas.search":
             return "读取画布";
@@ -134,6 +141,9 @@ export function assistantActionLabel(tool: string | undefined): string {
         case "project.bible.update":
         case "project_bible_update":
             return "更新创作设定集";
+        case "canvas.style.set":
+        case "canvas_style_set":
+            return "设置画布画风";
         case "business.list":
         case "business_list":
         case "business.call":
@@ -297,6 +307,7 @@ const PROPOSAL_PARAMETER_LABELS: Record<string, string> = {
     returnLastFrame: "返回尾帧",
     videoWebSearch: "联网搜索",
     videoScenePreset: "场景增强",
+    videoDynamicRange: "动态范围",
     audioVoice: "音色",
     audioEmotion: "情绪",
     audioSpeed: "语速",
@@ -310,6 +321,7 @@ const PROPOSAL_PARAMETER_LABELS: Record<string, string> = {
     audioLanguage: "目标语种",
     transparentBackground: "透明背景",
     watermark: "水印",
+    maskRegion: "局部重绘区域",
     seedreamOutputFormat: "图片格式",
     seedreamOptimize: "提示词优化",
     seedreamWatermark: "图片水印",
@@ -407,6 +419,7 @@ function formatProposalTargetLine(
         const display = key === "seedreamOptimize" ? (value === "standard" ? "标准" : value === "fast" ? "快速" : value)
             : key === "promptExpansionMode" ? ({ balanced: "均衡", quality: "高质量", fast: "快速", disabled: "关闭" }[value] ?? value)
             : key === "damageLevel" ? ({ light: "轻度", medium: "中度", heavy: "重度" }[value] ?? value)
+            : key === "videoDynamicRange" ? (value.trim().toLowerCase() === "hdr" ? "HDR（高动态范围）" : "SDR")
             : key === "videoMiddleFrameTime" ? `${value}s`
             : key === "seedreamWatermark" || key === "returnLastFrame" || key === "videoWebSearch" ? (value === "true" ? "开启" : "关闭")
             : key === "seedreamOutputFormat" ? value.toUpperCase() : value;
@@ -677,13 +690,17 @@ const ASSISTANT_TOOL_ACTIVITY: Record<string, [string, string]> = {
     asset_entity_upsert: ["正在创建或更新主体卡。", "已更新主体卡"],
     project_bible_get: ["正在读取项目创作设定集。", "已读取创作设定集"],
     project_bible_update: ["正在更新项目创作设定集。", "已更新创作设定集"],
+    canvas_style_set: ["正在设置当前画布画风。", "已更新画布画风"],
     project_canvas_search: ["正在查找同项目画布。", "已查找同项目画布"],
     project_media_search: ["正在查找同项目素材。", "已查找同项目素材"],
     canvas_nodes_create: ["正在创建画布节点。", "已创建画布节点"],
     canvas_nodes_configure: ["正在配置生成参数。", "已配置生成参数"],
     canvas_node_configure: ["正在配置生成参数。", "已配置生成参数"],
     canvas_node_update: ["正在更新画布内容。", "已更新画布内容"],
+    canvas_nodes_move: ["正在批量移动画布节点。", "已批量移动画布节点"],
     canvas_edge_create: ["正在连接参考素材。", "已连接参考素材"],
+    canvas_edges_create: ["正在批量连接参考素材。", "已批量连接参考素材"],
+    canvas_edges_delete: ["正在批量删除连线。", "已批量删除连线"],
     canvas_script_prepare: ["正在编写分镜表与分镜草案。", "已准备好分镜表"],
     canvas_script_rows_append: ["正在编排分镜。", "已编排分镜"],
     canvas_script_row_update: ["正在更新分镜。", "已更新分镜"],
@@ -823,6 +840,12 @@ function assistantActionTarget(call: AgentToolCall): string | null {
             return "timeline";
         case "canvas.edge.create":
             return `edge:${String(args.fromNodeId ?? "")}>${String(args.toNodeId ?? "")}`;
+        case "canvas.edges.create":
+            return "edges:create";
+        case "canvas.edges.delete":
+            return "edges:delete";
+        case "canvas.nodes.move":
+            return "nodes:move";
         case "canvas.nodes.create":
             // 模型重试新建时常会调整标题或数量：之后任何一次新建成功都算这一步已完成。
             return "create";
@@ -972,3 +995,5 @@ export function assistantScriptResultStatusText(proposal: AssistantScriptProposa
     if (result.exitCode === 0 && proposal.status === "completed") return `已完成（耗时 ${seconds} 秒）`;
     return `运行未成功（退出码 ${result.exitCode}，耗时 ${seconds} 秒）`;
 }
+
+export const contextSkillHint = "适合当前素材";

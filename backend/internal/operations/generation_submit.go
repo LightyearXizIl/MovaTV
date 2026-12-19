@@ -388,6 +388,9 @@ func admitGeneration(ctx *Context, raw json.RawMessage, mode generationAdmission
 	if err = validateGenerationDependenciesWithScope(doc, nodes, args.NodeIDs, filterKind, extResolver); err != nil {
 		return nil, err
 	}
+	if err = validateProductionReferenceMediaReady(ctx.Domain, ctx.UserID, args.CanvasID, targets, nodes); err != nil {
+		return nil, err
+	}
 	// 「每次问我」下 regenerate 不能自批：先在这张生成单上登记「原地重做」，
 	// 等 owner 批准时由审批路径按原地重做的规则释放旧结果。登记与操作回执同事务提交，
 	// 因此这里返回成功但不建任务、不扣费；批准后调用方应换新的 operationId 再读回任务。
@@ -603,18 +606,11 @@ func GenerationTargetsForUser(domain Domain, userID string, doc map[string]any, 
 		return nil, InvalidArg("invalid_batch", "制作素材至少需要 1 项")
 	}
 	nodes := map[string]map[string]any{}
-	graph := generationDependencyGraph{nodes: nodes, incoming: map[string][]string{}, config: map[string]string{}}
 	for _, v := range canvasNodes(doc) {
 		n, _ := v.(map[string]any)
 		nodes[dependencyString(n, "id")] = n
 	}
-	if edges, ok := doc["connections"].([]any); ok {
-		for _, v := range edges {
-			e, _ := v.(map[string]any)
-			to, from := dependencyString(e, "toNodeId"), dependencyString(e, "fromNodeId")
-			graph.incoming[to] = append(graph.incoming[to], from)
-		}
-	}
+	graph := newGenerationDependencyGraph(doc, nodes)
 	seen := map[string]bool{}
 	targets := []GenerationTarget{}
 	for _, id := range ids {
@@ -642,12 +638,18 @@ func GenerationTargetsForUser(domain Domain, userID string, doc map[string]any, 
 			return nil, InvalidArg("missing_prompt", "制作素材缺少提示词或旁白文本")
 		}
 		parameters := map[string]string{}
-		for _, key := range []string{"size", "quality", "count", "transparentBackground", "seconds", "vquality", "generateAudio", "watermark", "videoWebSearch", "videoScenePreset", "audioVoice", "audioEmotion", "audioFormat", "audioSampleRate", "audioSpeed", "audioPitch", "audioVolume", "audioInstructions", "audioRefText", "audioLanguage", "videoStartFrameNodeId", "videoEndFrameNodeId", "videoMiddleFrameNodeId"} {
+		for _, key := range []string{"size", "quality", "count", "transparentBackground", "seconds", "vquality", "generateAudio", "watermark", "videoWebSearch", "videoScenePreset", "videoDynamicRange", "audioVoice", "audioEmotion", "audioFormat", "audioSampleRate", "audioSpeed", "audioPitch", "audioVolume", "audioInstructions", "audioRefText", "audioLanguage", "videoStartFrameNodeId", "videoEndFrameNodeId", "videoMiddleFrameNodeId"} {
 			if v, ok := meta[key]; ok && v != nil {
 				text := fmt.Sprint(v)
 				if key == "videoScenePreset" {
 					text = strings.ToLower(strings.TrimSpace(text))
 					if text == "" || text == "none" {
+						continue
+					}
+				}
+				if key == "videoDynamicRange" {
+					text = strings.ToLower(strings.TrimSpace(text))
+					if text != "hdr" {
 						continue
 					}
 				}
@@ -679,7 +681,10 @@ func GenerationTargetsForUser(domain Domain, userID string, doc map[string]any, 
 			sanitizeAudioParametersForModel(domain, choice.ModelKey, parameters)
 		}
 		var metadata map[string]any
-		for _, key := range []string{"videoEditOperation", "videoOperation", "videoMiddleFrameTime", "videoReferenceOrder", "videoH3Options", "videoScenePreset", "returnLastFrame", "providerOptions", "audioOperation"} {
+		for _, key := range []string{"videoEditOperation", "videoOperation", "videoMiddleFrameTime", "videoReferenceOrder", "videoH3Options", "videoScenePreset", "videoDynamicRange", "returnLastFrame", "providerOptions", "audioOperation", "maskRegion"} {
+			if key == "maskRegion" && kind != "image" {
+				continue
+			}
 			if value, ok := meta[key]; ok && value != nil {
 				if key == "videoScenePreset" {
 					preset := strings.ToLower(strings.TrimSpace(fmt.Sprint(value)))
@@ -687,6 +692,24 @@ func GenerationTargetsForUser(domain Domain, userID string, doc map[string]any, 
 						continue
 					}
 					value = preset
+				}
+				if key == "videoDynamicRange" {
+					dr := strings.ToLower(strings.TrimSpace(fmt.Sprint(value)))
+					if dr != "hdr" {
+						continue
+					}
+					value = dr
+				}
+				if key == "maskRegion" {
+					encoded, err := json.Marshal(value)
+					if err != nil {
+						return nil, InvalidArg("invalid_parameter", "maskRegion 格式无效")
+					}
+					normalized, err := normalizeImageMaskRegionPatch(encoded)
+					if err != nil {
+						return nil, err
+					}
+					value = normalized
 				}
 				if metadata == nil {
 					metadata = map[string]any{}
@@ -753,7 +776,7 @@ func GenerationTargetsForUser(domain Domain, userID string, doc map[string]any, 
 		if err := validateTargetProviderAssets(domain, choice.ModelKey, orderedRefs, nodes, externalAssets); err != nil {
 			return nil, err
 		}
-		if kind == "image" && strings.EqualFold(strings.TrimSpace(parameters["seedreamMode"]), "layers") {
+		if kind == "image" && (strings.EqualFold(strings.TrimSpace(parameters["seedreamMode"]), "layers") || metadata["maskRegion"] != nil) {
 			imgRefCount := 0
 			for _, refID := range orderedRefs {
 				if refNode := nodes[refID]; refNode != nil && nodeGenerationKind(refNode) == "image" {
@@ -765,7 +788,15 @@ func GenerationTargetsForUser(domain Domain, userID string, doc map[string]any, 
 					imgRefCount++
 				}
 			}
-			if imgRefCount != 1 {
+			if metadata["maskRegion"] != nil {
+				if strings.EqualFold(strings.TrimSpace(parameters["seedreamMode"]), "layers") {
+					return nil, InvalidArg("invalid_parameter", "图层拆分模式（seedreamMode=layers）不能同时使用局部重绘蒙版（maskRegion）")
+				}
+				if imgRefCount != 1 {
+					return nil, InvalidArg("production_mask_region_requires_source_image", "局部重绘（maskRegion）需要连接恰好 1 张参考原图（不能多于或少于 1 张）；请先连线原图节点或清除 maskRegion。")
+				}
+			}
+			if strings.EqualFold(strings.TrimSpace(parameters["seedreamMode"]), "layers") && imgRefCount != 1 {
 				return nil, InvalidArg("production_seedream_layers_requires_source_image", "Seedream 图层拆分模式（layers）需要先连入 1 张源图（不能无图直接拆层）；请先生成或上传 1 张原图并连线到此节点。")
 			}
 		}

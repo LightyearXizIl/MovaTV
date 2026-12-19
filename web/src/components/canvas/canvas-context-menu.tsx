@@ -1,5 +1,5 @@
 import { AnimatePresence } from "motion/react";
-import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { isWebWorkspaceMode } from "@/services/workspace-mode";
 import {
     ArrowLeft,
@@ -22,6 +22,7 @@ import {
     Mic,
     Music2,
     Package,
+    Palette,
     PanelTop,
     Pencil,
     Plus,
@@ -38,7 +39,7 @@ import { CanvasStoryboardBindSubmenu, type CanvasStoryboardMenuTarget } from "@/
 import { ASSET_CATEGORY_OPTIONS } from "@/lib/asset-category";
 import { aceternityMotion } from "@/lib/aceternity-motion";
 import { SpotlightSurface } from "@/components/ui/aceternity/spotlight-surface";
-import { canvasThemes } from "@/lib/canvas-theme";
+import { canvasMenuClass, canvasThemes } from "@/lib/canvas-theme";
 import { hasCanvasImagePreviewMedia } from "@/lib/canvas/canvas-batch-preview";
 import { canvasNodeAssetCategory } from "@/lib/canvas/canvas-node-asset";
 import { isCanvasFolderNode, isFrameNode } from "@/lib/canvas/canvas-frame";
@@ -220,6 +221,7 @@ export function CanvasNodeContextMenu({
     const isImage = node?.type === CanvasNodeType.Image;
     const isText = node?.type === CanvasNodeType.Text;
     const isCharacterReference = Boolean(isText && node?.metadata?.workflowKind === "character" && node.metadata.characterAssetId);
+    const isStyleBoard = Boolean(isText && node?.metadata?.workflowKind === "styleboard");
     const isDrawing = node?.type === CanvasNodeType.Drawing;
     const isVideo = node?.type === CanvasNodeType.Video;
     const isMedia = isImage || isVideo;
@@ -227,10 +229,10 @@ export function CanvasNodeContextMenu({
     const isFrame = isFrameNode(node);
     const isFolder = isCanvasFolderNode(node);
     const hasNodeContent = isText ? Boolean(nodeContent.trim()) : Boolean(nodeContent);
-    const canSaveAsset = Boolean(node && !isCharacterReference && (isText ? hasNodeContent : hasNodeContent && (isImage || isVideo || isAudio)));
+    const canSaveAsset = Boolean(node && !isCharacterReference && !isStyleBoard && (isText ? hasNodeContent : hasNodeContent && (isImage || isVideo || isAudio)));
     const canOpenPreview = Boolean(isImage ? (hasCanvasImagePreviewMedia(node) || hasBatchPreview) : isVideo && (hasNodeContent || node?.metadata?.storageKey));
     const hasVideoPayload = Boolean(isVideo && (nodeContent || node?.metadata?.storageKey));
-    const canGenerateFromText = Boolean(isText && !isCharacterReference && hasNodeContent);
+    const canGenerateFromText = Boolean(isText && !isCharacterReference && !isStyleBoard && hasNodeContent);
     const canCopyMediaUrl = Boolean(isMedia && hasNodeContent);
     const assetCategory = node ? canvasNodeAssetCategory(node) : "other";
     const hasMultiSelection = selectedCount >= 2;
@@ -273,14 +275,14 @@ export function CanvasNodeContextMenu({
                 animate={{ opacity: 1 }}
                 transition={{ duration: aceternityMotion.duration.instant, ease: aceternityMotion.easing.enter }}
                 className={cn(
-                    "aceternity-floating-panel fixed z-[var(--z-popover)] flex w-[224px] max-h-[calc(100vh-84px)] origin-top-left flex-col overflow-hidden rounded-xl border p-1.5 backdrop-blur-2xl",
+                    canvasMenuClass(theme),
+                    "fixed z-[var(--z-popover)] flex w-[224px] max-h-[calc(100vh-84px)] origin-top-left flex-col overflow-hidden",
                     menu.type === "canvas" && addOpen && "pointer-events-none invisible",
                 )}
-                style={{ left: position.left, top: position.top, background: theme.spatial.elevated, borderColor: theme.toolbar.border, color: theme.node.text }}
+                style={{ left: position.left, top: position.top }}
                 onContextMenu={(event) => event.preventDefault()}
                 onPointerDown={(event) => event.stopPropagation()}
             >
-                <div className="absolute inset-x-8 top-0 h-px" style={{ background: `linear-gradient(90deg, transparent, ${theme.toolbar.border}, transparent)` }} />
                 <div className="thin-scrollbar min-h-0 overflow-y-auto">
                     {storyboardOpen && canBindToStoryboard && onBindAssetsToStoryboardShots ? (
                         <CanvasStoryboardBindSubmenu
@@ -293,7 +295,7 @@ export function CanvasNodeContextMenu({
                         <>
                             <MenuHeader title="存为主体卡" description={node?.title || "图片节点"} onBack={() => setEntityCardOpen(false)} />
                             <MenuSection label="选择主体卡类型" />
-                            <MenuButton icon={<UserRound />} label="存为角色卡" detail="人物外观、穿搭与音色跨镜头复用" onClick={() => runAction(() => onSaveAsEntityCard("character"))} />
+                            <MenuButton icon={<UserRound />} label="存为角色卡" detail="人物外观、画风与音色跨镜头复用" onClick={() => runAction(() => onSaveAsEntityCard("character"))} />
                             <MenuButton icon={<MapPin />} label="存为场景卡" detail="固定场景空间、光影与氛围" onClick={() => runAction(() => onSaveAsEntityCard("environment"))} />
                             <MenuButton icon={<Package />} label="存为道具卡" detail="锁定关键道具材质、尺寸与用途" onClick={() => runAction(() => onSaveAsEntityCard("prop"))} />
                         </>
@@ -359,7 +361,15 @@ export function CanvasNodeContextMenu({
                                     <MenuButton icon={<Trash2 />} label="删除节点" danger onClick={() => runAction(onDelete)} />
                                 </>
                                 );
-                            })() : isMedia ? (
+                            })() : isStyleBoard ? (
+                                <>
+                                    <MenuHeader title="项目画风" description={node?.title || "项目画风"} />
+                                    <MenuSection label="画风设置" />
+                                    <MenuButton icon={<Palette />} label="切换 / 编辑画风" onClick={() => runAction(onChooseStyle)} />
+                                    <MenuDivider />
+                                    <MenuButton icon={<Trash2 />} label="移除画风节点" danger onClick={() => runAction(onDelete)} />
+                                </>
+                            ) : isMedia ? (
                                 <>
                                     {isImage ? (
                                         <>
@@ -374,7 +384,7 @@ export function CanvasNodeContextMenu({
                                             {onSendToTimeline ? (
                                                 <MenuButton
                                                     icon={<Clapperboard />}
-                                                    label="发送到多轨时间线"
+                                                    label="添加到剪辑"
                                                     detail="加入时间线轨道进行剪辑合成"
                                                     disabled={!hasNodeContent && !node?.metadata?.storageKey}
                                                     onClick={() => runAction(onSendToTimeline)}
@@ -401,7 +411,7 @@ export function CanvasNodeContextMenu({
                                             {onSendToTimeline ? (
                                                 <MenuButton
                                                     icon={<Clapperboard />}
-                                                    label="发送到多轨时间线"
+                                                    label="添加到剪辑"
                                                     detail="加入时间线轨道并自动同步字幕"
                                                     disabled={!hasVideoPayload}
                                                     onClick={() => runAction(onSendToTimeline)}
@@ -494,7 +504,7 @@ export function CanvasNodeContextMenu({
                                     {isAudio && onSendToTimeline ? (
                                         <MenuButton
                                             icon={<Clapperboard />}
-                                            label="发送到多轨时间线"
+                                            label="添加到剪辑"
                                             detail="加入音频轨道参与多轨混音"
                                             disabled={!hasNodeContent && !node?.metadata?.storageKey}
                                             onClick={() => runAction(onSendToTimeline)}
@@ -639,8 +649,8 @@ function AddNodeContextMenu({
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
             transition={{ duration: aceternityMotion.duration.instant, ease: aceternityMotion.easing.enter }}
-            className="canvas-create-menu-surface aceternity-floating-panel fixed z-[var(--z-popover)] w-[232px] origin-top overflow-hidden rounded-xl border p-2 backdrop-blur-2xl"
-            style={{ left: getListMenuLeft(parentPosition.left), top: getListMenuTop(parentPosition.top), background: theme.spatial.elevated, borderColor: theme.toolbar.border, color: theme.node.text }}
+            className={`canvas-create-menu-surface ${canvasMenuClass(theme)} fixed z-[var(--z-popover)] w-[232px] origin-top overflow-hidden`}
+            style={{ left: getListMenuLeft(parentPosition.left), top: getListMenuTop(parentPosition.top) }}
             onContextMenu={(event) => event.preventDefault()}
             onPointerDown={(event) => event.stopPropagation()}
         >
@@ -661,7 +671,7 @@ function MenuHeader({ title, description, onBack }: { title: string; description
             <span className="min-w-0">
                 <span className="block truncate text-xs font-semibold">{title}</span>
                 {description && description !== title ? (
-                    <span className="mt-0.5 block truncate text-[var(--fs-micro)]" style={{ color: theme.node.muted }}>
+                    <span className="block truncate text-xs" style={{ color: theme.node.muted }}>
                         {description}
                     </span>
                 ) : null}
@@ -702,19 +712,17 @@ function MenuButton({
     return (
         <button
             type="button"
-            className="canvas-menu-item group flex min-h-9 w-full items-center gap-2 rounded-lg border border-transparent px-1.5 py-1 text-left outline-none enabled:hover:border-black/10 enabled:hover:bg-black/5 focus-visible:ring-2 disabled:cursor-not-allowed disabled:opacity-35 dark:enabled:hover:border-white/10 dark:enabled:hover:bg-white/8"
-            style={{ color, background: active ? theme.toolbar.activeBg : undefined, "--tw-ring-color": theme.node.muted } as CSSProperties}
+            className="canvas-menu-item app-menu-row flex w-full items-center gap-2 disabled:cursor-not-allowed disabled:opacity-35"
+            style={{ color }}
+            data-selected={active || undefined}
             disabled={disabled}
             onClick={onClick}
         >
-            <span
-                className="canvas-menu-item-icon grid size-7 shrink-0 place-items-center rounded-md border opacity-75 group-hover:opacity-100 [&_svg]:size-3.5"
-                style={{ background: danger ? `${theme.accent.danger}12` : theme.spatial.surface, borderColor: danger ? `${theme.accent.danger}33` : theme.toolbar.border, color: danger ? theme.accent.danger : theme.node.text }}
-            >
+            <span className="canvas-menu-item-icon grid size-4 shrink-0 place-items-center [&_svg]:size-4">
                 {icon}
             </span>
             <span className="min-w-0 flex-1">
-                <span className="flex items-center gap-1 text-xs font-medium">
+                <span className="flex items-center gap-1">
                     <span className="truncate">{label}</span>
                     {badge ? (
                         <span className="rounded-full border px-1 py-0.5 text-[var(--fs-nano)] font-bold" style={{ background: theme.toolbar.activeBg, borderColor: theme.toolbar.border, color: theme.node.muted }}>
@@ -723,7 +731,7 @@ function MenuButton({
                     ) : null}
                 </span>
                 {detail ? (
-                    <span className="mt-0.5 block truncate text-[var(--fs-micro)]" style={{ color: theme.node.muted }}>
+                    <span className="block truncate text-xs" style={{ color: theme.node.muted }}>
                         {detail}
                     </span>
                 ) : null}

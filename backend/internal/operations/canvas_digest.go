@@ -60,6 +60,22 @@ func opCanvasDigest(ctx *Context, raw json.RawMessage) (any, error) {
 	}
 
 	rawNodes := canvasNodes(doc)
+	var drawingResourceByID map[string]string
+	for _, rawNode := range rawNodes {
+		if node, ok := rawNode.(map[string]any); ok && digestString(node, "type") == "drawing" {
+			if reader, ok := ctx.Domain.(CanvasDrawingReader); ok && reader != nil {
+				if docs, err := reader.UserCanvasDrawings(ctx.UserID, canvasID); err == nil {
+					drawingResourceByID = make(map[string]string, len(docs))
+					for _, d := range docs {
+						if primary, _ := drawingDocumentResourceIDs(d); primary != "" {
+							drawingResourceByID[strings.TrimSpace(d.DrawingID)] = primary
+						}
+					}
+				}
+			}
+			break
+		}
+	}
 	countsByType := map[string]int{}
 	nodes := make([]map[string]any, 0, len(rawNodes))
 	for _, rawNode := range rawNodes {
@@ -131,16 +147,35 @@ func opCanvasDigest(ctx *Context, raw json.RawMessage) (any, error) {
 		if scenePreset := digestString(meta, "videoScenePreset"); scenePreset != "" && scenePreset != "none" {
 			entry["videoScenePreset"] = scenePreset
 		}
-		if storageKey := digestString(meta, "storageKey"); storageKey != "" {
-			entry["hasMedia"] = true
-			if strings.HasPrefix(storageKey, "resource:") {
-				entry["resourceId"] = strings.TrimPrefix(storageKey, "resource:")
+		if dynamicRange := strings.ToLower(strings.TrimSpace(digestString(meta, "videoDynamicRange"))); dynamicRange == "hdr" {
+			entry["videoDynamicRange"] = dynamicRange
+		}
+		applyLocator := func(raw string) bool {
+			rid, isExt := classifyMediaLocator(raw)
+			if rid != "" {
+				entry["hasMedia"] = true
+				delete(entry, "mediaSource")
+				if _, hasRID := entry["resourceId"]; !hasRID {
+					entry["resourceId"] = rid
+				}
+				return true
 			}
-		} else if content := digestString(meta, "content"); strings.HasPrefix(content, "/api/resources/") || strings.HasPrefix(content, "http://") || strings.HasPrefix(content, "https://") {
-			entry["hasMedia"] = true
+			if isExt {
+				if entry["hasMedia"] != true {
+					entry["hasMedia"] = false
+					entry["mediaSource"] = "external_url"
+				}
+			}
+			return false
+		}
+		if nodeType != "media-conversion" {
+			if !applyLocator(digestString(meta, "storageKey")) {
+				applyLocator(digestString(meta, "content"))
+			}
 		}
 		if ref, ok := ParseNodeProviderAsset(meta); ok && ref != nil && ref.URI != "" {
 			entry["hasMedia"] = true
+			delete(entry, "mediaSource")
 			pa := map[string]any{"uri": ref.URI}
 			if ref.SourceName != "" {
 				pa["sourceName"] = ref.SourceName
@@ -156,23 +191,125 @@ func opCanvasDigest(ctx *Context, raw json.RawMessage) (any, error) {
 		if assetID := digestString(meta, "assetId"); assetID != "" {
 			entry["assetId"] = assetID
 		}
-		if digestString(meta, "workflowKind") == "character" {
-			if cid := digestString(meta, "characterAssetId"); cid != "" {
-				entry["characterAssetId"] = cid
+		if workflowKind := digestString(meta, "workflowKind"); workflowKind != "" {
+			entry["workflowKind"] = workflowKind
+			if workflowKind == "character" {
+				if cid := digestString(meta, "characterAssetId"); cid != "" {
+					entry["characterAssetId"] = cid
+				}
+				if cat := digestString(meta, "entityCategory"); cat != "" {
+					entry["entityCategory"] = cat
+				}
+				if ver, ok := digestInt64(meta, "entityVersion"); ok && ver > 0 {
+					entry["entityVersion"] = ver
+				} else if ver := parseVersionFromLabel(digestString(meta, "characterVersionId")); ver > 0 {
+					entry["entityVersion"] = ver
+				}
+				if repCount, ok := digestInt64(meta, "entityRepresentationCount"); ok && repCount >= 0 {
+					entry["entityRepresentationCount"] = repCount
+				}
+				if visualStatus := digestString(meta, "characterVisualStatus"); visualStatus != "" {
+					entry["characterVisualStatus"] = visualStatus
+				}
+				if voiceStatus := digestString(meta, "characterVoiceStatus"); voiceStatus != "" {
+					entry["characterVoiceStatus"] = voiceStatus
+				}
+				if voiceName := digestString(meta, "characterVoiceName"); voiceName != "" {
+					entry["characterVoiceName"] = voiceName
+				}
+				if coverURL := digestString(meta, "characterCoverUrl"); coverURL != "" {
+					applyLocator(coverURL)
+				}
+				if cid := digestString(meta, "characterAssetId"); cid != "" && callerMayReadAsset(ctx, cid) {
+					if resolved, err := resolveEntityCardReferenceAssets(ctx.UserID, node, ctx.Domain.OwnedAsset); err == nil {
+						repIDs := make([]string, 0, len(resolved.imageCandidates))
+						seenRep := map[string]bool{}
+						for _, cand := range resolved.imageCandidates {
+							if cand.resourceID != "" && !seenRep[cand.resourceID] {
+								seenRep[cand.resourceID] = true
+								repIDs = append(repIDs, cand.resourceID)
+							}
+						}
+						if len(repIDs) > 0 {
+							entry["hasMedia"] = true
+							delete(entry, "mediaSource")
+							if _, hasRID := entry["resourceId"]; !hasRID {
+								entry["resourceId"] = repIDs[0]
+							}
+							if len(repIDs) > 1 {
+								entry["representationResourceIds"] = repIDs
+							}
+						}
+					}
+				}
+				if locked, ok := meta["entityLocked"].(bool); ok && locked {
+					entry["entityLocked"] = true
+				}
+				if exclusive, ok := meta["entityProjectExclusive"].(bool); ok && exclusive {
+					entry["entityProjectExclusive"] = true
+				}
 			}
-			if cat := digestString(meta, "entityCategory"); cat != "" {
-				entry["entityCategory"] = cat
+		}
+		if nodeType == "media-conversion" {
+			if conv, ok := meta["mediaConversion"].(map[string]any); ok && len(conv) > 0 {
+				convSummary := map[string]any{}
+				if op := digestString(conv, "operation"); op != "" {
+					convSummary["operation"] = op
+				}
+				if st := digestString(conv, "status"); st != "" {
+					convSummary["status"] = st
+				}
+				if outKind := digestString(conv, "outputKind"); outKind != "" {
+					convSummary["outputKind"] = outKind
+				}
+				if len(convSummary) > 0 {
+					entry["mediaConversion"] = convSummary
+				}
+				if digestString(conv, "status") == "completed" {
+					if !applyLocator(digestString(conv, "resultStorageKey")) {
+						if !applyLocator(digestString(meta, "storageKey")) {
+							applyLocator(digestString(meta, "content"))
+						}
+					}
+				}
 			}
-			if ver, ok := digestInt64(meta, "entityVersion"); ok && ver > 0 {
-				entry["entityVersion"] = ver
-			} else if ver := parseVersionFromLabel(digestString(meta, "characterVersionId")); ver > 0 {
-				entry["entityVersion"] = ver
+		}
+		if nodeType == "drawing" {
+			if engine := digestString(meta, "drawingEngine"); engine != "" {
+				entry["drawingEngine"] = engine
 			}
-			if locked, ok := meta["entityLocked"].(bool); ok && locked {
-				entry["entityLocked"] = true
+			if shapes, ok := digestInt64(meta, "drawingShapeCount"); ok && shapes > 0 {
+				entry["drawingShapeCount"] = shapes
 			}
-			if exclusive, ok := meta["entityProjectExclusive"].(bool); ok && exclusive {
-				entry["entityProjectExclusive"] = true
+			if drawingID := digestString(meta, "drawingId"); drawingID != "" {
+				entry["drawingId"] = drawingID
+				if rid := drawingResourceByID[drawingID]; rid != "" {
+					entry["hasMedia"] = true
+					entry["resourceId"] = rid
+					delete(entry, "mediaSource")
+				}
+			}
+			if _, hasRID := entry["resourceId"]; !hasRID {
+				for _, key := range []string{"drawingPreviewStorageKey", "drawingPreviewUrl"} {
+					if rawVal := digestString(meta, key); rawVal != "" {
+						if applyLocator(rawVal) {
+							break
+						}
+					}
+				}
+			}
+			if _, hasMedia := entry["hasMedia"]; !hasMedia {
+				entry["hasMedia"] = false
+			}
+		}
+		if nodeType == "batch-table" {
+			if bt, ok := meta["batchTable"].(map[string]any); ok {
+				if op := digestString(bt, "operation"); op != "" {
+					entry["batchOperation"] = op
+				}
+				if rows, ok := bt["rows"].([]any); ok {
+					entry["batchRowCount"] = len(rows)
+				}
 			}
 		}
 		if taskID := digestString(meta, "taskId"); taskID != "" {
@@ -224,6 +361,9 @@ func opCanvasDigest(ctx *Context, raw json.RawMessage) (any, error) {
 			}
 			if shots, ok := ds["shots"].([]any); ok {
 				dsSummary["shotCount"] = len(shots)
+			}
+			if digestString(meta, "directorCoverStorageKey") != "" || digestString(meta, "directorCoverUrl") != "" || digestString(meta, "directorFirstFrameStorageKey") != "" {
+				dsSummary["hasCover"] = true
 			}
 			entry["directorSummary"] = dsSummary
 		} else if legacyID := digestString(meta, "directorSceneId"); legacyID != "" {

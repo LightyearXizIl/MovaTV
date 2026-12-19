@@ -18,6 +18,7 @@ type Table struct {
 	PerRequest          *float64           `json:"per_request_cny,omitempty"`
 	PerSecond           map[string]float64 `json:"per_second_cny,omitempty"`
 	VideoInputPerSecond map[string]float64 `json:"video_input_per_second_cny,omitempty"`
+	HDRPerSecond        map[string]float64 `json:"hdr_per_second_cny,omitempty"`
 	ReferenceImage      *float64           `json:"reference_image_cny,omitempty"`
 	FreeReferenceImages int                `json:"free_reference_images,omitempty"`
 	Image               *ImageTable        `json:"image_price_table,omitempty"`
@@ -27,6 +28,10 @@ type Table struct {
 	Invoice             *Invoice           `json:"invoice_billing,omitempty"`
 	// ReferenceInvoice comes only from the older /v1/models video quote.
 	ReferenceInvoice *ReferenceInvoice `json:"reference_invoice,omitempty"`
+	// VideoMode/MinReferenceSeconds describe the video billing mode carried by
+	// video_pricing quotes; they are internal to local fallback estimation.
+	VideoMode           string `json:"-"`
+	MinReferenceSeconds int    `json:"-"`
 }
 
 type ImageTable struct {
@@ -93,6 +98,9 @@ func (t Table) normalized() (*Table, bool) {
 		return nil, false
 	}
 	if t.VideoInputPerSecond, ok = resolutionPrices(t.VideoInputPerSecond); !ok {
+		return nil, false
+	}
+	if t.HDRPerSecond, ok = resolutionPrices(t.HDRPerSecond); !ok {
 		return nil, false
 	}
 	for i := range t.VideoSeconds {
@@ -174,43 +182,65 @@ func FromVideoQuote(quote map[string]any) *Table {
 	}
 	var value struct {
 		Mode                string            `json:"mode"`
+		MinReferenceSeconds int               `json:"min_reference_seconds"`
 		ReferenceImage      *float64          `json:"reference_image"`
 		FreeReferenceImages int               `json:"free_reference_images"`
 		ReferenceInvoice    *ReferenceInvoice `json:"reference_invoice"`
 		Rates               map[string]struct {
 			Output         float64 `json:"output"`
 			ReferenceVideo float64 `json:"reference_video"`
+			HDR            float64 `json:"hdr"`
 		} `json:"rates"`
 	}
-	if json.Unmarshal(raw, &value) != nil || len(value.Rates) == 0 {
+	if json.Unmarshal(raw, &value) != nil || len(value.Rates) == 0 || value.MinReferenceSeconds < 0 || value.MinReferenceSeconds > 30 {
 		return nil
 	}
-	table := Table{Kind: "video", ReferenceImage: value.ReferenceImage, FreeReferenceImages: value.FreeReferenceImages, ReferenceInvoice: value.ReferenceInvoice}
+	table := Table{Kind: "video", ReferenceImage: value.ReferenceImage, FreeReferenceImages: value.FreeReferenceImages, ReferenceInvoice: value.ReferenceInvoice, MinReferenceSeconds: value.MinReferenceSeconds}
 	switch value.Mode {
-	case "seconds":
+	case "seconds", "combined_seconds":
 		table.Mode = "per_request"
-		table.PerSecond = map[string]float64{}
-		for resolution, rate := range value.Rates {
-			if !finite(rate.ReferenceVideo) || rate.ReferenceVideo < 0 {
-				return nil
-			}
-			table.PerSecond[resolution] = rate.Output
-		}
-	case "kling_v4_seconds":
-		table.Mode = "per_request"
+		table.VideoMode = value.Mode
 		table.PerSecond = map[string]float64{}
 		table.VideoInputPerSecond = map[string]float64{}
 		for resolution, rate := range value.Rates {
-			if !finite(rate.ReferenceVideo) || rate.ReferenceVideo < 0 {
+			if !finite(rate.Output) || rate.Output <= 0 || !finite(rate.ReferenceVideo) || rate.ReferenceVideo < 0 || !finite(rate.HDR) || rate.HDR < 0 {
+				return nil
+			}
+			if value.Mode == "combined_seconds" && rate.HDR != 0 {
 				return nil
 			}
 			table.PerSecond[resolution] = rate.Output
-			if rate.ReferenceVideo > 0 {
+			if value.Mode != "combined_seconds" || rate.ReferenceVideo > 0 {
 				table.VideoInputPerSecond[resolution] = rate.ReferenceVideo
+			}
+			if rate.HDR > 0 {
+				if table.HDRPerSecond == nil {
+					table.HDRPerSecond = map[string]float64{}
+				}
+				table.HDRPerSecond[resolution] = rate.HDR
+			}
+		}
+	case "kling_v4_seconds":
+		table.Mode = "per_request"
+		table.VideoMode = "kling_v4_seconds"
+		table.PerSecond = map[string]float64{}
+		table.VideoInputPerSecond = map[string]float64{}
+		for resolution, rate := range value.Rates {
+			if !finite(rate.ReferenceVideo) || rate.ReferenceVideo < 0 || !finite(rate.HDR) || rate.HDR < 0 {
+				return nil
+			}
+			table.PerSecond[resolution] = rate.Output
+			table.VideoInputPerSecond[resolution] = rate.ReferenceVideo
+			if rate.HDR > 0 {
+				if table.HDRPerSecond == nil {
+					table.HDRPerSecond = map[string]float64{}
+				}
+				table.HDRPerSecond[resolution] = rate.HDR
 			}
 		}
 	case "tokens":
 		table.Mode = "video_tokens"
+		table.VideoMode = "tokens"
 		for resolution, rate := range value.Rates {
 			table.VideoTokens = append(table.VideoTokens, VideoTokenRate{Resolution: resolution, Output: rate.Output, Input: rate.ReferenceVideo})
 		}
@@ -222,6 +252,43 @@ func FromVideoQuote(quote map[string]any) *Table {
 		return nil
 	}
 	return normalized
+}
+
+// MergeVideoQuote fills fields missing from an inline pricing row using the
+// model's video_pricing quote (for example combined_seconds same-rate input).
+func MergeVideoQuote(base, quote *Table) *Table {
+	if base == nil {
+		return quote
+	}
+	if quote == nil {
+		return base
+	}
+	merged := *base
+	if merged.VideoMode == "" && quote.VideoMode != "" {
+		merged.VideoMode = quote.VideoMode
+		if merged.MinReferenceSeconds == 0 {
+			merged.MinReferenceSeconds = quote.MinReferenceSeconds
+		}
+	}
+	if len(merged.VideoInputPerSecond) == 0 && len(quote.VideoInputPerSecond) > 0 {
+		merged.VideoInputPerSecond = quote.VideoInputPerSecond
+	}
+	if len(merged.HDRPerSecond) == 0 && len(quote.HDRPerSecond) > 0 {
+		merged.HDRPerSecond = quote.HDRPerSecond
+	}
+	if len(merged.VideoSeconds) == 0 && len(quote.VideoSeconds) > 0 {
+		merged.VideoSeconds = quote.VideoSeconds
+	}
+	if len(merged.VideoTokens) == 0 && len(quote.VideoTokens) > 0 {
+		merged.VideoTokens = quote.VideoTokens
+	}
+	if merged.ReferenceImage == nil && quote.ReferenceImage != nil {
+		merged.ReferenceImage = quote.ReferenceImage
+	}
+	if merged.FreeReferenceImages == 0 && quote.FreeReferenceImages > 0 {
+		merged.FreeReferenceImages = quote.FreeReferenceImages
+	}
+	return &merged
 }
 
 func resolutionPrices(values map[string]float64) (map[string]float64, bool) {

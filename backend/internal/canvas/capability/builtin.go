@@ -55,7 +55,7 @@ func newBuiltinRegistry() *Registry {
 			CanSource: true, CanTarget: true, CanReference: true, AcceptedInputKinds: []string{"text", "image", "video", "audio", "upscale-result", "director"},
 		}),
 		{
-			Type: "upscale", Version: "1", Label: "AI超分", DefaultWidth: 420, DefaultHeight: 240,
+			Type: "upscale", Version: "1", Label: "AI超分", DefaultWidth: 420, DefaultHeight: 128,
 			Purpose:   "批量处理左侧图片与视频，在右侧独立媒体节点交付结果。",
 			InputKind: "upscale-result", Connection: ConnectionPolicy{CanSource: true, CanTarget: true, AcceptedInputKinds: []string{"image", "video"}},
 			CanUpdate: true, SummaryFields: []string{"upscale", "upscaleBatch"}, DetailFields: []string{"upscale", "upscaleBatch"},
@@ -115,6 +115,47 @@ func newBuiltinRegistry() *Registry {
 			CreateMetadata: func(string) map[string]any {
 				return map[string]any{"status": "idle", "workflowKind": "script", "storyboard": map[string]any{"rows": []any{}, "visibleColumns": []any{"shotNumber", "durationSeconds", "videoMotionPrompt", "dialogue", "assets"}, "referenceNodeIds": []any{}}}
 			},
+		},
+		{
+			Type: "drawing", Version: "1", Label: "画板", DefaultWidth: 640, DefaultHeight: 420,
+			Purpose:       "手绘草图与构图标注画板，保存预览图后可直接连线作为生图/视频的构图参考。",
+			InputKind:     "image",
+			Connection:    ConnectionPolicy{CanSource: true, CanReference: true},
+			CanUpdate:     true,
+			SummaryFields: []string{"drawingId", "drawingEngine", "drawingShapeCount"},
+			DetailFields:  []string{"drawingId", "drawingEngine", "drawingShapeCount"},
+			PatchFields: map[string]PatchField{
+				"title": {Path: "title", Kind: patchKindString, Label: "画板名称", Order: 10, Description: "画板节点标题", MaxRunes: maxAgentNodeTitleRunes},
+			},
+			CreateMetadata: func(string) map[string]any {
+				return map[string]any{"status": "idle", "drawingEngine": "sketch"}
+			},
+		},
+		{
+			Type: "colorgrade", Version: "1", Label: "调色", DefaultWidth: 520, DefaultHeight: 360,
+			Purpose:       "对图片或视频节点实时调色；烘焙保存静态图后可作为下游生图/视频参考。",
+			InputKind:     "image",
+			Connection:    ConnectionPolicy{CanSource: true, CanTarget: true, AcceptedInputKinds: []string{"image", "video"}},
+			CanUpdate:     true,
+			SummaryFields: []string{"colorGrade"},
+			DetailFields:  []string{"colorGrade"},
+			PatchFields: map[string]PatchField{
+				"title": {Path: "title", Kind: patchKindString, Label: "调色节点名称", Order: 10, Description: "调色节点标题", MaxRunes: maxAgentNodeTitleRunes},
+			},
+			CreateMetadata: func(string) map[string]any { return map[string]any{"status": "idle"} },
+		},
+		{
+			Type: "media-conversion", Version: "1", Label: "媒体转换", DefaultWidth: 460, DefaultHeight: 340,
+			Purpose:       "执行线稿提取、深度图、局部转换等媒体处理，完成后可连线供下游生成参考。",
+			InputKind:     "image",
+			Connection:    ConnectionPolicy{CanSource: true, CanTarget: true, AcceptedInputKinds: []string{"image", "video"}, MaxInputCount: 1},
+			CanUpdate:     true,
+			SummaryFields: []string{"mediaConversion"},
+			DetailFields:  []string{"mediaConversion"},
+			PatchFields: map[string]PatchField{
+				"title": {Path: "title", Kind: patchKindString, Label: "媒体转换名称", Order: 10, Description: "媒体转换节点标题", MaxRunes: maxAgentNodeTitleRunes},
+			},
+			CreateMetadata: func(string) map[string]any { return map[string]any{"status": "idle"} },
 		},
 		{
 			Type: "director", Version: "2", Label: "3D 导演片场", DefaultWidth: 340, DefaultHeight: 280,
@@ -181,8 +222,12 @@ func generatedDraftFields(kind string) map[string]PatchField {
 	case "image":
 		names = append(names, "size", "quality", "transparentBackground", "seedreamMode", "seedreamOptimize", "seedreamOutputFormat", "seedreamWatermark")
 		fields["count"] = PatchField{Path: "metadata.count", Kind: patchKindNumber, Label: "生成数量", Order: 30}
+		fields["maskRegion"] = PatchField{
+			Path: "metadata.maskRegion", Kind: patchKindObject, Label: "局部重绘区域", Order: 78,
+			Description: "图片局部重绘归一化选区 {x,y,width,height,featherPx?}（0..1，null 清除）", Clearable: true,
+		}
 	case "video":
-		names = append(names, "size", "seconds", "vquality", "generateAudio", "watermark", "returnLastFrame", "videoWebSearch", "videoScenePreset", "videoEditOperation", "videoStartFrameNodeId", "videoEndFrameNodeId", "videoMiddleFrameNodeId")
+		names = append(names, "size", "seconds", "vquality", "generateAudio", "watermark", "returnLastFrame", "videoWebSearch", "videoScenePreset", "videoDynamicRange", "videoEditOperation", "videoStartFrameNodeId", "videoEndFrameNodeId", "videoMiddleFrameNodeId")
 		fields["promptExpansionMode"] = PatchField{
 			Path: "metadata.videoH3Options.prompt_expansion_mode", Kind: patchKindString, Label: "提示词增强", Order: 70,
 			Description: "视频提示词增强模式", MaxRunes: 32, Clearable: true,

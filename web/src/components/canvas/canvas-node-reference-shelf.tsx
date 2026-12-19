@@ -1,18 +1,27 @@
 import { Popover, Tooltip as AntTooltip } from "antd";
 import { Fragment, useState, type ComponentProps } from "react";
-import { ArrowLeftRight, AtSign, FileText, ImageIcon, Link2, Music2, Pencil, SlidersHorizontal, UserRound, Video, X } from "lucide-react";
+import { ArrowLeftRight, AtSign, FileText, ImageIcon, Link2, MapPin, Music2, Package, Pencil, SlidersHorizontal, UserRound, Video, X } from "lucide-react";
 
 import { CachedResourceImage } from "@/components/cached-resource-image";
 import { Tooltip } from "@/components/ui/base/tooltip";
 import { canvasThemes } from "@/lib/canvas-theme";
 import { CanvasNodeType, type CanvasNodeMetadata } from "@/types/canvas";
 import { canonicalizeCanvasSlotLabel, canvasResourceDisplayName, type CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
+import { acceptsReferenceReplacementDrop, matchingReferenceReplacementFiles } from "@/lib/canvas/canvas-reference-replace";
 import { imageSupportsTransparency } from "@/lib/media-transparency";
 import { buildVideoFrameChangePatch, type VideoReferenceModeState } from "@/lib/canvas/video-reference-mode";
 import { isProtectedResourceFileUrl } from "@/services/api/resources";
 
 type CanvasTheme = (typeof canvasThemes)[keyof typeof canvasThemes];
 type ReferenceReorderActions = Pick<ComponentProps<"button">, "draggable" | "onDragStart" | "onDragEnd" | "onKeyDown">;
+
+export const OMNI_REFERENCE_MODE_METADATA_PATCH: Partial<CanvasNodeMetadata> = {
+    videoEditOperation: "reference_to_video",
+    videoStartFrameNodeId: undefined,
+    videoEndFrameNodeId: undefined,
+    videoMiddleFrameNodeId: undefined,
+    videoMiddleFrameTime: undefined,
+};
 
 export function VideoReferenceModeSwitch({
     state,
@@ -31,11 +40,7 @@ export function VideoReferenceModeSwitch({
         onSelectMode?.(nextMode);
         if (!onChange) return;
         if (nextMode === "all") {
-            onChange({
-                videoEditOperation: "reference_to_video",
-                videoStartFrameNodeId: undefined,
-                videoEndFrameNodeId: undefined,
-            });
+            onChange(OMNI_REFERENCE_MODE_METADATA_PATCH);
             return;
         }
         onChange({
@@ -570,7 +575,9 @@ export function ConnectedReferenceShelf({
                                             return;
                                         }
                                         const hasImageNode = event.dataTransfer.types.includes("application/x-canvas-image-node-id");
-                                        const hasFiles = event.dataTransfer.types.includes("Files");
+                                        const hasFiles = Boolean(onReplaceReferenceFiles)
+                                            && event.dataTransfer.types.includes("Files")
+                                            && acceptsReferenceReplacementDrop(reference.kind, event.dataTransfer);
                                         if (hasImageNode || hasFiles) {
                                             event.preventDefault();
                                             event.stopPropagation();
@@ -605,7 +612,7 @@ export function ConnectedReferenceShelf({
                                             onReplaceReference(reference, sourceNodeId);
                                             return;
                                         }
-                                        const files = Array.from(event.dataTransfer.files).filter((f) => f.type.startsWith("image/"));
+                                        const files = matchingReferenceReplacementFiles(reference.kind, Array.from(event.dataTransfer.files));
                                         if (files.length && onReplaceReferenceFiles) {
                                             event.preventDefault();
                                             event.stopPropagation();
@@ -670,7 +677,10 @@ function ReferenceTileInsert({ reference, theme, order, previewEnabled, reorderA
     const [open, setOpen] = useState(false);
     const displayName = canvasResourceDisplayName(reference);
     const slot = canonicalizeCanvasSlotLabel(reference.label);
-    const number = slot?.match(/\d+$/u)?.[0] ?? order;
+    const numPart = slot?.match(/\d+$/u)?.[0] ?? String(order);
+    const badgeText = reference.kind === "character"
+        ? `${reference.category === "environment" ? "景" : reference.category === "prop" ? "具" : "角"}${numPart}`
+        : numPart;
     const previewStorageKey = reference.kind === "video" ? reference.previewStorageKey : reference.drawingId ? undefined : reference.storageKey;
     const hasPreview = (reference.kind === "image" || reference.kind === "video" || reference.kind === "character") &&
         Boolean(reference.previewUrl || previewStorageKey);
@@ -706,7 +716,7 @@ function ReferenceTileInsert({ reference, theme, order, previewEnabled, reorderA
             <ReferenceThumbnail reference={reference} />
             <span className="canvas-node-reference-order" aria-hidden
                 data-reference-slot-label={displayName !== slot ? slot ?? undefined : undefined}
-            >{number}</span>
+            >{badgeText}</span>
         </button>
     );
     if (!hasPreview) return button;
@@ -748,7 +758,8 @@ function ReferenceThumbnail({ reference }: { reference: CanvasResourceReference 
     if (reference.kind === "video" && previewUrl) return <img src={previewUrl} alt="" className="size-full bg-black object-cover" loading="lazy" decoding="async" onError={() => setFailedUrl(previewUrl)} />;
     if (reference.kind === "character" && previewUrl) return <img src={previewUrl} alt="" className="size-full bg-black/5 object-contain" onError={() => setFailedUrl(previewUrl)} />;
 
-    const Icon = reference.sourceType === CanvasNodeType.Drawing ? Pencil : reference.kind === "character" ? UserRound : reference.kind === "audio" ? Music2 : reference.kind === "video" ? Video : reference.kind === "image" ? ImageIcon : FileText;
+    const entityIcon = reference.category === "environment" ? MapPin : reference.category === "prop" ? Package : UserRound;
+    const Icon = reference.sourceType === CanvasNodeType.Drawing ? Pencil : reference.kind === "character" ? entityIcon : reference.kind === "audio" ? Music2 : reference.kind === "video" ? Video : reference.kind === "image" ? ImageIcon : FileText;
     return (
         <span className="grid size-full place-items-center bg-black/10 text-current dark:bg-white/10">
             <Icon className="size-3.5 opacity-75" />

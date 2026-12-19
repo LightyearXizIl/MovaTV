@@ -17,6 +17,7 @@ import (
 	"strings"
 	"testing"
 
+	"infinite-canvas/backend/internal/canvas"
 	"infinite-canvas/backend/internal/editing"
 	"infinite-canvas/backend/internal/model"
 )
@@ -116,6 +117,41 @@ func TestMediaResourceLocatorsUseStrictOwnedReferences(t *testing.T) {
 		if len(ids) != 0 {
 			t.Fatalf("accepted unsafe locator %q", value)
 		}
+	}
+}
+
+func TestResolveMediaResourceRegeneratedImageHistory(t *testing.T) {
+	regenDoc := json.RawMessage(`{"nodes":[{"id":"node","type":"image","metadata":{
+		"storageKey":"resource:resource",
+		"content":"resource:resource",
+		"imageHistory":[{"storageKey":"resource:old-res"},{"storageKey":"resource:resource"}]
+	}}]}`)
+	d := &mediaDomain{owner: "owner", document: regenDoc}
+	ctx := &Context{Context: context.Background(), UserID: "owner", Domain: d}
+
+	id, err := resolveMediaResource(ctx, mediaArgs{CanvasID: "canvas", NodeID: "node"})
+	if err != nil || id != "resource" {
+		t.Fatalf("expected active regenerated resource, got id=%q err=%v", id, err)
+	}
+	if histID, err := resolveMediaResource(ctx, mediaArgs{CanvasID: "canvas", NodeID: "node", ResourceID: "old-res"}); err != nil || histID != "old-res" {
+		t.Fatalf("expected explicit historical resourceId to still resolve, got id=%q err=%v", histID, err)
+	}
+	if _, err := resolveMediaResource(ctx, mediaArgs{CanvasID: "canvas", NodeID: "node", ResourceID: "foreign-res"}); err == nil {
+		t.Fatal("accepted unreferenced resourceId on regenerated node")
+	}
+
+	ambiguousDoc := json.RawMessage(`{"nodes":[{"id":"node","type":"image","metadata":{"imageHistory":[{"storageKey":"resource:old-res"},{"storageKey":"resource:resource"}]}}]}`)
+	ambiguousCtx := &Context{Context: context.Background(), UserID: "owner", Domain: &mediaDomain{owner: "owner", document: ambiguousDoc}}
+	if _, err := resolveMediaResource(ambiguousCtx, mediaArgs{CanvasID: "canvas", NodeID: "node"}); err == nil {
+		t.Fatal("resolved ambiguous multi-resource node without primary locator")
+	} else if e := AsError(err); e == nil || e.Reason != "media_resource_required" {
+		t.Fatalf("unexpected error reason: %v", err)
+	}
+
+	conflictingDoc := json.RawMessage(`{"nodes":[{"id":"node","type":"image","metadata":{"resourceId":"resource","storageKey":"resource:old-res","imageHistory":[{"storageKey":"resource:old-res"},{"storageKey":"resource:resource"}]}}]}`)
+	conflictingCtx := &Context{Context: context.Background(), UserID: "owner", Domain: &mediaDomain{owner: "owner", document: conflictingDoc}}
+	if _, err := resolveMediaResource(conflictingCtx, mediaArgs{CanvasID: "canvas", NodeID: "node"}); err == nil {
+		t.Fatal("resolved conflicting top-level primary locators")
 	}
 }
 
@@ -908,4 +944,194 @@ func TestMediaCheckDetectsFreezeAndIntegratedLoudness(t *testing.T) {
 	if len(bundled.FreezeIntervals) == 0 || bundled.LoudnessLUFS == nil || bundled.TruePeakDBFS == nil {
 		t.Fatalf("expected media.overview(evidence.checks=true) to preserve freezeIntervals & loudness, got freezes=%+v lufs=%v peak=%v", bundled.FreezeIntervals, bundled.LoudnessLUFS, bundled.TruePeakDBFS)
 	}
+}
+
+func TestResolveMediaResourceSupportsAllNodeTypesAndVideoAuxiliaryFields(t *testing.T) {
+	doc := json.RawMessage(`{"nodes":[
+		{"id":"vid-full","type":"video","metadata":{
+			"storageKey":"resource:res-vid",
+			"content":"/api/resources/res-vid/file",
+			"videoPreview":{"storageKey":"resource:res-poster","content":"/api/resources/res-poster/file"},
+			"lastFrameStorageKey":"resource:res-last",
+			"videoTrimSource":{"storageKey":"resource:res-trim-orig","content":"/api/resources/res-trim-orig/file"}
+		}},
+		{"id":"char-cover-only","type":"text","metadata":{
+			"workflowKind":"character","characterAssetId":"ent-1",
+			"characterCoverUrl":"/api/resources/res-cover/file"
+		}},
+		{"id":"conv-done","type":"media-conversion","metadata":{
+			"mediaConversion":{"operation":"lineart","status":"completed","outputKind":"image","resultStorageKey":"resource:res-conv"}
+		}},
+		{"id":"draw-preview","type":"drawing","metadata":{
+			"drawingId":"d-1","drawingPreviewStorageKey":"resource:res-draw","drawingPreviewUrl":"/api/resources/res-draw/file"
+		}}
+	]}`)
+	d := &mediaDomain{
+		owner:        "owner",
+		document:     doc,
+		assetPayload: `{"id":"asset","kind":"entity","data":{"representations":[{"resourceId":"res-rep1","storageKey":"resource:res-rep1"}],"voice":{"sampleResourceId":"res-voice","sampleStorageKey":"resource:res-voice"}}}`,
+	}
+	ctx := &Context{Context: context.Background(), UserID: "owner", Domain: d}
+
+	// Video with videoPreview + lastFrame + videoTrimSource resolves cleanly to primary video resource;
+	// explicit resourceId can still inspect the auxiliary poster / last frame / trim source.
+	if id, err := resolveMediaResource(ctx, mediaArgs{CanvasID: "canvas", NodeID: "vid-full"}); err != nil || id != "res-vid" {
+		t.Fatalf("vid-full primary = %q err=%v, want res-vid", id, err)
+	}
+	for _, auxID := range []string{"res-poster", "res-last", "res-trim-orig"} {
+		if id, err := resolveMediaResource(ctx, mediaArgs{CanvasID: "canvas", NodeID: "vid-full", ResourceID: auxID}); err != nil || id != auxID {
+			t.Fatalf("vid-full explicit %s = %q err=%v", auxID, id, err)
+		}
+	}
+	// Character card with only characterCoverUrl, completed media-conversion, and drawing preview all resolve cleanly.
+	for nodeID, wantID := range map[string]string{
+		"char-cover-only": "res-cover",
+		"conv-done":       "res-conv",
+		"draw-preview":    "res-draw",
+	} {
+		if id, err := resolveMediaResource(ctx, mediaArgs{CanvasID: "canvas", NodeID: nodeID}); err != nil || id != wantID {
+			t.Fatalf("%s resolved = %q err=%v, want %q", nodeID, id, err, wantID)
+		}
+	}
+	// Entity asset with visual rep + voice sample supports explicit resourceId for both image and voice sample.
+	for _, rid := range []string{"res-rep1", "res-voice"} {
+		if id, err := resolveMediaResource(ctx, mediaArgs{CanvasID: "canvas", AssetID: "asset", ResourceID: rid}); err != nil || id != rid {
+			t.Fatalf("entity asset explicit %s = %q err=%v", rid, id, err)
+		}
+	}
+}
+
+type drawingMediaDomain struct {
+	*mediaDomain
+	drawings map[string]canvas.CanvasDrawingDocument
+}
+
+func (d *drawingMediaDomain) UserCanvasDrawing(_, _, drawingID string) (canvas.CanvasDrawingDocument, error) {
+	if doc, ok := d.drawings[drawingID]; ok {
+		return doc, nil
+	}
+	return canvas.CanvasDrawingDocument{}, NotFound("drawing_not_found", "drawing not found")
+}
+
+func (d *drawingMediaDomain) UserCanvasDrawings(_, _ string) ([]canvas.CanvasDrawingDocument, error) {
+	out := make([]canvas.CanvasDrawingDocument, 0, len(d.drawings))
+	for _, doc := range d.drawings {
+		out = append(out, doc)
+	}
+	return out, nil
+}
+
+func TestResolveMediaResourceSupportsCanonicalDrawingAndUnifiedAssetFields(t *testing.T) {
+	doc := json.RawMessage(`{"nodes":[
+		{"id":"draw-real","type":"drawing","metadata":{"drawingId":"d-real","drawingEngine":"excalidraw","drawingShapeCount":4}},
+		{"id":"preview-only","type":"image","metadata":{"previewContent":"/api/resources/res-prev/file"}},
+		{"id":"masked-img","type":"image","metadata":{"storageKey":"resource:res-main","maskEdit":{"maskStorageKey":"resource:res-mask"}}},
+		{"id":"dir-stage","type":"director","metadata":{"directorStage":{"stage":{"depthMapResourceId":"res-depth"},"props":[{"glbResourceId":"res-glb"}]}}}
+	]}`)
+	d := &drawingMediaDomain{
+		mediaDomain: &mediaDomain{owner: "owner", document: doc},
+		drawings: map[string]canvas.CanvasDrawingDocument{
+			"d-real": {
+				DrawingID:         "d-real",
+				PreviewResourceID: "res-draw-preview",
+				Render:            &canvas.CanvasDrawingRender{ResourceID: "res-draw-render"},
+			},
+		},
+	}
+	ctx := &Context{Context: context.Background(), UserID: "owner", Domain: d}
+
+	// Real UI drawing node (drawingId only, no inline preview field) prefers canonical Render -> Preview, and explicit Preview works too.
+	if id, err := resolveMediaResource(ctx, mediaArgs{CanvasID: "canvas", NodeID: "draw-real"}); err != nil || id != "res-draw-render" {
+		t.Fatalf("draw-real primary = %q err=%v, want res-draw-render", id, err)
+	}
+	if id, err := resolveMediaResource(ctx, mediaArgs{CanvasID: "canvas", NodeID: "draw-real", ResourceID: "res-draw-preview"}); err != nil || id != "res-draw-preview" {
+		t.Fatalf("draw-real explicit preview = %q err=%v, want res-draw-preview", id, err)
+	}
+	// previewContent-only node resolves cleanly; maskEdit node resolves primary and allows explicit mask inspection.
+	if id, err := resolveMediaResource(ctx, mediaArgs{CanvasID: "canvas", NodeID: "preview-only"}); err != nil || id != "res-prev" {
+		t.Fatalf("preview-only = %q err=%v, want res-prev", id, err)
+	}
+	if id, err := resolveMediaResource(ctx, mediaArgs{CanvasID: "canvas", NodeID: "masked-img"}); err != nil || id != "res-main" {
+		t.Fatalf("masked-img primary = %q err=%v, want res-main", id, err)
+	}
+	if id, err := resolveMediaResource(ctx, mediaArgs{CanvasID: "canvas", NodeID: "masked-img", ResourceID: "res-mask"}); err != nil || id != "res-mask" {
+		t.Fatalf("masked-img explicit mask = %q err=%v, want res-mask", id, err)
+	}
+	// Director stage depthMapResourceId & glbResourceId are inspectable by explicit resourceId.
+	for _, rid := range []string{"res-depth", "res-glb"} {
+		if id, err := resolveMediaResource(ctx, mediaArgs{CanvasID: "canvas", NodeID: "dir-stage", ResourceID: rid}); err != nil || id != rid {
+			t.Fatalf("dir-stage %s = %q err=%v", rid, id, err)
+		}
+	}
+	// URL-only library assets (dataUrl / url / coverUrl) resolve via unified assets field table.
+	for name, payload := range map[string]string{
+		"image-dataUrl": `{"kind":"image","data":{"dataUrl":"/api/resources/res-dataurl/file"}}`,
+		"video-url":     `{"kind":"video","data":{"url":"/api/resources/res-videourl/file"}}`,
+		"entity-cover":  `{"kind":"entity","coverUrl":"/api/resources/res-coverurl/file"}`,
+	} {
+		ad := &mediaDomain{owner: "owner", document: doc, assetPayload: payload}
+		actx := &Context{Context: context.Background(), UserID: "owner", Domain: ad}
+		if id, err := resolveMediaResource(actx, mediaArgs{CanvasID: "canvas", AssetID: "asset"}); err != nil || id == "" {
+			t.Fatalf("%s asset resolve failed: id=%q err=%v", name, id, err)
+		}
+	}
+
+	// Regression: director.export.pack nodes permanently carry directorDraftFirstFrameResourceId / directorClayVideoResourceId.
+	// Once generated (storageKey bound), nodeId must resolve to the generated primary output while explicit draft resourceId remains inspectable.
+	directorDoc := json.RawMessage(`{"nodes":[
+		{"id":"dir-hero","type":"image","metadata":{"storageKey":"resource:res-hero-final","directorDraftFirstFrameResourceId":"res-draft-frame","directorDraftFirstFrameUrl":"/api/resources/res-draft-frame/file"}},
+		{"id":"dir-vid","type":"video","metadata":{"storageKey":"resource:res-vid-final","directorClayVideoResourceId":"res-clay-vid","directorClayVideoUrl":"/api/resources/res-clay-vid/file"}}
+	]}`)
+	dirCtx := &Context{Context: context.Background(), UserID: "owner", Domain: &mediaDomain{owner: "owner", document: directorDoc}}
+	if id, err := resolveMediaResource(dirCtx, mediaArgs{CanvasID: "canvas", NodeID: "dir-hero"}); err != nil || id != "res-hero-final" {
+		t.Fatalf("dir-hero primary = %q err=%v, want res-hero-final", id, err)
+	}
+	if id, err := resolveMediaResource(dirCtx, mediaArgs{CanvasID: "canvas", NodeID: "dir-hero", ResourceID: "res-draft-frame"}); err != nil || id != "res-draft-frame" {
+		t.Fatalf("dir-hero explicit draft = %q err=%v, want res-draft-frame", id, err)
+	}
+	if id, err := resolveMediaResource(dirCtx, mediaArgs{CanvasID: "canvas", NodeID: "dir-vid"}); err != nil || id != "res-vid-final" {
+		t.Fatalf("dir-vid primary = %q err=%v, want res-vid-final", id, err)
+	}
+	if id, err := resolveMediaResource(dirCtx, mediaArgs{CanvasID: "canvas", NodeID: "dir-vid", ResourceID: "res-clay-vid"}); err != nil || id != "res-clay-vid" {
+		t.Fatalf("dir-vid explicit clay = %q err=%v, want res-clay-vid", id, err)
+	}
+
+	// Entity card nodeId + secondary representation resourceId works when caller is authorized,
+	// stays denied when scope rejects asset.get (e.g. revoked ProjectAssetLink), and explains
+	// external URL / blank drawing / multi-resource errors clearly.
+	entityDoc := json.RawMessage(`{"nodes":[
+		{"id":"char-node","type":"text","metadata":{"workflowKind":"character","characterAssetId":"asset","characterCoverUrl":"/api/resources/res-char-primary/file"}},
+		{"id":"ext-node","type":"image","metadata":{"content":"https://example.com/external.png"}},
+		{"id":"blank-draw","type":"drawing","metadata":{"drawingId":"missing-draw"}}
+	]}`)
+	entityPayload := `{"id":"asset","kind":"entity","category":"character","data":{"representations":[{"role":"primary","resourceId":"res-char-primary"},{"role":"turnaround_sheet","resourceId":"res-char-sheet"}]}}`
+	entDom := &mediaDomain{owner: "owner", document: entityDoc, assetPayload: entityPayload}
+	entCtx := &Context{Context: context.Background(), UserID: "owner", Domain: entDom}
+	if id, err := resolveMediaResource(entCtx, mediaArgs{CanvasID: "canvas", NodeID: "char-node"}); err != nil || id != "res-char-primary" {
+		t.Fatalf("char-node primary = %q err=%v", id, err)
+	}
+	if id, err := resolveMediaResource(entCtx, mediaArgs{CanvasID: "canvas", NodeID: "char-node", ResourceID: "res-char-sheet"}); err != nil || id != "res-char-sheet" {
+		t.Fatalf("char-node secondary rep = %q err=%v, want res-char-sheet", id, err)
+	}
+	deniedScope := denyAllAssetScope{}
+	deniedCtx := &Context{Context: context.Background(), UserID: "owner", Caller: Caller{Scope: deniedScope}, Domain: entDom}
+	if _, err := resolveMediaResource(deniedCtx, mediaArgs{CanvasID: "canvas", NodeID: "char-node", ResourceID: "res-char-sheet"}); err == nil {
+		t.Fatal("denied asset scope must not inspect secondary entity rep via nodeId+resourceId")
+	}
+	if _, err := resolveMediaResource(entCtx, mediaArgs{CanvasID: "canvas", AssetID: "asset"}); err == nil || !strings.Contains(err.Error(), "res-char-primary") || !strings.Contains(err.Error(), "res-char-sheet") {
+		t.Fatalf("multi-rep asset error should list available resourceIds, got: %v", err)
+	}
+	if _, err := resolveMediaResource(entCtx, mediaArgs{CanvasID: "canvas", NodeID: "ext-node"}); err == nil || !strings.Contains(err.Error(), "外部链接") {
+		t.Fatalf("external URL node error should mention external link, got: %v", err)
+	}
+	if _, err := resolveMediaResource(entCtx, mediaArgs{CanvasID: "canvas", NodeID: "blank-draw"}); err == nil || !strings.Contains(err.Error(), "画板") {
+		t.Fatalf("blank drawing error should mention drawing preview, got: %v", err)
+	}
+}
+
+type denyAllAssetScope struct{}
+
+func (denyAllAssetScope) Visible(*Op) bool { return true }
+func (denyAllAssetScope) Allows(*Op, json.RawMessage) error {
+	return PermissionDenied("scope_denied", "denied")
 }

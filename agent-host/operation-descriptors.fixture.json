@@ -677,6 +677,103 @@
     "replay": "safe"
   },
   {
+    "id": "canvas.edges.create",
+    "category": "canvas",
+    "summary": "批量连接多个画布节点（单次推进画布版本，已存在的连线幂等跳过）",
+    "readOnly": false,
+    "scope": "canvas",
+    "params": {
+      "additionalProperties": false,
+      "properties": {
+        "canvasId": {
+          "type": "string"
+        },
+        "edges": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "fromNodeId": {
+                "type": "string"
+              },
+              "toNodeId": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "fromNodeId",
+              "toNodeId"
+            ],
+            "type": "object"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "expectedRevision": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "operationId": {
+          "description": "调用方生成的稳定幂等键；重试同一操作必须复用同一个值，服务端据此回读原结果",
+          "type": "string"
+        }
+      },
+      "required": [
+        "canvasId",
+        "expectedRevision",
+        "edges",
+        "operationId"
+      ],
+      "type": "object"
+    },
+    "assistantModes": [
+      "full-access",
+      "canvas"
+    ],
+    "replay": "safe"
+  },
+  {
+    "id": "canvas.edges.delete",
+    "category": "canvas",
+    "summary": "批量移除多条指定连线（全部校验通过后单次推进画布版本）",
+    "readOnly": false,
+    "scope": "canvas",
+    "params": {
+      "additionalProperties": false,
+      "properties": {
+        "canvasId": {
+          "type": "string"
+        },
+        "edgeIds": {
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "expectedRevision": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "operationId": {
+          "description": "调用方生成的稳定幂等键；重试同一操作必须复用同一个值，服务端据此回读原结果",
+          "type": "string"
+        }
+      },
+      "required": [
+        "canvasId",
+        "expectedRevision",
+        "edgeIds",
+        "operationId"
+      ],
+      "type": "object"
+    },
+    "assistantModes": [
+      "full-access",
+      "canvas"
+    ],
+    "replay": "safe"
+  },
+  {
     "id": "canvas.external.write.list",
     "category": "canvas",
     "summary": "列出外部客户端对画布做过的改动（最近 50 条，含已撤销）；只读，不修改画布",
@@ -1117,7 +1214,7 @@
   {
     "id": "canvas.node.bind_asset",
     "category": "canvas",
-    "summary": "把素材库或本会话已验证的外部素材绑定到同类型节点",
+    "summary": "把素材库素材、本地已上传资源(resourceId)或已验证外部素材绑定到同类型节点",
     "readOnly": false,
     "scope": "canvas",
     "params": {
@@ -1270,6 +1367,47 @@
               ],
               "type": "string"
             },
+            "maskRegion": {
+              "additionalProperties": false,
+              "description": "图片像素级局部重绘选区（0..1，需连 1 张原图，null 清除）",
+              "properties": {
+                "featherPx": {
+                  "maximum": 64,
+                  "minimum": 0,
+                  "type": "number"
+                },
+                "height": {
+                  "maximum": 1,
+                  "minimum": 0.01,
+                  "type": "number"
+                },
+                "width": {
+                  "maximum": 1,
+                  "minimum": 0.01,
+                  "type": "number"
+                },
+                "x": {
+                  "maximum": 1,
+                  "minimum": 0,
+                  "type": "number"
+                },
+                "y": {
+                  "maximum": 1,
+                  "minimum": 0,
+                  "type": "number"
+                }
+              },
+              "required": [
+                "x",
+                "y",
+                "width",
+                "height"
+              ],
+              "type": [
+                "object",
+                "null"
+              ]
+            },
             "model": {
               "description": "从 model.catalog 选择的完整模型键 channelId::modelKey",
               "type": "string"
@@ -1357,6 +1495,14 @@
               "enum": [
                 "true",
                 "false"
+              ],
+              "type": "string"
+            },
+            "videoDynamicRange": {
+              "description": "视频动态范围（sdr 默认 / hdr；仅支持 HDR 的模型与分辨率可用，如 happywan-prime 4K、kling-4.0 1080p/4K）",
+              "enum": [
+                "sdr",
+                "hdr"
               ],
               "type": "string"
             },
@@ -1733,6 +1879,47 @@
                     ],
                     "type": "string"
                   },
+                  "maskRegion": {
+                    "additionalProperties": false,
+                    "description": "图片像素级局部重绘选区（0..1，需连 1 张原图，null 清除）",
+                    "properties": {
+                      "featherPx": {
+                        "maximum": 64,
+                        "minimum": 0,
+                        "type": "number"
+                      },
+                      "height": {
+                        "maximum": 1,
+                        "minimum": 0.01,
+                        "type": "number"
+                      },
+                      "width": {
+                        "maximum": 1,
+                        "minimum": 0.01,
+                        "type": "number"
+                      },
+                      "x": {
+                        "maximum": 1,
+                        "minimum": 0,
+                        "type": "number"
+                      },
+                      "y": {
+                        "maximum": 1,
+                        "minimum": 0,
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "x",
+                      "y",
+                      "width",
+                      "height"
+                    ],
+                    "type": [
+                      "object",
+                      "null"
+                    ]
+                  },
                   "model": {
                     "description": "从 model.catalog 选择的完整模型键 channelId::modelKey",
                     "type": "string"
@@ -1820,6 +2007,14 @@
                     "enum": [
                       "true",
                       "false"
+                    ],
+                    "type": "string"
+                  },
+                  "videoDynamicRange": {
+                    "description": "视频动态范围（sdr 默认 / hdr；仅支持 HDR 的模型与分辨率可用，如 happywan-prime 4K、kling-4.0 1080p/4K）",
+                    "enum": [
+                      "sdr",
+                      "hdr"
                     ],
                     "type": "string"
                   },
@@ -2047,6 +2242,74 @@
     "assistantModes": [
       "full-access",
       "read-only",
+      "canvas"
+    ],
+    "replay": "safe"
+  },
+  {
+    "id": "canvas.nodes.move",
+    "category": "canvas",
+    "summary": "批量移动多个画布节点位置（全部校验通过后单次推进画布版本）",
+    "readOnly": false,
+    "scope": "canvas",
+    "params": {
+      "additionalProperties": false,
+      "properties": {
+        "canvasId": {
+          "type": "string"
+        },
+        "expectedRevision": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "moves": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "nodeId": {
+                "type": "string"
+              },
+              "position": {
+                "additionalProperties": false,
+                "properties": {
+                  "x": {
+                    "type": "number"
+                  },
+                  "y": {
+                    "type": "number"
+                  }
+                },
+                "required": [
+                  "x",
+                  "y"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "nodeId",
+              "position"
+            ],
+            "type": "object"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "operationId": {
+          "description": "调用方生成的稳定幂等键；重试同一操作必须复用同一个值，服务端据此回读原结果",
+          "type": "string"
+        }
+      },
+      "required": [
+        "canvasId",
+        "expectedRevision",
+        "moves",
+        "operationId"
+      ],
+      "type": "object"
+    },
+    "assistantModes": [
+      "full-access",
       "canvas"
     ],
     "replay": "safe"
@@ -2513,6 +2776,61 @@
     "replay": "safe"
   },
   {
+    "id": "canvas.style.set",
+    "category": "canvas",
+    "summary": "设置、更新或清除当前画布的项目画风节点（对手动与助手的图片/视频生成统一生效）",
+    "readOnly": false,
+    "scope": "canvas",
+    "params": {
+      "properties": {
+        "canvasId": {
+          "description": "当前画布 ID",
+          "type": "string"
+        },
+        "clear": {
+          "description": "设为 true 时移除当前画布的画风节点",
+          "type": "boolean"
+        },
+        "description": {
+          "description": "可选一句话简介",
+          "type": "string"
+        },
+        "expectedRevision": {
+          "description": "当前画布版本号（防覆盖）",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "operationId": {
+          "description": "调用方生成的稳定幂等键；重试同一操作必须复用同一个值，服务端据此回读原结果",
+          "type": "string"
+        },
+        "presetId": {
+          "description": "可选预设标识，省略时自动生成",
+          "type": "string"
+        },
+        "prompt": {
+          "description": "核心画风描述（视觉媒介、色彩光影、材质质感，建议 60-200 字，不写负面词）；clear=true 时可省略",
+          "type": "string"
+        },
+        "title": {
+          "description": "画风名称（如：水墨叙事、都市真人短剧）；clear=true 时可省略",
+          "type": "string"
+        }
+      },
+      "required": [
+        "canvasId",
+        "expectedRevision",
+        "operationId"
+      ],
+      "type": "object"
+    },
+    "assistantModes": [
+      "full-access",
+      "canvas"
+    ],
+    "replay": "safe"
+  },
+  {
     "id": "canvas.task.bind",
     "category": "canvas",
     "summary": "把已交付任务产物绑定到节点",
@@ -2604,7 +2922,8 @@
                     "cinema-yellow",
                     "dark-box",
                     "warm-orange",
-                    "minimal-shadow"
+                    "minimal-shadow",
+                    "ice-blue"
                   ],
                   "type": "string"
                 },
@@ -2748,7 +3067,8 @@
                         "cinema-yellow",
                         "dark-box",
                         "warm-orange",
-                        "minimal-shadow"
+                        "minimal-shadow",
+                        "ice-blue"
                       ],
                       "type": "string"
                     },
@@ -2886,7 +3206,8 @@
                     "cinema-yellow",
                     "dark-box",
                     "warm-orange",
-                    "minimal-shadow"
+                    "minimal-shadow",
+                    "ice-blue"
                   ],
                   "type": "string"
                 },
@@ -2969,7 +3290,8 @@
                     "cinema-yellow",
                     "dark-box",
                     "warm-orange",
-                    "minimal-shadow"
+                    "minimal-shadow",
+                    "ice-blue"
                   ],
                   "type": "string"
                 },
@@ -3146,7 +3468,8 @@
                         "cinema-yellow",
                         "dark-box",
                         "warm-orange",
-                        "minimal-shadow"
+                        "minimal-shadow",
+                        "ice-blue"
                       ],
                       "type": "string"
                     },
@@ -4212,7 +4535,7 @@
   {
     "id": "director.prop.generate_3d",
     "category": "canvas",
-    "summary": "调用云端混元 3D（默认 hy-3d-3.6-flash ¥1.20–¥3.60/次，可选 hy-3d-3.6 ¥3.00–¥7.80/次）生成高精度 3D GLB 道具并挂载到导演片场",
+    "summary": "调用云端混元 3D（默认 hy-3d-3.6-flash ¥1.20–¥3.60/次，可选 hy-3d-3.6 ¥3.00–¥9.00/次）生成高精度 3D GLB 道具并挂载到导演片场",
     "readOnly": false,
     "scope": "canvas",
     "params": {
@@ -4541,6 +4864,20 @@
               "referenceVideos": {
                 "type": "integer",
                 "minimum": 0
+              },
+              "referenceVideoSeconds": {
+                "type": "number",
+                "minimum": 0,
+                "description": "参考视频总时长（秒）"
+              },
+              "sourceDurationSeconds": {
+                "type": "number",
+                "minimum": 0,
+                "description": "随原视频时长操作的源视频时长（秒）"
+              },
+              "operation": {
+                "type": "string",
+                "description": "生成操作，如 inpaint、replace_element、style_transfer、draft_to_final"
               },
               "text": {
                 "type": "string",
@@ -5460,7 +5797,7 @@
   {
     "id": "project.bible.get",
     "category": "library",
-    "summary": "读取当前项目或画布共享的创作设定集（角色外观、画风、色彩、场景、镜头规范与创作禁忌）",
+    "summary": "读取当前项目或画布共享的创作设定集（画风色彩、角色/场景/道具档案、制作模型锁定与创作禁忌）",
     "readOnly": true,
     "scope": "canvas",
     "params": {
@@ -5502,15 +5839,13 @@
           "items": {
             "properties": {
               "appearance": {
+                "description": "核心外貌与画风锚点（跨镜头不变特征，不写固定服装）",
                 "type": "string"
               },
               "id": {
                 "type": "string"
               },
               "name": {
-                "type": "string"
-              },
-              "notes": {
                 "type": "string"
               },
               "referenceAssetId": {
@@ -5520,9 +5855,7 @@
                 "type": "string"
               },
               "voice": {
-                "type": "string"
-              },
-              "wardrobe": {
+                "description": "音色与说话风格",
                 "type": "string"
               }
             },
@@ -5554,9 +5887,6 @@
                 "type": "string"
               },
               "name": {
-                "type": "string"
-              },
-              "notes": {
                 "type": "string"
               },
               "referenceAssetId": {
@@ -5624,6 +5954,33 @@
         "projectId": {
           "description": "可选项目 ID（未传 canvasId 时使用）",
           "type": "string"
+        },
+        "props": {
+          "items": {
+            "properties": {
+              "description": {
+                "description": "关键道具外观、材质与识别特征",
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "referenceAssetId": {
+                "type": "string"
+              },
+              "referenceNodeId": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "type": "object"
+          },
+          "type": "array"
         },
         "taboos": {
           "type": "string"
@@ -6966,7 +7323,7 @@
   {
     "id": "workspace.settings.get",
     "category": "workspace",
-    "summary": "读取当前工作区全部可用设置（自动下载与目录、自动下载客户端更新、关闭主窗口行为、视频默认声音、外观主题、完成提示音开关/样式/音量、同时生成任务数、云同步并发数、画布交互偏好、本地 Whisper 字幕服务、默认模型、单画布容量上限、网络代理与联网搜索摘要，不含任何密钥）",
+    "summary": "读取当前工作区全部可用设置（自动下载与目录、自动下载客户端更新、关闭主窗口行为、视频默认声音、首页精选案例展示开关、外观主题、完成提示音开关/样式/音量、同时生成任务数、云同步并发数、画布交互偏好、本地 Whisper 字幕服务、默认模型、单画布容量上限、网络代理与联网搜索摘要，不含任何密钥）",
     "readOnly": true,
     "scope": "workspace_read",
     "params": {
@@ -6985,7 +7342,7 @@
   {
     "id": "workspace.settings.update",
     "category": "workspace",
-    "summary": "修改当前工作区设置：支持开启/关闭自动下载、桌面端后台自动下载更新、设置关闭主窗口行为（最小化到后台/托盘或直接退出）、设置视频默认声音、切换外观主题、完成提示音开关/样式/音量、同时生成任务数、云同步并发数、画布偏好、本地 Whisper 字幕服务、单画布容量上限、默认模型；内置助手修改自定义自动下载目录、网络代理模式或非空本地 Whisper 地址时需用户确认",
+    "summary": "修改当前工作区设置：支持开启/关闭自动下载、桌面端后台自动下载更新、设置关闭主窗口行为（最小化到后台/托盘或直接退出）、设置视频默认声音、首页展示精选案例开关、切换外观主题、完成提示音开关/样式/音量、同时生成任务数、云同步并发数、画布偏好、本地 Whisper 字幕服务、单画布容量上限、默认模型；内置助手修改自定义自动下载目录、网络代理模式或非空本地 Whisper 地址时需用户确认",
     "readOnly": false,
     "scope": "workspace_read",
     "params": {
@@ -7098,6 +7455,10 @@
           "description": "调用方生成的稳定幂等键；重试同一操作必须复用同一个值，服务端据此回读原结果",
           "type": "string"
         },
+        "showHomeShowcase": {
+          "description": "首页「开始创作」页是否展示精选案例墙（默认 true；关闭后仍可在输入框「+ → 模版」随时选用）",
+          "type": "boolean"
+        },
         "taskCompletionSound": {
           "description": "画布任务与内置助手完成提示音开关",
           "type": "boolean"
@@ -7121,8 +7482,8 @@
           "type": "integer"
         },
         "taskWorkerConcurrency": {
-          "description": "本机同时运行的生成任务上限（1-100，默认 24；修改后立即生效，无需重启）",
-          "maximum": 100,
+          "description": "本机同时运行的生成任务上限（1-300，默认 24；修改后立即生效，无需重启）",
+          "maximum": 300,
           "minimum": 1,
           "type": "integer"
         },

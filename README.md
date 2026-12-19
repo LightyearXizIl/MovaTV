@@ -43,11 +43,11 @@
 
 ## 最近更新
 
+- **[v2.11.3](https://github.com/glanderness/BeefTV/releases/tag/v2.11.3)** — 3D 导演台升级为 Studio Cinema 影棚级界面，新增全场景「框选问助手」与像素级局部重绘、案例墙同款画布一键导入与 `beeftv://templates/open` 协议；同时统一工作台/设置/资产/时间线体验，支持 4K HDR 与 UHD/DCI 画幅，并下架可灵 Kling 4.0/4.0-Flash 视频，只保留 4.5。
+- **[v2.11.2](https://github.com/glanderness/BeefTV/releases/tag/v2.11.2)** — 3D 导演片场单镜与多镜连贯白模导出上限解锁至 45 秒（全面适配 HappyWan 等长镜视频模型）；「同时生成任务数」上限提升至 300，加快大批量助手出片方案的确认速度，并修复旧版本升级后多阶段续跑报错的问题。
+- **[v2.11.1](https://github.com/glanderness/BeefTV/releases/tag/v2.11.1)** — 修复 Wan 3.0、可灵 4.0、HappyWan 等模型图生视频时输出画面比例被误锁或与选择不一致的问题，以及图片原位重绘后内置创作助手无法读取图片的问题；修复 3D 导演片场导出画布节点重叠与多镜标题不一致，并统一混元 3D 3.6 价格提示。
+- **[v2.11.0](https://github.com/glanderness/BeefTV/releases/tag/v2.11.0)** — 修复部分 Windows 11 环境下点击上传图片或视频闪退的问题（桌面端统一改走系统原生文件选择框）；重做 3D 导演片场 V2，支持色块白模与单图 3D 重建；资产库升级为全幅视觉墙，时间线支持精简审片、一键粗剪与画布素材直接插入，并新增爆款案例墙、画布节点「1 步问助手」与新一代可灵 4.5 视频模型支持。
 - **[v2.10.1](https://github.com/glanderness/BeefTV/releases/tag/v2.10.1)** — 桌面端支持后台静默自动更新、新版功能速览以及关闭主窗口默认保留后台/托盘运行；个人与团队空间升级为统一工作空间切换并联动官方算力余额池；设置新增「存储清理」按四大分类安全扫描并释放硬盘空间；同步升级多图批次全量放大预览、小地图防遮挡、剪辑字幕同步对齐与词级时间轴对齐、素材选择弹窗全库计数与分页体验，以及 Windows 深度组件安装兼容性修复。
-- **[v2.10.0](https://github.com/glanderness/BeefTV/releases/tag/v2.10.0)** — 云同步全面升级，支持个人与团队云空间切换、应用内开通云同步会员、多画布整项目同步、个人界面偏好与助手对话跨设备同步及未同步提醒与断点续传；全面重做配音与音色体验，上线真实音色试听、情绪/语种/声音克隆与常见音频自动转码并精简角色卡；同步新增全屏视频底部胶片条切集，优化自定义图片比例输入与并发排队提示。
-- **[v2.9.5](https://github.com/glanderness/BeefTV/releases/tag/v2.9.5)** — 新增侧栏折叠项目树与画布顶栏快速切集，支持透明图与拆图层棋盘格衬底查看、多图结果自动展开与时间线向左拖曳插位；同步开放第三方 API 全能力接入，优化助手思考档位、拆图层与音频能力，并修复失败节点重试卡住、取消云端任务提示与多角度左右反向等问题。
-- **[v2.9.4](https://github.com/glanderness/BeefTV/releases/tag/v2.9.4)** — 新增画布云同步内测能力：支持按单个画布将内容与原始素材同步到云端，跨设备同时编辑时自动合并冲突并折叠保留差异副本，并支持随时查看云端改动历史与回滚版本；目前先向内测账号逐步开放，未开放账号界面保持不变，本地创作数据照常保存在本机。
-- **[v2.9.3](https://github.com/glanderness/BeefTV/releases/tag/v2.9.3)** — 生图模型全面支持 8K 超清档位（适配 Nano Banana 3 等 1K/2K/4K/8K 预设与 14 种比例）、可调「思考强度」、原生透明背景与分层矢量 SVG（含实时 2× 预估价）；「设置 → 通用设置」新增「同时生成任务数」自由调节，遇到渠道并发上限时自动平滑排队，大幅提升大批量同时出图/出片时的软件流畅度。
 
 [查看全部版本与详细说明](https://github.com/glanderness/BeefTV/releases)
 
@@ -59,6 +59,14 @@
 
 <table>
   <tr><th width="26%" align="center">鸣谢对象</th><th align="center">介绍</th></tr>
+  <tr>
+    <td align="center" valign="middle"><img src="assets/readme/partner-hiapi.png" width="120" alt="HiAPI 标志"><br><strong>HiAPI</strong></td>
+    <td>
+      感谢 HiAPI 赞助 BeefTV！制作 AI 短剧时，可以先用 Seedream、Nano Banana 生成角色参考图和分镜首帧，再用 Seedance 2.5、Kling 4.5、Veo 3.1 等模型制作首尾帧转场和多镜头素材，直接导入 BeefTV 剪辑。<br>
+      在 HiAPI，一个 API Key、一个余额就能调用 300+ 图片、视频与音频模型。按量付费，无月费订阅，任务失败自动退还预扣额度，生成的素材自带永久 CDN 直链。<br>
+      🎁 <strong>BeefTV 用户专享</strong>：通过<a href="https://hiapi.ai/invite/beefnoode?utm_source=github&amp;utm_medium=sponsor&amp;utm_campaign=beeftv&amp;utm_content=readme_zh">专属链接</a>注册送 200 积分，首充在官网最高 12% 加赠的基础上，再多送 5%。
+    </td>
+  </tr>
   <tr>
     <td align="center" valign="middle"><img src="assets/readme/partner-ysdui.png" width="32" height="32" alt="银盛·云枢壹算图标"><br><strong>银盛·云枢壹算</strong></td>
     <td><a href="https://www.ysdui.cn/">银盛·云枢壹算</a>是银盛通信有限公司旗下的企业级一站式 AI 服务平台，为企业提供算力支持与 AI 产品解决方案。感谢银盛·云枢壹算为本项目提供的算力支持与生态扶持。</td>

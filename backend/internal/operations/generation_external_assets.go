@@ -703,9 +703,11 @@ func AppendNodeProviderAssetMediaItem(input map[string]any, nodeID string, node 
 }
 
 // AppendProductionReferenceMedia populates referenceImages/referenceVideos/referenceAudios
-// from target.ReferenceNodeIDs (supporting both local resources and providerAsset-only
-// canvas nodes without leaking thumbnails) plus frozen inline target.ExternalAssets.
+// from target.ReferenceNodeIDs (supporting local resources, CanvasDrawing-backed
+// drawings on canvasID, entity cards, and providerAsset-only nodes) plus frozen
+// inline target.ExternalAssets.
 func AppendProductionReferenceMedia(
+	canvasID string,
 	input map[string]any,
 	userID string,
 	target GenerationTarget,
@@ -722,11 +724,14 @@ func AppendProductionReferenceMedia(
 	for _, id := range target.ReferenceNodeIDs {
 		meta := dependencyMetadata(nodes[id])
 		if dependencyString(meta, "workflowKind") == "character" && strings.TrimSpace(dependencyString(meta, "characterAssetId")) != "" {
-			totalCharacterRefs++
+			if normalizeEntityCategory(dependencyString(meta, "entityCategory")) == "character" {
+				totalCharacterRefs++
+			}
 		}
 	}
-	characterRoleIndex := 0
+	entityRoleCounts := map[string]int{"character": 0, "environment": 0, "prop": 0}
 	audioBindingLines := []string{}
+	videoBindingLines := []string{}
 	for _, id := range target.ReferenceNodeIDs {
 		node := nodes[id]
 		meta := dependencyMetadata(node)
@@ -734,8 +739,7 @@ func AppendProductionReferenceMedia(
 			return PreconditionFailed("generation_dependencies_not_ready", "参考素材仍在生成，请等待原任务保存", nil)
 		}
 		if dependencyString(meta, "workflowKind") == "character" && strings.TrimSpace(dependencyString(meta, "characterAssetId")) != "" {
-			characterRoleIndex++
-			if err := appendEntityCardProductionReferenceMedia(input, userID, target, id, node, characterRoleIndex, totalCharacterRefs, limits, lookupResource, lookupAsset, &audioBindingLines); err != nil {
+			if err := appendEntityCardProductionReferenceMedia(input, userID, target, id, node, entityRoleCounts, totalCharacterRefs, limits, lookupResource, lookupAsset, &audioBindingLines, &videoBindingLines); err != nil {
 				return err
 			}
 			continue
@@ -746,23 +750,19 @@ func AppendProductionReferenceMedia(
 			}
 			continue
 		}
-		key, _ := meta["storageKey"].(string)
-		if !strings.HasPrefix(key, "resource:") {
-			return PreconditionFailed("generation_dependencies_not_ready", "参考素材尚未保存", nil)
+		field, resourceID, err := resolveProductionReferenceMediaNode(domain, userID, canvasID, node)
+		if err != nil {
+			return err
 		}
-		resource, err := lookupResource(strings.TrimPrefix(key, "resource:"))
+		resource, err := lookupResource(resourceID)
 		if err != nil {
 			return err
 		}
 		if resource == nil || resource.UserID != userID || resource.Status != "ready" {
 			return PreconditionFailed("generation_dependencies_not_ready", "参考素材尚未就绪或不属于当前工作区", nil)
 		}
-		field := mediaInputFieldForKind(fmt.Sprint(node["type"]))
-		if field == "" {
-			return InvalidArg("unsupported_reference", "本次制作只支持已保存的图片、视频和声音参考")
-		}
 		list, _ := input[field].([]any)
-		input[field] = append(list, map[string]any{"id": id, "storageKey": key, "mimeType": resource.MimeType, "width": resource.Width, "height": resource.Height, "durationMs": resource.DurationMs})
+		input[field] = append(list, map[string]any{"id": id, "storageKey": "resource:" + resourceID, "mimeType": resource.MimeType, "width": resource.Width, "height": resource.Height, "durationMs": resource.DurationMs})
 	}
 	if len(audioBindingLines) > 0 {
 		block := "【角色音色参考】\n" + strings.Join(audioBindingLines, "\n")
@@ -775,7 +775,84 @@ func AppendProductionReferenceMedia(
 			}
 		}
 	}
+	if len(videoBindingLines) > 0 {
+		block := "【角色与参考素材】\n" + strings.Join(videoBindingLines, "\n")
+		existingPrompt, _ := input["prompt"].(string)
+		if !strings.Contains(existingPrompt, block) {
+			if strings.TrimSpace(existingPrompt) != "" {
+				input["prompt"] = block + "\n\n" + strings.TrimSpace(existingPrompt)
+			} else {
+				input["prompt"] = block
+			}
+		}
+	}
+	if target.Kind == "image" || target.Kind == "video" {
+		attachCanvasStyleBoardMetadata(input, nodes)
+	}
 	return AppendExternalAssetMediaItems(input, target.ExternalAssets)
+}
+
+func attachCanvasStyleBoardMetadata(input map[string]any, nodes map[string]map[string]any) {
+	if input == nil || len(nodes) == 0 {
+		return
+	}
+	meta, _ := input["metadata"].(map[string]any)
+	if meta != nil {
+		if existing, _ := meta["styleProfileJson"].(string); strings.TrimSpace(existing) != "" {
+			return
+		}
+	}
+	nodeIDs := make([]string, 0, len(nodes))
+	for id := range nodes {
+		nodeIDs = append(nodeIDs, id)
+	}
+	sort.Strings(nodeIDs)
+	for _, id := range nodeIDs {
+		node := nodes[id]
+		nodeMeta := dependencyMetadata(node)
+		if dependencyString(nodeMeta, "workflowKind") != "styleboard" {
+			continue
+		}
+		profileJSON := strings.TrimSpace(dependencyString(nodeMeta, "styleProfileJson"))
+		if profileJSON == "" {
+			prompt := strings.TrimSpace(dependencyString(nodeMeta, "content"))
+			if prompt == "" {
+				prompt = strings.TrimSpace(dependencyString(nodeMeta, "prompt"))
+			}
+			if prompt == "" {
+				continue
+			}
+			title := strings.TrimSpace(dependencyString(node, "title"))
+			title = strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(title, "画风 ·"), "画风·"))
+			if title == "" {
+				title = "项目画风"
+			}
+			presetID := strings.TrimSpace(dependencyString(nodeMeta, "stylePresetId"))
+			if presetID == "" {
+				presetID = "canvas-style"
+			}
+			encoded, err := json.Marshal(map[string]any{
+				"schemaVersion": 1,
+				"presetId":      presetID,
+				"title":         title,
+				"description":   strings.TrimSpace(dependencyString(nodeMeta, "workflowDescription")),
+				"tags":          []string{},
+				"prompt":        prompt,
+				"source":        "user",
+				"revision":      1,
+			})
+			if err != nil {
+				continue
+			}
+			profileJSON = string(encoded)
+		}
+		if meta == nil {
+			meta = map[string]any{}
+			input["metadata"] = meta
+		}
+		meta["styleProfileJson"] = profileJSON
+		return
+	}
 }
 
 // AppendExternalAssetMediaItems appends frozen inline ExternalAssets onto the
@@ -861,4 +938,50 @@ func BuildGenerationTargetConfig(body []byte, target GenerationTarget) (map[stri
 		config["count"] = "1"
 	}
 	return config, nil
+}
+
+// ApplyProductionMaskRegionMetadata stamps maskEditMode="local-composite" at task
+// creation time when an image target uses maskRegion on a model that does not declare
+// native provider mask support, so crash-recovery/resumed task completion composites
+// unmasked pixels identically to live execution.
+func ApplyProductionMaskRegionMetadata(input map[string]any, config map[string]any, target GenerationTarget) {
+	if target.Kind != "image" || target.Metadata == nil || target.Metadata["maskRegion"] == nil {
+		return
+	}
+	meta, _ := input["metadata"].(map[string]any)
+	if meta == nil {
+		return
+	}
+	if strings.TrimSpace(dependencyString(meta, "maskEditMode")) != "" {
+		return
+	}
+	if configImageSupportsNativeMask(config) {
+		return
+	}
+	meta["maskEditMode"] = "local-composite"
+}
+
+func configImageSupportsNativeMask(config map[string]any) bool {
+	if config == nil {
+		return false
+	}
+	if capCfg, ok := config["capabilityConfig"].(*modelcatalog.ModelCapabilityConfig); ok && capCfg != nil && capCfg.Image != nil {
+		return capCfg.Image.References.MaskSupported
+	}
+	if capCfg, ok := config["capabilityConfig"].(modelcatalog.ModelCapabilityConfig); ok && capCfg.Image != nil {
+		return capCfg.Image.References.MaskSupported
+	}
+	if rawCap, ok := config["capabilityConfig"].(map[string]any); ok {
+		if imgMap, ok := rawCap["image"].(map[string]any); ok {
+			refs, _ := imgMap["references"].(map[string]any)
+			supported, _ := refs["maskSupported"].(bool)
+			return supported
+		}
+	}
+	iface, _ := config["interfaceType"].(string)
+	modelID, _ := config["model"].(string)
+	if def := modelcatalog.DefaultImageCapabilityConfig(iface, modelID); def != nil {
+		return def.References.MaskSupported
+	}
+	return false
 }

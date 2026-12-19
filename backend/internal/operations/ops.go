@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"strconv"
 	"strings"
 	"time"
 
@@ -51,6 +50,7 @@ func RegisterDefaultOps(r *Registry) {
 	registerEcosystemOps(r)
 	registerProjectSearchOps(r)
 	registerCreativeBibleOps(r)
+	registerCanvasStyleOps(r)
 	registerCanvasTimelineOps(r)
 	registerCanvasRenderOps(r)
 	registerCanvasTimelineDeliverOp(r)
@@ -248,14 +248,7 @@ func opCanvasGenerationPropose(ctx *Context, params json.RawMessage) (any, error
 		return nil, err
 	}
 	proposalID := newProposalID()
-	graph := generationDependencyGraph{nodes: owned, incoming: map[string][]string{}, config: map[string]string{}}
-	if edges, ok := doc["connections"].([]any); ok {
-		for _, v := range edges {
-			e, _ := v.(map[string]any)
-			to, from := dependencyString(e, "toNodeId"), dependencyString(e, "fromNodeId")
-			graph.incoming[to] = append(graph.incoming[to], from)
-		}
-	}
+	graph := newGenerationDependencyGraph(doc, owned)
 	targetsSummary := make([]map[string]any, 0, len(resolvedItems))
 	fallbackTargets := make([]GenerationTarget, 0, len(resolvedItems))
 	for _, item := range resolvedItems {
@@ -263,33 +256,7 @@ func opCanvasGenerationPropose(ctx *Context, params json.RawMessage) (any, error
 		node := owned[id]
 		meta := dependencyMetadata(node)
 		prompt := effectiveGenerationPrompt(meta)
-		paramsMap := map[string]string{}
-		for _, key := range []string{"size", "quality", "count", "transparentBackground", "seedreamMode", "seedreamOptimize", "seedreamOutputFormat", "seedreamWatermark", "seconds", "vquality", "generateAudio", "watermark", "returnLastFrame", "videoWebSearch", "videoScenePreset", "videoEditOperation", "videoTranslationTargetLanguage", "videoTranslationDialogueEnhancement", "audioVoice", "audioEmotion", "audioFormat", "audioSampleRate", "audioOperation", "audioSpeed", "audioPitch", "audioVolume", "audioInstructions", "audioRefText", "audioLanguage", "videoStartFrameNodeId", "videoEndFrameNodeId", "videoMiddleFrameNodeId"} {
-			if v, ok := meta[key]; ok && v != nil && fmt.Sprint(v) != "" {
-				text := fmt.Sprint(v)
-				if key == "videoScenePreset" {
-					text = resolvedProposalVideoScenePreset(ctx.Domain, item.choice.ModelKey, text)
-					if text == "" {
-						continue
-					}
-				}
-				paramsMap[key] = text
-			}
-		}
-		if h3, ok := meta["videoH3Options"].(map[string]any); ok {
-			if mode := dependencyString(h3, "prompt_expansion_mode"); mode != "" {
-				paramsMap["promptExpansionMode"] = mode
-			}
-			if level := dependencyString(h3, "damage_level"); level != "" {
-				paramsMap["damageLevel"] = level
-			}
-			if seed, ok := digestInt64(h3, "seed"); ok {
-				paramsMap["seed"] = strconv.FormatInt(seed, 10)
-			}
-		}
-		if midTime, ok := digestFloat64(meta, "videoMiddleFrameTime"); ok {
-			paramsMap["videoMiddleFrameTime"] = strconv.FormatFloat(midTime, 'f', -1, 64)
-		}
+		paramsMap := buildProposalTargetParams(ctx.Domain, item.choice.ModelKey, meta)
 		refs := uniqueTargetIDs(graph.references(id, item.kind))
 		if refs == nil {
 			refs = []string{}
@@ -323,9 +290,13 @@ func opCanvasGenerationPropose(ctx *Context, params json.RawMessage) (any, error
 			ModelKey:         item.choice.ModelKey,
 			Prompt:           prompt,
 			Parameters:       paramsMap,
+			Metadata:         meta,
 			ReferenceNodeIDs: refs,
 			ExternalAssets:   externalAssets,
 		})
+	}
+	if err := validateProductionReferenceMediaReady(ctx.Domain, ctx.UserID, args.CanvasID, fallbackTargets, owned); err != nil {
+		return nil, err
 	}
 	orderEstimate := EstimateGenerationCost(ctx.Domain, estimateGenerationTargets(owned, fallbackTargets))
 	for i := range targetsSummary {
@@ -365,7 +336,7 @@ func opCanvasGenerationPropose(ctx *Context, params json.RawMessage) (any, error
 			return nil, err
 		}
 		proposedTargets = targets
-		productionEstimate := EstimateGenerationCost(ctx.Domain, estimateGenerationTargets(owned, targets))
+		productionEstimate := estimateProductionTargetsReusingOrder(ctx.Domain, owned, fallbackTargets, orderEstimate, targets)
 		orderEstimateSummary = productionEstimate.Summary
 		if productionEstimate.Summary.Amount > suggestedBase {
 			suggestedBase = productionEstimate.Summary.Amount

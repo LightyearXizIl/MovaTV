@@ -41,6 +41,9 @@ func canvasNodeConfigurePatchProperties() map[string]any {
 				property["enum"] = []string{"true", "false"}
 			case "videoScenePreset":
 				property["description"] = "场景增强预设 ID（见 scenePresets，none 为原味）"
+			case "videoDynamicRange":
+				property["enum"] = []string{"sdr", "hdr"}
+				property["description"] = "视频动态范围（sdr 默认 / hdr；仅支持 HDR 的模型与分辨率可用，如 happywan-prime 4K、kling-4.0 1080p/4K）"
 			case "promptExpansionMode":
 				property["type"] = []string{"string", "null"}
 				property["enum"] = []any{"balanced", "quality", "fast", "disabled", nil}
@@ -100,6 +103,18 @@ func canvasNodeConfigurePatchProperties() map[string]any {
 			case "seedreamOutputFormat":
 				property["enum"] = []string{"png", "jpeg", "webp"}
 				property["description"] = "Seedream 图片格式"
+			case "maskRegion":
+				property["type"] = []string{"object", "null"}
+				property["additionalProperties"] = false
+				property["properties"] = map[string]any{
+					"x":         map[string]any{"type": "number", "minimum": 0, "maximum": 1},
+					"y":         map[string]any{"type": "number", "minimum": 0, "maximum": 1},
+					"width":     map[string]any{"type": "number", "minimum": 0.01, "maximum": 1},
+					"height":    map[string]any{"type": "number", "minimum": 0.01, "maximum": 1},
+					"featherPx": map[string]any{"type": "number", "minimum": 0, "maximum": 64},
+				}
+				property["required"] = []string{"x", "y", "width", "height"}
+				property["description"] = "图片像素级局部重绘选区（0..1，需连 1 张原图，null 清除）"
 			case "model":
 				property["description"] = "从 model.catalog 选择的完整模型键 channelId::modelKey"
 			case "size":
@@ -188,6 +203,11 @@ func prepareCanvasNodeConfigure(ctx *Context, doc map[string]any, nodeID, kind s
 	if err != nil {
 		return nil, err
 	}
+	if kind == "image" {
+		if err := validateImageMaskRegionMutualExclusion(node, patch); err != nil {
+			return nil, err
+		}
+	}
 	if kind == "video" {
 		if err := validateVideoTranslationPatchMutualExclusion(node, patch); err != nil {
 			return nil, err
@@ -195,10 +215,39 @@ func prepareCanvasNodeConfigure(ctx *Context, doc map[string]any, nodeID, kind s
 		if err := validateVideoFrameNodeBindings(doc, nodeID, patch); err != nil {
 			return nil, err
 		}
-		if newModel, hasModel := patch["model"].(string); hasModel && newModel != "" && newModel != nodeSelectedModel(node) {
+		newModel, hasModel := patch["model"].(string)
+		modelChanged := hasModel && newModel != "" && newModel != nodeSelectedModel(node)
+		effectiveModel := nodeSelectedModel(node)
+		if hasModel && newModel != "" {
+			effectiveModel = newModel
+		}
+		merged := mergeParameters(base, stringParameters(patch))
+		if modelChanged {
 			if _, hasExplicitPreset := raw["videoScenePreset"]; !hasExplicitPreset {
 				if prev := strings.ToLower(strings.TrimSpace(base["videoScenePreset"])); prev != "" && prev != "none" {
 					patch["videoScenePreset"] = "none"
+				}
+			}
+			if _, hasExplicitDR := raw["videoDynamicRange"]; !hasExplicitDR {
+				if strings.EqualFold(strings.TrimSpace(base["videoDynamicRange"]), "hdr") {
+					patch["videoDynamicRange"] = "sdr"
+				}
+			}
+		} else if _, hasRes := patch["vquality"]; hasRes {
+			if _, hasExplicitDR := raw["videoDynamicRange"]; !hasExplicitDR && strings.EqualFold(strings.TrimSpace(base["videoDynamicRange"]), "hdr") {
+				if !modelSupportsHDRAtResolution(ctx.Domain, effectiveModel, merged["vquality"]) {
+					patch["videoDynamicRange"] = "sdr"
+				}
+			}
+		}
+		if _, hasExplicitSize := raw["size"]; !hasExplicitSize && strings.TrimSpace(base["size"]) != "" {
+			_, hasRes := patch["vquality"]
+			_, hasOp := patch["videoEditOperation"]
+			if modelChanged || hasRes || hasOp {
+				videoCap := modelVideoCapability(ctx.Domain, effectiveModel)
+				sanitized := videoCap.SanitizeVideoRatio(base["size"], merged["vquality"], merged["videoEditOperation"])
+				if sanitized != strings.TrimSpace(base["size"]) {
+					patch["size"] = sanitized
 				}
 			}
 		}
@@ -206,11 +255,12 @@ func prepareCanvasNodeConfigure(ctx *Context, doc map[string]any, nodeID, kind s
 	if _, hasModel := patch["model"]; !hasModel {
 		// 只改尺寸这类参数时 patch 里没有 model，用节点当前模型补上再校验，
 		// 否则同一份规则只在换模型时才生效。
-		if err := validateModelGenerationParameters(ctx.Domain, kind, nodeSelectedModel(node), mergeParameters(base, stringParameters(patch))); err != nil {
+		merged := mergeParameters(base, stringParameters(patch))
+		if err := validateModelGenerationParameters(ctx.Domain, kind, nodeSelectedModel(node), merged); err != nil {
 			return nil, err
 		}
 		if kind == "video" {
-			if err := validateVideoControlsForModel(ctx.Domain, nodeSelectedModel(node), patch); err != nil {
+			if err := validateVideoControlsForModel(ctx.Domain, nodeSelectedModel(node), patch, merged); err != nil {
 				return nil, err
 			}
 		}
@@ -287,6 +337,14 @@ func resolveGenerationDraft(ctx *Context, kind string, raw map[string]json.RawMe
 			}
 			continue
 		}
+		if name == "maskRegion" {
+			normalized, err := normalizeImageMaskRegionPatch(value)
+			if err != nil {
+				return nil, err
+			}
+			patch[name] = normalized
+			continue
+		}
 		var text string
 		if trimmedRaw == "null" || json.Unmarshal(value, &text) != nil || (field.MaxRunes > 0 && len([]rune(text)) > field.MaxRunes) {
 			return nil, InvalidArg("invalid_parameter", name+" 必须是长度有限的字符串")
@@ -298,7 +356,7 @@ func resolveGenerationDraft(ctx *Context, kind string, raw map[string]json.RawMe
 		if err := validateDraftValue(name, text); err != nil {
 			return nil, err
 		}
-		if name == "videoScenePreset" {
+		if name == "videoScenePreset" || name == "videoDynamicRange" {
 			text = strings.ToLower(strings.TrimSpace(text))
 		}
 		patch[name] = text
@@ -315,11 +373,12 @@ func resolveGenerationDraft(ctx *Context, kind string, raw map[string]json.RawMe
 			return nil, PreconditionFailed("generation_model_unavailable", "所选模型当前不可用", nil)
 		}
 		patch["model"] = choice.ModelKey
-		if err := validateModelGenerationParameters(ctx.Domain, kind, choice.ModelKey, mergeParameters(base, stringParameters(patch))); err != nil {
+		merged := mergeParameters(base, stringParameters(patch))
+		if err := validateModelGenerationParameters(ctx.Domain, kind, choice.ModelKey, merged); err != nil {
 			return nil, err
 		}
 		if kind == "video" {
-			if err := validateVideoControlsForModel(ctx.Domain, choice.ModelKey, patch); err != nil {
+			if err := validateVideoControlsForModel(ctx.Domain, choice.ModelKey, patch, merged); err != nil {
 				return nil, err
 			}
 		}
@@ -452,8 +511,36 @@ func validateAudioOperationParameter(domain Domain, modelKey, operation string) 
 	return InvalidArg("invalid_parameter", "当前模型不支持 audioOperation="+operation+"（支持 "+strings.Join(caps.Audio.Operations, "、")+"）；视频配音或音轨分离请先从 model.catalog 选择对应的专用模型键")
 }
 
-// validateVideoControlsForModel 按同一份模型目录校验 H3 提示词增强、随机种子、磁带磨损与中间帧时间。
-func validateVideoControlsForModel(domain Domain, modelKey string, patch map[string]any) error {
+func modelVideoCapability(domain Domain, modelKey string) *modelcatalog.VideoCapabilityConfig {
+	if strings.TrimSpace(modelKey) == "" {
+		return nil
+	}
+	reader, ok := domain.(ModelCatalogReader)
+	if !ok || reader == nil {
+		return nil
+	}
+	catalog, err := reader.AgentModelCatalog()
+	if err != nil || catalog == nil {
+		return nil
+	}
+	_, model, found := findEstimateModel(catalog, modelKey)
+	if !found {
+		return nil
+	}
+	capCfg := estimateCapability(model.CapabilityConfig)
+	if capCfg == nil {
+		return nil
+	}
+	return capCfg.Video
+}
+
+func modelSupportsHDRAtResolution(domain Domain, modelKey, resolution string) bool {
+	videoCap := modelVideoCapability(domain, modelKey)
+	return videoCap != nil && videoCap.SupportsDynamicRangeHDR(resolution)
+}
+
+// validateVideoControlsForModel 按同一份模型目录校验 H3 提示词增强、随机种子、磁带磨损、中间帧时间、场景增强与 HDR 动态范围。
+func validateVideoControlsForModel(domain Domain, modelKey string, patch map[string]any, merged map[string]string) error {
 	if strings.TrimSpace(modelKey) == "" || len(patch) == 0 {
 		return nil
 	}
@@ -511,6 +598,34 @@ func validateVideoControlsForModel(domain Domain, modelKey string, patch map[str
 			}
 			allowed = append(allowed, "none")
 			return InvalidArg("invalid_parameter", "当前模型不支持场景增强预设 "+preset+"，可选 "+strings.Join(allowed, "、"))
+		}
+	}
+	if dr, ok := patch["videoDynamicRange"].(string); ok && strings.EqualFold(strings.TrimSpace(dr), "hdr") {
+		if !videoCap.SupportsDynamicRange() {
+			return InvalidArg("invalid_parameter", "当前视频模型不支持 HDR 动态范围")
+		}
+		effectiveRes := strings.TrimSpace(merged["vquality"])
+		if !videoCap.SupportsDynamicRangeHDR(effectiveRes) {
+			allowed := videoCap.Controls.DynamicRangeResolutions
+			return InvalidArg("invalid_parameter", "当前模型仅在 "+strings.Join(allowed, "、")+" 分辨率下支持 HDR，请先切换分辨率")
+		}
+	}
+	if rawSize, ok := patch["size"].(string); ok {
+		upperSize := strings.ToUpper(strings.TrimSpace(rawSize))
+		if videoCap.IsFourKRatioValue(upperSize) && !modelcatalog.VideoRatioAllowed(videoCap.Ratios, upperSize) {
+			if !videoCap.SupportsFourKRatio(upperSize) {
+				return InvalidArg("invalid_parameter", "当前模型不支持 "+upperSize+" 画幅")
+			}
+			effectiveRes := strings.TrimSpace(merged["vquality"])
+			if effectiveRes == "" || modelcatalog.IsAutomaticVideoResolution(effectiveRes) {
+				effectiveRes = strings.TrimSpace(videoCap.DefaultResolution)
+			}
+			if !modelcatalog.IsFourKVideoResolution(effectiveRes) {
+				return InvalidArg("invalid_parameter", upperSize+" 画幅仅在 4K 分辨率下可用，请先设置 vquality=4k")
+			}
+			if !modelcatalog.AllowsFourKRatioOperation(merged["videoEditOperation"]) {
+				return InvalidArg("invalid_parameter", upperSize+" 画幅不支持当前视频模式（"+strings.TrimSpace(merged["videoEditOperation"])+"），请使用常规画幅如 16:9")
+			}
 		}
 	}
 	return nil
@@ -606,12 +721,83 @@ func validateDraftValue(name, value string) error {
 				return invalid()
 			}
 		}
+	case "videoDynamicRange":
+		v := strings.ToLower(strings.TrimSpace(value))
+		if v != "sdr" && v != "hdr" {
+			return InvalidArg("invalid_parameter", "videoDynamicRange 仅支持 sdr 或 hdr")
+		}
 	case "size", "quality", "vquality", "audioVoice":
 		if strings.TrimSpace(value) == "" {
 			return invalid()
 		}
 	}
 	return nil
+}
+
+func validateImageMaskRegionMutualExclusion(node map[string]any, patch map[string]any) error {
+	meta := dependencyMetadata(node)
+	seedreamMode := strings.TrimSpace(dependencyString(meta, "seedreamMode"))
+	if rawMode, exists := patch["seedreamMode"]; exists {
+		seedreamMode = strings.TrimSpace(fmt.Sprint(rawMode))
+	}
+	hasMaskRegion := false
+	if existing, ok := meta["maskRegion"].(map[string]any); ok && len(existing) > 0 {
+		hasMaskRegion = true
+	}
+	if rawRegion, exists := patch["maskRegion"]; exists {
+		hasMaskRegion = rawRegion != nil
+	}
+	if hasMaskRegion && strings.EqualFold(seedreamMode, "layers") {
+		return InvalidArg("invalid_parameter", "图层拆分模式（seedreamMode=layers）不能同时使用局部重绘蒙版（maskRegion）")
+	}
+	return nil
+}
+
+func normalizeImageMaskRegionPatch(raw json.RawMessage) (map[string]any, error) {
+	var spec struct {
+		X         *float64 `json:"x"`
+		Y         *float64 `json:"y"`
+		Width     *float64 `json:"width"`
+		Height    *float64 `json:"height"`
+		FeatherPx *float64 `json:"featherPx"`
+	}
+	if err := decodeParams(raw, &spec); err != nil || spec.X == nil || spec.Y == nil || spec.Width == nil || spec.Height == nil {
+		return nil, InvalidArg("invalid_parameter", "maskRegion 必须是仅包含 x/y/width/height（可选 featherPx）的对象或 null")
+	}
+	x, y, w, h := *spec.X, *spec.Y, *spec.Width, *spec.Height
+	for _, v := range []float64{x, y, w, h} {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return nil, InvalidArg("invalid_parameter", "maskRegion 坐标必须是有效数字")
+		}
+	}
+	if x < 0 || x >= 1 || y < 0 || y >= 1 || w <= 0 || h <= 0 || x+w > 1.001 || y+h > 1.001 {
+		return nil, InvalidArg("invalid_parameter", "maskRegion 的 x/y/width/height 必须在 0..1 范围内且选区不越界")
+	}
+	if x+w > 1 {
+		w = 1 - x
+	}
+	if y+h > 1 {
+		h = 1 - y
+	}
+	round4 := func(v float64) float64 { return math.Round(v*10000) / 10000 }
+	x, y, w, h = round4(x), round4(y), round4(w), round4(h)
+	if w < 0.01 || h < 0.01 {
+		return nil, InvalidArg("invalid_parameter", "maskRegion 裁剪后的 width 和 height 均不能小于 0.01")
+	}
+	out := map[string]any{
+		"x":      x,
+		"y":      y,
+		"width":  w,
+		"height": h,
+	}
+	if spec.FeatherPx != nil {
+		fp := *spec.FeatherPx
+		if math.IsNaN(fp) || math.IsInf(fp, 0) || fp < 0 || fp > 64 {
+			return nil, InvalidArg("invalid_parameter", "maskRegion.featherPx 必须是 0..64 之间的数字")
+		}
+		out["featherPx"] = math.Round(fp*10) / 10
+	}
+	return out, nil
 }
 
 func validateVideoTranslationPatchMutualExclusion(node map[string]any, patch map[string]any) error {

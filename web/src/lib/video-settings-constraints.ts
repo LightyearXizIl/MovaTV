@@ -1,20 +1,14 @@
 import { resolveConnectedExplicitVideoFrames } from "./canvas/video-reference-mode";
-import { isVideoReferenceMode, modelCapabilityConfigFor, videoReferencesForOperation, videoSupportsMiddleFrame, type VideoCapabilityConfig } from "./model-capabilities";
+import { isVideoReferenceMode, modelCapabilityConfigFor, videoLocksFrameRatio, videoOperationAllowsFourKRatios, videoReferencesForOperation, videoSupportsMiddleFrame, videoSupportsTaskTypeConstraints } from "./model-capabilities";
 import { resolveVideoOperation } from "./model-selection";
 import { seedanceSettingsConstraints, type SeedanceSettingsConstraints } from "./seedance-task-constraints";
 import type { AiConfig } from "@/stores/use-config-store";
 import type { CanvasNodeData, CanvasNodeMetadata } from "@/types/canvas";
 
-export type VideoSettingsConstraints = SeedanceSettingsConstraints & { ratioHelp?: string };
-
-function usesKeyframeRatioConstraints(videoProfile?: VideoCapabilityConfig | null): boolean {
-    if (!videoProfile || videoProfile.taskTypeConstraints) return false;
-    return (
-        videoProfile.operationReferences?.image_to_video !== undefined ||
-        videoProfile.middleFrame !== undefined ||
-        videoProfile.preferReferenceMode !== undefined
-    );
-}
+export type VideoSettingsConstraints = SeedanceSettingsConstraints & {
+    ratioHelp?: string;
+    disallowFourKRatios?: boolean;
+};
 
 export function videoSettingsConstraints(
     config: AiConfig,
@@ -28,7 +22,7 @@ export function videoSettingsConstraints(
     const last = metadata?.videoEndFrameNodeId;
     const hasExplicitFrame = Boolean(first || last || metadata?.videoMiddleFrameNodeId);
     const videoProfile = modelCapabilityConfigFor(config, config.model).video;
-    if (usesKeyframeRatioConstraints(videoProfile)) {
+    if (!videoSupportsTaskTypeConstraints(videoProfile) && videoLocksFrameRatio(videoProfile)) {
         // Canvas submission resolves the operation before building the provider payload.
         const counts = { textCount: 0, imageCount, videoCount, audioCount, characterCount: 0 };
         const resolvedOperation = resolveVideoOperation(counts, metadata?.videoEditOperation, videoProfile, { hasExplicitFrame });
@@ -48,14 +42,17 @@ export function videoSettingsConstraints(
         }
         if (!imageCount) return {};
         const frame = last && !first ? "尾帧" : "首帧";
+        const hasFourKRatios = Boolean(videoProfile?.controls?.fourKRatios?.length);
         return {
             ratioLabel: `随${frame}图片`,
             ratioHelp: `视频比例由${frame}图片决定。需要其他比例时，请先裁切或扩图，再生成视频。`,
+            ...(hasFourKRatios ? { disallowFourKRatios: true } : {}),
         };
     }
     const counts = { textCount: 0, imageCount, videoCount, audioCount, characterCount: input.characterCount || 0 };
     const resolvedOperation = resolveVideoOperation(counts, metadata?.videoEditOperation, videoProfile, { hasExplicitFrame });
     const isFrameOperation = resolvedOperation === "image_to_video";
+    const disallowFourKRatios = Boolean(videoProfile?.controls?.fourKRatios?.length) && !videoOperationAllowsFourKRatios(resolvedOperation);
     const lastFrameOnly = isFrameOperation && Boolean(last && !first);
     const constrained = seedanceSettingsConstraints(
         videoProfile,
@@ -75,11 +72,12 @@ export function videoSettingsConstraints(
                 ...constrained,
                 ratioLabel,
                 ratioHelp: `当前为${modeLabel}模式，比例由${frame}图片决定。如需自选比例，请切换为上方「全能参考」模式。`,
+                ...(disallowFourKRatios ? { disallowFourKRatios: true } : {}),
             };
         }
-        return { ...constrained, ratioLabel };
+        return { ...constrained, ratioLabel, ...(disallowFourKRatios ? { disallowFourKRatios: true } : {}) };
     }
-    return constrained;
+    return disallowFourKRatios ? { ...constrained, disallowFourKRatios: true } : constrained;
 }
 
 /**

@@ -164,6 +164,13 @@ func NormalizeCatalogVideoCapability(raw json.RawMessage) (map[string]any, bool)
 		}
 		video["taskTypeConstraints"] = enabled
 	}
+	if value, present := object["frameRatioAdaptive"]; present {
+		enabled, ok := value.(bool)
+		if !ok {
+			return nil, false
+		}
+		video["frameRatioAdaptive"] = enabled
+	}
 	if value, present := object["lastFrameOnly"]; present {
 		enabled, ok := value.(bool)
 		if !ok {
@@ -244,7 +251,7 @@ func normalizeCatalogVideoControls(raw any) (map[string]any, bool) {
 	controls := map[string]any{}
 	for key, value := range object {
 		switch key {
-		case "seed", "promptExpansionModes", "damageLevels":
+		case "seed", "promptExpansionModes", "damageLevels", "dynamicRange", "dynamicRangeResolutions", "fourKRatios":
 		default:
 			controls[key] = value
 		}
@@ -283,6 +290,51 @@ func normalizeCatalogVideoControls(raw any) (map[string]any, bool) {
 			}
 		}
 		controls["damageLevels"] = levels
+	}
+	if value, present := object["dynamicRange"]; present {
+		ranges, ok := catalogStringList(value, true)
+		if !ok {
+			return nil, false
+		}
+		normalized := make([]string, 0, len(ranges))
+		for _, item := range ranges {
+			lower := strings.ToLower(strings.TrimSpace(item))
+			switch lower {
+			case "sdr", "hdr":
+				normalized = append(normalized, lower)
+			default:
+				return nil, false
+			}
+		}
+		controls["dynamicRange"] = normalized
+	}
+	if value, present := object["dynamicRangeResolutions"]; present {
+		resolutions, ok := catalogStringList(value, true)
+		if !ok {
+			return nil, false
+		}
+		normalized := make([]string, 0, len(resolutions))
+		for _, item := range resolutions {
+			normalized = append(normalized, strings.ToLower(strings.TrimSpace(item)))
+		}
+		controls["dynamicRangeResolutions"] = normalized
+	}
+	if value, present := object["fourKRatios"]; present {
+		ratios, ok := catalogStringList(value, true)
+		if !ok {
+			return nil, false
+		}
+		normalized := make([]string, 0, len(ratios))
+		for _, item := range ratios {
+			upper := strings.ToUpper(strings.TrimSpace(item))
+			switch upper {
+			case "UHD", "DCI":
+				normalized = append(normalized, upper)
+			default:
+				return nil, false
+			}
+		}
+		controls["fourKRatios"] = normalized
 	}
 	return controls, true
 }
@@ -465,6 +517,7 @@ func NormalizeCatalogVideoPricing(raw json.RawMessage) (map[string]any, bool) {
 	var value struct {
 		Currency            string   `json:"currency"`
 		Mode                string   `json:"mode"`
+		MinReferenceSeconds int      `json:"min_reference_seconds"`
 		DisplayLines        []string `json:"display_lines"`
 		ReferenceImage      *float64 `json:"reference_image"`
 		FreeReferenceImages *int     `json:"free_reference_images"`
@@ -488,7 +541,7 @@ func NormalizeCatalogVideoPricing(raw json.RawMessage) (map[string]any, bool) {
 		}
 		return map[string]any{"display_lines": displayLines}, true
 	}
-	if value.Currency != "CNY" || (value.Mode != "tokens" && value.Mode != "seconds" && value.Mode != "kling_v4_seconds") || len(value.Rates) == 0 {
+	if value.Currency != "CNY" || (value.Mode != "tokens" && value.Mode != "seconds" && value.Mode != "combined_seconds" && value.Mode != "kling_v4_seconds") || len(value.Rates) == 0 || value.MinReferenceSeconds < 0 || value.MinReferenceSeconds > 30 {
 		return fallbackDisplayOnly()
 	}
 	rates := map[string]any{}
@@ -506,18 +559,21 @@ func NormalizeCatalogVideoPricing(raw json.RawMessage) (map[string]any, bool) {
 			if rate.ReferenceVideo <= 0 || rate.HDR != 0 {
 				return fallbackDisplayOnly()
 			}
-		case "seconds":
-			if rate.ReferenceVideo != 0 || rate.HDR != 0 {
+		case "combined_seconds":
+			if rate.HDR != 0 {
 				return fallbackDisplayOnly()
 			}
 		}
 		entry := map[string]any{"output": rate.Output, "reference_video": rate.ReferenceVideo}
-		if value.Mode == "kling_v4_seconds" && rate.HDR > 0 {
+		if (value.Mode == "seconds" || value.Mode == "kling_v4_seconds") && rate.HDR > 0 {
 			entry["hdr"] = rate.HDR
 		}
 		rates[resolution] = entry
 	}
 	result := map[string]any{"currency": "CNY", "mode": value.Mode, "rates": rates}
+	if value.MinReferenceSeconds > 0 {
+		result["min_reference_seconds"] = value.MinReferenceSeconds
+	}
 	if invoice := value.ReferenceInvoice; invoice != nil {
 		if value.Mode != "seconds" || invoice.USDCNY < 5 || invoice.USDCNY > 10 || invoice.ReserveUSD <= 0 || invoice.ReserveUSD > 100 || math.IsNaN(invoice.USDCNY) || math.IsInf(invoice.USDCNY, 0) || math.IsNaN(invoice.ReserveUSD) || math.IsInf(invoice.ReserveUSD, 0) {
 			return fallbackDisplayOnly()

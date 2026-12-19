@@ -39,6 +39,7 @@ func Execute(ctx context.Context, input Input) (map[string]any, error) {
 		input.Upscale == nil &&
 		len(input.ReferenceImages) > 0 &&
 		metadataString(input.Metadata, "maskEditMode") == "" &&
+		(input.Metadata == nil || input.Metadata["maskRegion"] == nil) &&
 		runtime.Config != nil
 	if strings.TrimSpace(input.Prompt) == "" && !allowsEmptyGenerationPrompt(input, runtime.Config != nil) && !deferImagePromptCheck {
 		return nil, errors.New("prompt is required")
@@ -52,6 +53,9 @@ func Execute(ctx context.Context, input Input) (map[string]any, error) {
 		input.Config = config
 	} else if strings.TrimSpace(input.Config.ChannelID) != "" {
 		return nil, errors.New("无法解析系统渠道配置")
+	}
+	if input.Mode == "image" && input.Mask == nil && input.Metadata != nil && input.Metadata["maskRegion"] != nil {
+		return prepareMaskRegionExecution(ctx, input, executeConfigured)
 	}
 	if input.Mode == "image" && metadataString(input.Metadata, "maskEditMode") == "local-composite" {
 		return runLocalMaskImageTask(ctx, input, executeConfigured)
@@ -77,12 +81,15 @@ func executeConfigured(ctx context.Context, input Input) (map[string]any, error)
 		return RunSubtitleEraseTask(ctx, input)
 	}
 
-	if input.Mode == "image" && input.Metadata != nil && strings.TrimSpace(metadataString(input.Metadata, "styleProfileJson")) != "" {
-		if runtime.Style == nil {
+	if !isStyleExemptGeneration(input) {
+		hasExplicitStyle := input.Metadata != nil && strings.TrimSpace(metadataString(input.Metadata, "styleProfileJson")) != ""
+		if hasExplicitStyle && runtime.Style == nil {
 			return nil, errors.New("项目画风执行配置无效：画风端口未接入")
 		}
-		if err := runtime.Style.Apply(userID, runtime.Call.ProjectID, &input); err != nil {
-			return nil, err
+		if runtime.Style != nil {
+			if err := runtime.Style.Apply(userID, runtime.Call.ProjectID, &input); err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -332,7 +339,7 @@ func allowsEmptyGenerationPrompt(input Input, authoritativeImageOnly ...bool) bo
 		return true
 	}
 	authoritative := len(authoritativeImageOnly) > 0 && authoritativeImageOnly[0]
-	if input.Mode == "image" && len(input.ReferenceImages) > 0 && metadataString(input.Metadata, "maskEditMode") == "" {
+	if input.Mode == "image" && len(input.ReferenceImages) > 0 && metadataString(input.Metadata, "maskEditMode") == "" && (input.Metadata == nil || input.Metadata["maskRegion"] == nil) {
 		profile := input.ImageCapability
 		if profile == nil && !authoritative && input.Config.CapabilityConfig != nil {
 			profile = input.Config.CapabilityConfig.Image

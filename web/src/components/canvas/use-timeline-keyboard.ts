@@ -1,6 +1,7 @@
 import { useEffect, useRef, type RefObject } from "react";
 
 import { isTextEditableTarget } from "@/lib/backspace-navigation-guard";
+import { getActiveShortcut, matchesShortcutEvent } from "@/stores/use-shortcuts-store";
 
 type UseTimelineKeyboardOptions = {
     open: boolean;
@@ -28,13 +29,17 @@ function isElementVisible(el: HTMLElement): boolean {
     return el.getClientRects().length > 0 && getComputedStyle(el).visibility === "visible";
 }
 
-function isNestedOverlayBlocking(target: EventTarget | null): boolean {
-    if (target instanceof Element && target.closest(".ant-select-dropdown, .ant-dropdown, .ant-popover")) {
+export function isNestedOverlayBlocking(target: EventTarget | null): boolean {
+    // 素材和扩展菜单由 menuOpen 控制，收起动画期间焦点仍可能停留在菜单项。
+    if (target instanceof Element && target.closest(".ant-select-dropdown, .ant-popover")) {
         return true;
     }
     // 素材库/项目资产等上层抽屉或弹窗打开时，不得把按键抢给底层时间线。
-    const openDrawers = document.querySelectorAll<HTMLElement>(".ant-drawer-open");
-    if (Array.from(openDrawers).some(isElementVisible)) return true;
+    // 弹层打开后焦点可能仍在触发按钮或 body，不能只依赖事件目标。
+    const overlays = document.querySelectorAll<HTMLElement>(
+        ".ant-drawer-open, .canvas-timeline-dialog .ant-select-open, .canvas-timeline-dialog .ant-popover-open",
+    );
+    if (Array.from(overlays).some(isElementVisible)) return true;
     const modalWraps = document.querySelectorAll<HTMLElement>(".ant-modal-wrap");
     return Array.from(modalWraps).some(
         (wrap) => !wrap.querySelector(".canvas-timeline-dialog") && isElementVisible(wrap),
@@ -96,7 +101,7 @@ export function useTimelineKeyboard({
                 return;
             }
 
-            if (hasPrimaryMod && !event.altKey && !event.shiftKey && key === "b") {
+            if (matchesShortcutEvent(event, getActiveShortcut("timeline-split"))) {
                 event.preventDefault();
                 event.stopPropagation();
                 if (!event.repeat) callbacksRef.current.onSplitAtPlayhead();
@@ -110,9 +115,7 @@ export function useTimelineKeyboard({
                 return;
             }
 
-            if (hasPrimaryMod || event.altKey) return;
-
-            if (event.code === "Space" || event.key === " ") {
+            if (matchesShortcutEvent(event, getActiveShortcut("timeline-play"))) {
                 if (isInteractiveControlTarget(event.target) || isInteractiveControlTarget(document.activeElement)) return;
                 event.preventDefault();
                 event.stopPropagation();
@@ -120,19 +123,21 @@ export function useTimelineKeyboard({
                 return;
             }
 
-            if (key === "q" && !event.shiftKey) {
+            if (matchesShortcutEvent(event, getActiveShortcut("timeline-trim-left"))) {
                 event.preventDefault();
                 event.stopPropagation();
                 if (!event.repeat) callbacksRef.current.onTrimLeftAtPlayhead();
                 return;
             }
 
-            if (key === "w" && !event.shiftKey) {
+            if (matchesShortcutEvent(event, getActiveShortcut("timeline-trim-right"))) {
                 event.preventDefault();
                 event.stopPropagation();
                 if (!event.repeat) callbacksRef.current.onTrimRightAtPlayhead();
                 return;
             }
+
+            if (hasPrimaryMod || event.altKey) return;
 
             if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
                 if (isInteractiveControlTarget(event.target) || isInteractiveControlTarget(document.activeElement)) return;
@@ -159,4 +164,25 @@ export function useTimelineKeyboard({
             window.removeEventListener("wheel", onWheel);
         };
     }, [open, trackAreaRef]);
+}
+
+export function useTimelineMenuFocus(activeMenu: "media" | "export" | null, trackAreaRef: RefObject<HTMLDivElement | null>) {
+    // 快速按 Esc 时取消延迟聚焦，避免退出动画中的菜单抢走焦点。
+    useEffect(() => {
+        if (!activeMenu) return;
+        const frame = requestAnimationFrame(() => {
+            document.querySelector<HTMLElement>(`.timeline-${activeMenu}-popup [role="menuitem"]:not([aria-disabled="true"])`)?.focus({ preventScroll: true });
+        });
+        const restoreFocus = (event: KeyboardEvent) => {
+            if (event.key !== "Escape" || event.isComposing) return;
+            const dialog = trackAreaRef.current?.closest(".canvas-timeline-dialog");
+            const trigger = dialog?.querySelector<HTMLButtonElement>(`[data-timeline-${activeMenu}-menu]`);
+            requestAnimationFrame(() => trigger?.focus({ preventScroll: true }));
+        };
+        window.addEventListener("keydown", restoreFocus, true);
+        return () => {
+            cancelAnimationFrame(frame);
+            window.removeEventListener("keydown", restoreFocus, true);
+        };
+    }, [activeMenu, trackAreaRef]);
 }

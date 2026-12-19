@@ -1,14 +1,16 @@
 import { QueryClientContext } from "@tanstack/react-query";
-import { lazy, Suspense, useContext, useEffect, type Dispatch, type MutableRefObject, type SetStateAction } from "react";
+import { lazy, Suspense, useContext, useEffect, useMemo, type Dispatch, type MutableRefObject, type SetStateAction } from "react";
 import { App } from "antd";
 import { usePersonalAssetLibrary } from "@/hooks/use-personal-asset-library";
 import { buildEntityCardDraftFromNode, getLiveEntityCardsSnapshot, publishLiveEntityCards, refreshCanvasEntityReferenceNodes } from "@/lib/entity-card";
 import { normalizeDirectorStageSpec } from "@/lib/director-v2/compiler";
 import type { DirectorImageOption } from "@/components/canvas/director-v2/director-v2-workbench";
+import type { MediaRegionQuotePayload } from "@/components/canvas/image-viewer/canvas-media-region-selector";
 import type { AssetPickerMediaKind } from "@/components/assets/asset-library-picker-modal";
 import { useAssetStore } from "@/stores/use-asset-store";
 import { syncNodeSubtitlesToTimeline } from "@/lib/timeline/timeline-build";
 import { applyTimelineSubtitleStyleToNodeStyle } from "@/lib/timeline/timeline-subtitle-presets";
+import { parseStyleProfile } from "@/lib/canvas/style-profile";
 import { CanvasNodeType } from "@/types/canvas";
 import type { useCanvasDocumentState } from "./use-canvas-document-state";
 import type { useCanvasProjectDialogs } from "./use-canvas-project-dialogs";
@@ -78,6 +80,7 @@ export type CanvasProjectEditorDialogsProps = {
     onSearchFocusNode: (nodeId: string) => void;
     onOpenNodePromptPanel?: (nodeId: string) => void;
     onRequestAssistantDraft?: (text: string) => void;
+    onQuoteMediaRegion?: (payload: MediaRegionQuotePayload) => void;
     timeline: {
         project: TimelineProject | null;
         onSave: (next: TimelineProject) => void | Promise<void>;
@@ -87,14 +90,11 @@ export type CanvasProjectEditorDialogsProps = {
         onUploadLocalFiles: (files: File[]) => Promise<TimelineDirectMedia[]>;
         addNodeToTimelineRef: MutableRefObject<((node: CanvasNodeData) => void) | null>;
         addMediaToTimelineRef: MutableRefObject<((media: TimelineDirectMedia) => void) | null>;
-        onCreateAssembledNode: (blob: Blob, title: string) => Promise<CanvasNodeData | null>;
-        onCreateAssembledNodeFromResource?: (input: { resourceId: string; title: string; durationMs?: number; width?: number; height?: number; size?: number; mimeType?: string }) => Promise<CanvasNodeData | null>;
         externalSeekRequest?: { seq: number; timeMs: number; play?: boolean } | null;
         onConsumeExternalSeek?: (seq: number) => void;
     };
     directorOnboardingScope?: string;
     onDeleteNodes: (nodeIds: Set<string>) => void;
-    onOpenAssistant?: () => void;
     onAddDirectorImage?: (image: Awaited<ReturnType<typeof uploadImage>>, title: string, signal: AbortSignal) => Promise<{ assetId?: string; persisted?: boolean } | void>;
     onFlush: () => void | Promise<void>;
     onClearCanvas: () => void;
@@ -129,8 +129,8 @@ function CanvasEntityReferenceSync({ nodes, setNodes }: { nodes: CanvasNodeData[
 
 export function CanvasProjectEditorDialogs({
     projectId, readOnly = false, theme, config, document, dialogs, renderModel, generation,
-    nodeEditor, mediaTools, styles, director, viewport, viewportSize, onFocusNode, onSearchFocusNode, onOpenNodePromptPanel, onRequestAssistantDraft,
-    timeline, onDeleteNodes, onOpenAssistant,
+    nodeEditor, mediaTools, styles, director, viewport, viewportSize, onFocusNode, onSearchFocusNode, onOpenNodePromptPanel, onRequestAssistantDraft, onQuoteMediaRegion,
+    timeline, onDeleteNodes,
     onFlush, onClearCanvas, onSetPrimaryVersion, assets,
 }: CanvasProjectEditorDialogsProps) {
     const { message } = App.useApp();
@@ -142,6 +142,8 @@ export function CanvasProjectEditorDialogs({
             Boolean(node.metadata?.boundEntityVersions?.length),
     );
     const { nodeById, infoNode, previewNode, activeScriptNode, activeDirectorNode, versionCompareNodes } = renderModel;
+    const activeStyleProfileJson = nodes.find((node) => node.metadata?.workflowKind === "styleboard")?.metadata?.styleProfileJson;
+    const activeStyleProfile = useMemo(() => parseStyleProfile(activeStyleProfileJson), [activeStyleProfileJson]);
     const directorImageOptions: DirectorImageOption[] = nodes
         .filter((node) => node.type === CanvasNodeType.Image && (node.metadata?.content || node.metadata?.storageKey))
         .map((node) => {
@@ -233,7 +235,14 @@ export function CanvasProjectEditorDialogs({
             ) : null}
             {dialogs.stylePickerOpen ? (
                 <Suspense fallback={null}>
-                    <CanvasStylePickerModal open value={renderModel.activeStylePresetId} applying={styles.styleApplying} onClose={() => dialogs.setStylePickerOpen(false)} onSelect={styles.selectCanvasStyle} />
+                    <CanvasStylePickerModal
+                        open
+                        value={renderModel.activeStylePresetId}
+                        currentProfile={activeStyleProfile}
+                        applying={styles.styleApplying}
+                        onClose={() => dialogs.setStylePickerOpen(false)}
+                        onSelect={styles.selectCanvasStyle}
+                    />
                 </Suspense>
             ) : null}
             <CanvasNodeInfoModal node={infoNode} open={Boolean(infoNode)} readOnly={readOnly} onClose={() => dialogs.setInfoNodeId(null)} onMetadataChange={readOnly ? undefined : nodeEditor.handleConfigNodeChange} />
@@ -281,8 +290,6 @@ export function CanvasProjectEditorDialogs({
                         onUploadLocalFiles={timeline.onUploadLocalFiles}
                         addNodeToTimelineRef={timeline.addNodeToTimelineRef}
                         addMediaToTimelineRef={timeline.addMediaToTimelineRef}
-                        onCreateAssembledNode={timeline.onCreateAssembledNode}
-                        onCreateAssembledNodeFromResource={timeline.onCreateAssembledNodeFromResource}
                         onRequestAgentEdit={onRequestAssistantDraft}
                     />
                 </Suspense>
@@ -349,13 +356,15 @@ export function CanvasProjectEditorDialogs({
             {dialogs.directorNodeId && activeDirectorNode && !(activeDirectorNode.metadata?.directorSceneId && !activeDirectorNode.metadata?.directorStage) ? (
                 <Suspense
                     fallback={
-                        <div className="fixed inset-0 z-[var(--z-toast)] grid place-items-center px-5" style={{ background: theme.canvas.background, color: theme.node.text }}>
-                            <WorkspaceState icon="loading" title="正在加载 3D 导演片场" description="准备场景、镜头与空间控制。" />
+                        <div className="absolute inset-0 z-[var(--z-popover)] grid place-items-center px-5" style={{ background: theme.canvas.background, color: theme.node.text }}>
+                            <WorkspaceState icon="loading" title="正在加载 3D 导演台" description="准备场景、镜头与空间控制。" />
                         </div>
                     }
                 >
                     <DirectorV2Workbench
+                        key={activeDirectorNode.id}
                         open
+                        nodeId={activeDirectorNode.id}
                         projectId={projectId}
                         spec={normalizeDirectorStageSpec(activeDirectorNode.metadata?.directorStage, activeDirectorNode.title)}
                         theme={theme}
@@ -370,7 +379,6 @@ export function CanvasProjectEditorDialogs({
                         onReconstruct={(mode, srcId) => void director.reconstructDirectorStage(activeDirectorNode.id, mode, srcId)}
                         onExportDrafts={(sequence) => void director.exportDirectorDrafts(activeDirectorNode.id, { sequence })}
                         onCreateCloudPrevisDraft={(model) => director.createCloudPrevisDraft(activeDirectorNode.id, model)}
-                        onAskAssistant={onOpenAssistant ? () => { dialogs.setDirectorNodeId(null); onOpenAssistant(); } : undefined}
                     />
                 </Suspense>
             ) : null}
@@ -405,6 +413,7 @@ export function CanvasProjectEditorDialogs({
                     onOpenNodePromptPanel?.(nodeId);
                 }}
                 onOpenNodeInfo={(nodeId) => dialogs.setInfoNodeId(nodeId)}
+                onQuoteMediaRegion={onQuoteMediaRegion}
                 clearConfirmOpen={dialogs.clearConfirmOpen}
                 onCancelClear={() => dialogs.setClearConfirmOpen(false)}
                 onConfirmClear={onClearCanvas}

@@ -1,5 +1,5 @@
 import { App, Button } from "antd";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { Link, useLocation, useParams, useSearchParams } from "react-router";
 
 import type { CanvasNodeGraphContextValue } from "@/components/canvas/canvas-node-graph-context";
@@ -8,6 +8,10 @@ import { CanvasUploadModal } from "@/components/canvas/canvas-upload-modal";
 import { CloudSyncModal, useCloudSyncAvailable } from "@/components/cloud-sync/CloudSyncModal";
 import { useCanvasCloudSyncIndicator } from "@/components/cloud-sync/use-cloud-sync-indicator";
 import { CanvasOverlayLayerProvider } from "@/components/canvas/canvas-overlay-layer";
+import { CanvasStagePortalProvider } from "@/components/canvas/canvas-stage-portal";
+import { CanvasStageRegionCapture } from "@/components/canvas/canvas-stage-region-capture";
+import { CanvasAgentQuickQuote } from "@/components/canvas/canvas-agent-quick-quote";
+import { useCanvasStageCollab } from "./use-canvas-stage-collab";
 import { usePersonalAssetLibrary } from "@/hooks/use-personal-asset-library";
 import { DEFAULT_DRAWING_ENGINE } from "@/lib/canvas/canvas-drawing-engine";
 import { getContextResourceNodes, buildCanvasAgentMentionReferences } from "@/lib/canvas/canvas-resource-references";
@@ -28,6 +32,8 @@ import { highlightAssistantNodes } from "./canvas-assistant-highlight";
 import { CanvasAgentFollowHud } from "./canvas-agent-follow-hud";
 import { useCanvasAgentFollow } from "./use-canvas-agent-follow";
 import { CanvasAssistantSidebar } from "./canvas-assistant-sidebar";
+import { CanvasGlobalRightToggle } from "./canvas-assistant-header";
+import { useImportShowcaseTemplateBundle } from "@/pages/create/showcase-template-import";
 import type { AssistantComposerRequest } from "./canvas-assistant-director-actions";
 import { parseCanvasNavigationState, shouldAutoFitCanvasOnOpen } from "./canvas-navigation-focus";
 import { useExternalMcpActivityToast } from "@/hooks/use-external-mcp-activity-toast";
@@ -65,14 +71,6 @@ const CONSUMED_HANDOFF_KEYS = new Set<string>();
 
 export default function CanvasPage() {
     useCanvasThemeScope();
-    const [mounted, setMounted] = useState(false);
-
-    useEffect(() => {
-        setMounted(true);
-    }, []);
-
-    if (!mounted) return <CanvasRefreshShell />;
-
     return <InfiniteCanvasPage />;
 }
 
@@ -292,6 +290,13 @@ function InfiniteCanvasPage() {
         closeVersions();
         setAssistantOpen(true);
     }, [closeVersions, exitFocusMode, setAssistantOpen]);
+    const toggleDirectorAssistant = useCallback(() => {
+        if (focusMode || rightPanel !== "assistant") {
+            openAssistant();
+            return;
+        }
+        toggleAssistant();
+    }, [focusMode, openAssistant, rightPanel, toggleAssistant]);
     const composerRequestSeqRef = useRef(0);
     const queuedHandoffKeyRef = useRef<string | null>(null);
     const prevProjectIdRef = useRef(projectId);
@@ -691,6 +696,17 @@ function InfiniteCanvasPage() {
         };
     }, [currentProject?.viewport, fitCanvasContent, internalAssistantEnabled, locateAssistantNodes, location.key, navState.focusNodeIds, navState.fromLaunchpad, navState.openAssistant, nodes.length, nodesRef, projectId, projectLoaded, readOnly, rightPanel, size]);
 
+    const handleImportTemplateBundle = useImportShowcaseTemplateBundle();
+    const stageCollab = useCanvasStageCollab({
+        projectId, previewActive: Boolean(versions.preview),
+        readOnly, internalAssistantEnabled, assistantDockable, openAssistant,
+        composerRequestSeqRef, setPendingComposerRequest, nodeById,
+        activeDirectorNode: renderModel.activeDirectorNode, activeScriptNode: renderModel.activeScriptNode, previewNode: renderModel.previewNode,
+        directorNodeId: dialogs.directorNodeId, characterReferenceNodeId: dialogs.characterReferenceNodeId,
+        timelineOpen: dialogs.timelineOpen, timelineNodeId: dialogs.timelineNodeId,
+        textEditorNodeId: dialogs.textEditorNodeId, drawingNodeId: dialogs.drawingNodeId, subtitleNodeId: dialogs.subtitleNodeId,
+        assistantSelectedNodeIds,
+    });
     if (!projectLoaded && loadError)
         return (
             <main className="flex h-full flex-col items-center justify-center gap-4">
@@ -701,19 +717,29 @@ function InfiniteCanvasPage() {
         );
     if (!projectLoaded) return <CanvasRefreshShell />;
 
+    const assistantPanelOpen = rightPanel === "assistant" && !focusMode && !versions.preview;
+    const floatingRightToggleVisible = Boolean(
+        internalAssistantEnabled && !focusMode && !versions.preview && !assistantPanelOpen && !versions.open && !workflowLibraryOpen,
+    );
+
     return (
         <>
             <a
                 href="#canvas-main"
-                onClick={(event) => {
-                    event.preventDefault();
-                    canvasMainRef.current?.focus();
-                }}
+                onClick={(event) => { event.preventDefault(); canvasMainRef.current?.focus(); }}
                 className="sr-only focus:not-sr-only focus:absolute focus:left-4 focus:top-4 focus:z-[var(--z-toast)] focus:rounded-md focus:border focus:bg-background focus:px-4 focus:py-2 focus:text-sm focus:font-medium focus:shadow-lg"
             >
                 跳转到画布主内容
             </a>
-            <main ref={canvasMainRef} id="canvas-main" data-canvas-readonly={readOnly ? "true" : "false"} tabIndex={-1} className="flex h-full min-h-0 overflow-hidden outline-none" style={{ background: resolvedCanvasAppearance.background, color: theme.node.text }}>
+            <main
+                ref={canvasMainRef}
+                id="canvas-main"
+                data-canvas-readonly={readOnly ? "true" : "false"}
+                data-right-toggle-floating={floatingRightToggleVisible ? "true" : undefined}
+                tabIndex={-1}
+                className="relative flex h-full min-h-0 overflow-hidden outline-none"
+                style={{ background: resolvedCanvasAppearance.background, color: theme.node.text, ["--workspace-right-toggle-reserve" as string]: floatingRightToggleVisible ? "44px" : "0px" } as CSSProperties}
+            >
                 {!focusMode && !versions.preview && shortDramaEnabled && currentProject?.projectId ? (
                     <CanvasProjectSidebar
                         projectId={currentProject.projectId}
@@ -724,8 +750,9 @@ function InfiniteCanvasPage() {
                     />
                 ) : null}
                 <CanvasOverlayLayerProvider>
+                    <CanvasStagePortalProvider value={stageCollab.stagePortalValue}>
                     <div className="canvas-editor-shell relative flex min-w-0 flex-1" data-canvas-editor-panel-open={dialogNode || textEditorNodeId ? "true" : "false"} data-canvas-toolbar-node={toolbarNode?.id || undefined}>
-                        <section data-canvas-editor inert={Boolean(versions.preview)} style={{ visibility: versions.preview ? "hidden" : undefined, opacity: versions.preview ? 0 : undefined }} className="relative min-w-0 flex-1 flex flex-col min-h-0 overflow-hidden">
+                        <section ref={stageCollab.stageSectionRef} data-canvas-editor inert={Boolean(versions.preview)} style={{ visibility: versions.preview ? "hidden" : undefined, opacity: versions.preview ? 0 : undefined }} className="relative min-w-0 flex-1 flex flex-col min-h-0 overflow-hidden">
                             {!focusMode ? (
                                 <CanvasTopBar
                                     syncStatus={<CanvasSyncStatus projectId={projectId} onOpenVersions={openVersions} />}
@@ -740,8 +767,6 @@ function InfiniteCanvasPage() {
                                     timelineOpen={Boolean(dialogs.timelineOpen || dialogs.timelineNodeId)}
                                     onOpenWorkflows={readOnly ? undefined : () => workflowsRef.current?.toggleLibrary()}
                                     workflowsOpen={workflowLibraryOpen}
-                                    assistantOpen={rightPanel === "assistant"}
-                                    onToggleAssistant={internalAssistantEnabled ? toggleAssistant : undefined}
                                     title={displayWorkspaceTitle}
                                     titleDraft={projectMenu.titleDraft}
                                     isTitleEditing={projectMenu.titleEditing}
@@ -851,6 +876,7 @@ function InfiniteCanvasPage() {
                                     selectedNodeIdsRef.current = selection; setSelectedNodeIds(selection); setSelectedConnectionId(null); focusCanvasNode(nodeId);
                                 }}
                                 onRequestAssistantDraft={internalAssistantEnabled && !readOnly ? (text) => requestAssistantDraft(text) : undefined}
+                                onQuoteMediaRegion={internalAssistantEnabled && !readOnly ? stageCollab.requestAssistantMediaRegion : undefined}
                                 timeline={{
                                     project: currentProject?.timeline || null,
                                     onSave: (next) => persistCanvasTimeline(projectId, next),
@@ -860,13 +886,10 @@ function InfiniteCanvasPage() {
                                     onUploadLocalFiles: uploads.uploadTimelineMedia,
                                     addNodeToTimelineRef: timelineAssetInsert.timelineAddNodeRef,
                                     addMediaToTimelineRef: timelineAssetInsert.timelineMediaAddRef,
-                                    onCreateAssembledNode: uploads.createVideoNodeFromBlob,
-                                    onCreateAssembledNodeFromResource: uploads.createVideoNodeFromResource,
                                     externalSeekRequest: timelineSeekRequest,
                                     onConsumeExternalSeek: consumeTimelineSeekRequest,
                                 }}
                                 onDeleteNodes={deleteNodes}
-                                onOpenAssistant={internalAssistantEnabled ? openAssistant : undefined}
                                 onFlush={flushCanvasStorePersistence}
                                 onClearCanvas={clearCanvas}
                                 onSetPrimaryVersion={setPrimaryVersion}
@@ -885,10 +908,33 @@ function InfiniteCanvasPage() {
                                     onInsertFolder: timelineAssetInsert.projectAssetScope === "canvas" ? handleProjectFolderInsert : undefined,
                                 }}
                             />
+                            <div
+                                ref={stageCollab.setStagePortalHost}
+                                data-canvas-stage-portal="true"
+                                className="pointer-events-none absolute inset-0 z-[var(--z-popover)] overflow-hidden"
+                            />
+                            <CanvasStageRegionCapture
+                                active={Boolean(stageCollab.stageCaptureActive && !readOnly && !versions.preview)}
+                                stageRootRef={stageCollab.stageSectionRef}
+                                nodeById={nodeById}
+                                onQuoteRegion={stageCollab.requestAssistantMediaRegion}
+                                onExit={stageCollab.closeStageCapture}
+                            />
                         </section>
                         {versions.preview ? <CanvasVersionPreview key={versions.preview.key} preview={versions.preview} busy={versions.restoring || versions.confirming} onReturn={versions.returnToCurrent} onShowVersions={versions.show} /> : null}
                     </div>
+                    </CanvasStagePortalProvider>
                 </CanvasOverlayLayerProvider>
+                <CanvasAgentQuickQuote
+                    enabled={Boolean(projectLoaded && !readOnly && internalAssistantEnabled && !versions.preview)}
+                    workspaceRootRef={canvasMainRef}
+                    resolveFallbackContext={stageCollab.resolveFallbackContext}
+                    onToggleAssistant={toggleDirectorAssistant}
+                    onToggleStageCapture={stageCollab.toggleStageCapture}
+                    onQuoteToAssistant={stageCollab.requestAssistantQuote}
+                    onInsertSelectedNodes={requestAssistantNodeDrop}
+                    onFocusAssistant={stageCollab.focusAssistantComposer}
+                />
                 {rightPanel === "assistant" && !focusMode && !versions.preview ? (
                     <CanvasAssistantSidebar
                         proposalFeedback={assistantProposalFeedback}
@@ -898,6 +944,7 @@ function InfiniteCanvasPage() {
                         nodes={nodes}
                         canvasTitle={displayWorkspaceTitle}
                         dockable={assistantDockable}
+                        modalAbove={uploads.uploadModalOpen}
                         readOnly={readOnly}
                         handoffFromLaunchpad={Boolean(navState.fromLaunchpad && navState.launchpadSubmission)}
                         handoffKey={location.key}
@@ -907,14 +954,17 @@ function InfiniteCanvasPage() {
                         onLocateNodes={locateAssistantNodes}
                         onRunProposal={runAssistantProposal}
                         onOpenModelSettings={() => navigateToSettings({ section: "models" })}
+                        onImportTemplateBundle={readOnly ? undefined : handleImportTemplateBundle}
                         pendingComposerRequest={pendingComposerRequest}
                         onConsumeComposerRequest={consumePendingComposerRequest}
                         nodeDropActive={assistantDropActive}
+                        stageCaptureActive={stageCollab.stageCaptureActive}
+                        onToggleStageCapture={stageCollab.toggleStageCapture}
                         onSetPrimaryVersion={readOnly ? undefined : setPrimaryVersion}
                         onSetBatchPrimary={readOnly ? undefined : mediaSelection.nodeEditor.setBatchPrimary}
                     />
                 ) : null}
-                <CanvasVersionHistory history={versions} />
+                <CanvasVersionHistory history={versions} modalAbove={uploads.uploadModalOpen} />
                 <CanvasWorkflowWorkspace
                     key={projectId}
                     ref={workflowsRef}
@@ -927,6 +977,7 @@ function InfiniteCanvasPage() {
                     onOpenChange={(open) => { setWorkflowLibraryOpen(open); if (open) { assistant.setOpen(false); versions.close(); } }}
                     onInstantiate={workflowInstances.add}
                 />
+                {floatingRightToggleVisible ? <CanvasGlobalRightToggle expanded={false} onToggle={toggleAssistant} /> : null}
             </main>
             <CloudSyncModal
                 open={cloudSyncOpen}

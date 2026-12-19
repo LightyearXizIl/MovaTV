@@ -74,8 +74,10 @@ type FullUpdate struct {
 	TaskCompletionSoundVolume *int                `json:"taskCompletionSoundVolume,omitempty"`
 	TaskWorkerConcurrency     *int                `json:"taskWorkerConcurrency,omitempty"`
 	CloudSyncConcurrency      *int                `json:"cloudSyncConcurrency,omitempty"`
-	VideoDefaultAudio         *string             `json:"videoDefaultAudio,omitempty"`
-	AutoDownloadEnabled       *bool               `json:"autoDownloadEnabled,omitempty"`
+	VideoDefaultAudio             *string             `json:"videoDefaultAudio,omitempty"`
+	ShowHomeShowcase              *bool               `json:"showHomeShowcase,omitempty"`
+	AssistantDefaultAutoBudgetCny *int                `json:"assistantDefaultAutoBudgetCny,omitempty"`
+	AutoDownloadEnabled           *bool               `json:"autoDownloadEnabled,omitempty"`
 	AutoDownloadDirectory     *string             `json:"autoDownloadDirectory,omitempty"`
 	AutoDownloadUpdates       *bool               `json:"autoDownloadUpdates,omitempty"`
 	CloseWindowBehavior       *string             `json:"closeWindowBehavior,omitempty"`
@@ -100,6 +102,8 @@ func (u FullUpdate) HasPreferencePatch() bool {
 		u.TaskWorkerConcurrency != nil ||
 		u.CloudSyncConcurrency != nil ||
 		u.VideoDefaultAudio != nil ||
+		u.ShowHomeShowcase != nil ||
+		u.AssistantDefaultAutoBudgetCny != nil ||
 		u.AutoDownloadEnabled != nil ||
 		u.AutoDownloadDirectory != nil ||
 		u.AutoDownloadUpdates != nil ||
@@ -122,8 +126,10 @@ func (u FullUpdate) PreferencePatch() Patch {
 		TaskCompletionSoundVolume: u.TaskCompletionSoundVolume,
 		TaskWorkerConcurrency:     u.TaskWorkerConcurrency,
 		CloudSyncConcurrency:      u.CloudSyncConcurrency,
-		VideoDefaultAudio:         u.VideoDefaultAudio,
-		AutoDownloadEnabled:       u.AutoDownloadEnabled,
+		VideoDefaultAudio:             u.VideoDefaultAudio,
+		ShowHomeShowcase:              u.ShowHomeShowcase,
+		AssistantDefaultAutoBudgetCny: u.AssistantDefaultAutoBudgetCny,
+		AutoDownloadEnabled:           u.AutoDownloadEnabled,
 		AutoDownloadCustomDir:     u.AutoDownloadDirectory,
 		AutoDownloadUpdates:       u.AutoDownloadUpdates,
 		CloseWindowBehavior:       u.CloseWindowBehavior,

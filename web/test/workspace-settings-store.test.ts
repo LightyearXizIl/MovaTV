@@ -90,6 +90,7 @@ describe("useWorkspaceSettingsStore", () => {
         (globalThis as Record<string, unknown>).localStorage = storage;
         (globalThis as Record<string, unknown>).window = {
             localStorage: storage,
+            matchMedia: () => ({ matches: false }),
             dispatchEvent: () => true,
             addEventListener: () => {},
             removeEventListener: () => {},
@@ -98,6 +99,7 @@ describe("useWorkspaceSettingsStore", () => {
 
     afterEach(() => {
         useWorkspaceSettingsStore.setState({
+            failedSettings: initialStoreState.failedSettings,
             loaded: initialStoreState.loaded,
             revision: initialStoreState.revision,
             preferences: initialStoreState.preferences,
@@ -122,6 +124,7 @@ describe("useWorkspaceSettingsStore", () => {
         expect(state.revision).toBe(3);
         expect(state.backendAutoDownload).toBe(true);
         expect(state.preferences.videoDefaultAudio).toBe("on");
+        expect(state.preferences.showHomeShowcase).toBe(true);
         expect(useThemeStore.getState().preference).toBe("light");
         expect(getTaskCompletionSoundEnabled()).toBe(true);
         expect(getTaskCompletionSoundPreset()).toBe("glass");
@@ -142,9 +145,11 @@ describe("useWorkspaceSettingsStore", () => {
         expect(useWorkspaceSettingsStore.getState().preferences.videoDefaultAudio).toBe("on");
         expect(useThemeStore.getState().preference).toBe("light");
 
-        useWorkspaceSettingsStore.getState().applySnapshot(makeSnapshot(1, { theme: "dark", videoDefaultAudio: "off", taskCompletionSoundVolume: 0, taskWorkerConcurrency: 0 }), { allowRevisionReset: true });
+        useWorkspaceSettingsStore.getState().applySnapshot(makeSnapshot(1, { theme: "dark", videoDefaultAudio: "off", showHomeShowcase: false, taskCompletionSoundVolume: 0, taskWorkerConcurrency: 0 }), { allowRevisionReset: true });
         expect(useWorkspaceSettingsStore.getState().revision).toBe(1);
         expect(useWorkspaceSettingsStore.getState().preferences.videoDefaultAudio).toBe("off");
+        expect(useWorkspaceSettingsStore.getState().preferences.showHomeShowcase).toBe(false);
+        expect(scopedLocalStorage.getItem("beeftv.showHomeShowcase")).toBe("0");
         expect(useThemeStore.getState().preference).toBe("dark");
         expect(getTaskCompletionSoundVolume()).toBe(0);
         expect(useWorkspaceSettingsStore.getState().preferences.taskWorkerConcurrency).toBe(24);
@@ -263,32 +268,62 @@ describe("useWorkspaceSettingsStore", () => {
         }
     });
 
+    test("rapid settings changes survive failed saves and intermediate server snapshots", async () => {
+        const original = apiClient.request;
+        const store = useWorkspaceSettingsStore.getState();
+        store.applySnapshot(makeSnapshot(1));
+        let count = 0;
+        apiClient.request = (async () => {
+            if (++count === 1) throw new Error("first save failed");
+            return { data: { code: 0, data: makeSnapshot(3, { theme: "system", taskCompletionSound: false }) } };
+        }) as typeof apiClient.request;
+        try {
+            const first = store.updateSettings({ theme: "dark", videoDefaultAudio: "off" });
+            const second = store.updateSettings({ theme: "system" });
+            store.applySnapshot(makeSnapshot(2, { taskCompletionSound: false }));
+            expect(useThemeStore.getState().preference).toBe("system");
+            expect(await first).toBeNull();
+            expect(useThemeStore.getState().preference).toBe("system");
+            expect((await second)?.revision).toBe(3);
+            expect([...useWorkspaceSettingsStore.getState().failedSettings]).toEqual(["videoDefaultAudio"]);
+            expect(useWorkspaceSettingsStore.getState().preferences).toMatchObject({
+                theme: "system", taskCompletionSound: false, videoDefaultAudio: "on",
+            });
+        } finally {
+            apiClient.request = original;
+        }
+    });
+
     test("failed updateSettings rolls back optimistic preferences and local caches", async () => {
-        const origPatch = apiClient.patch;
+        const origPatch = apiClient.request;
         useWorkspaceSettingsStore.setState({ loaded: false, revision: 0 });
         useWorkspaceSettingsStore.getState().applySnapshot(makeSnapshot(1, {
             autoDownloadEnabled: false,
             videoDefaultAudio: "model",
+            showHomeShowcase: true,
             theme: "dark",
             taskWorkerConcurrency: 24,
         }));
-        apiClient.patch = (() => Promise.reject(new Error("network down"))) as typeof apiClient.patch;
+        apiClient.request = (() => Promise.reject(new Error("network down"))) as typeof apiClient.request;
         try {
             const result = await useWorkspaceSettingsStore.getState().updateSettings({
                 autoDownloadEnabled: true,
                 videoDefaultAudio: "on",
+                showHomeShowcase: false,
                 theme: "light",
                 taskWorkerConcurrency: 60,
             });
             expect(result).toBeNull();
             expect(useWorkspaceSettingsStore.getState().preferences.autoDownloadEnabled).toBe(false);
             expect(useWorkspaceSettingsStore.getState().preferences.videoDefaultAudio).toBe("model");
+            expect(useWorkspaceSettingsStore.getState().preferences.showHomeShowcase).toBe(true);
+            expect(scopedLocalStorage.getItem("beeftv.showHomeShowcase")).toBe("1");
             expect(useWorkspaceSettingsStore.getState().preferences.theme).toBe("dark");
             expect(useWorkspaceSettingsStore.getState().preferences.taskWorkerConcurrency).toBe(24);
             expect(getAutoDownloadGeneratedMedia()).toBe(false);
             expect(useThemeStore.getState().preference).toBe("dark");
         } finally {
-            apiClient.patch = origPatch;
+            apiClient.request = origPatch;
         }
     });
 });

@@ -218,11 +218,11 @@ func TestNilAssistantScopeDoesNotFilterCatalog(t *testing.T) {
 	agentops.RegisterDefaultOps(registry)
 	var typedNil *agentops.AssistantScope
 	listed := registry.List(agentops.Caller{Kind: agentops.CallerManual, Scope: typedNil})
-	if len(listed) != 115 {
+	if len(listed) != 119 {
 		t.Fatalf("空指针范围不应收窄目录，得到 %d", len(listed))
 	}
 	empty := registry.List(agentops.AssistantCaller(&agentops.AssistantScope{}, false))
-	if len(empty) != 105 {
+	if len(empty) != 109 {
 		t.Fatalf("空助手范围应只露出助手集合，得到 %d", len(empty))
 	}
 	if got := registry.List(agentops.AssistantCaller(nil, false)); len(got) != 0 {
@@ -233,7 +233,7 @@ func TestNilAssistantScopeDoesNotFilterCatalog(t *testing.T) {
 func TestReferenceBindingCatalogPermissionModes(t *testing.T) {
 	registry := agentops.NewRegistry(nil, nil)
 	agentops.RegisterDefaultOps(registry)
-	for mode, want := range map[string]int{"read-only": 48, "canvas": 105, "full-access": 109} {
+	for mode, want := range map[string]int{"read-only": 48, "canvas": 109, "full-access": 113} {
 		descriptors := registry.List(agentops.AssistantCaller(&agentops.AssistantScope{PermissionMode: mode}, false))
 		if len(descriptors) != want {
 			t.Fatalf("%s catalog=%d want=%d", mode, len(descriptors), want)
@@ -332,5 +332,42 @@ func TestReadOnlyModeAllowsLocalTranscribeAndDeniesCloudTranscribe(t *testing.T)
 	}
 	if opErr := agentops.AsError(err); opErr.Code != agentops.CodePermissionDenied || opErr.Reason != "scope_denied" {
 		t.Fatalf("拒绝原因应为 permission_denied/scope_denied，得到 %v", err)
+	}
+}
+
+func TestAssistantScopeMediaResourceViaProjectReferenceDoesNotWidenFileReadOrAssetCheck(t *testing.T) {
+	scope := &agentops.AssistantScope{
+		CanvasID:    "canvas-a",
+		AssetIDs:    map[string]bool{"asset-ok": true},
+		ResourceIDs: map[string]bool{"res-chat": true},
+		ProjectReference: func(kind, id string) error {
+			if kind == "resource" && id == "res-entity-rep" {
+				return nil
+			}
+			return operations.PermissionDenied("scope_denied", "not linked")
+		},
+	}
+	for _, opID := range []string{"media.overview", "media.inspect", "media.check", "media.review", "media.analyze_facts", "media.transcribe"} {
+		op := registeredScopeOp(t, opID)
+		if err := scope.Allows(op, json.RawMessage(`{"canvasId":"canvas-a","resourceId":"res-entity-rep"}`)); err != nil {
+			t.Fatalf("%s should allow project-verified resourceId: %v", opID, err)
+		}
+		if err := scope.Allows(op, json.RawMessage(`{"canvasId":"canvas-a","resourceId":"res-unrelated"}`)); err == nil {
+			t.Fatalf("%s must deny unverified resourceId", opID)
+		}
+		if err := scope.Allows(op, json.RawMessage(`{"canvasId":"canvas-a","assetId":"asset-forbidden","resourceId":"res-entity-rep"}`)); err == nil {
+			t.Fatalf("%s must not bypass unauthorized assetId when resourceId is also provided", opID)
+		}
+		if err := scope.Allows(op, json.RawMessage(`{"canvasId":"canvas-a","nodeId":"n1","assetId":"asset-ok"}`)); err == nil {
+			t.Fatalf("%s must still deny ambiguous nodeId+assetId", opID)
+		}
+	}
+	// file.read MUST stay strictly scoped to chat-attached s.ResourceIDs, never widened by ProjectReference("resource").
+	fileReadOp := registeredScopeOp(t, "file.read")
+	if err := scope.Allows(fileReadOp, json.RawMessage(`{"resourceId":"res-entity-rep"}`)); err == nil {
+		t.Fatal("file.read must remain denied for resources only authorized via ProjectReference")
+	}
+	if err := scope.Allows(fileReadOp, json.RawMessage(`{"resourceId":"res-chat"}`)); err != nil {
+		t.Fatalf("file.read should still allow chat-attached resourceId: %v", err)
 	}
 }

@@ -1,9 +1,9 @@
 import { Component, useEffect, useMemo, useRef, useState, type ComponentType, type CSSProperties, type ErrorInfo, type ReactNode, type RefObject } from "react";
-import { AlertCircle, BookOpenCheck, Image as ImageIcon, LoaderCircle, Music2, Pencil, Play, RefreshCw, Video } from "lucide-react";
+import { AlertCircle, BookOpenCheck, Image as ImageIcon, LoaderCircle, Music2, Palette, Pencil, Play, RefreshCw, Video } from "lucide-react";
 
 import { CanvasNodeVideoPlayer } from "./canvas-node-video-player";
 import { CachedResourceImage } from "@/components/cached-resource-image";
-import { CANVAS_UPSCALE_NODE_HINT, canvasUpscaleHintFontSize } from "@/constant/canvas";
+import { NODE_DEFAULT_SIZE } from "@/constant/canvas";
 import { usesCanvasCustomNodeContent } from "@/lib/canvas/canvas-node-content-policy";
 import { explainGenerationError } from "@/lib/generation-error";
 import { canvasNodeOperation } from "@/lib/operation-progress";
@@ -131,12 +131,9 @@ export function CanvasNodeContent(props: CanvasNodeContentProps) {
     const runtimeStatuses = usePluginStore((state) => state.runtimeStatuses);
     const operation = useOperationProgress(state => canvasNodeOperation(state.entries, props.projectId, props.node.id, props.node.metadata?.taskId));
     if (props.node.type === CanvasNodeType.Upscale) {
-        return (
-            <span className="pointer-events-none select-none leading-none" style={{
-                color: props.theme.node.muted,
-                fontSize: canvasUpscaleHintFontSize(props.node.width, props.scale ?? 1),
-            }}>
-                {CANVAS_UPSCALE_NODE_HINT}
+        return props.renderNodeContent?.(props.node) ?? (
+            <span className="pointer-events-none select-none text-sm" style={{ color: props.theme.node.muted }}>
+                {NODE_DEFAULT_SIZE[CanvasNodeType.Upscale].title}
             </span>
         );
     }
@@ -178,7 +175,7 @@ export function CanvasNodeContent(props: CanvasNodeContentProps) {
                         nodeId={props.node.id}
                         projectId={props.projectId}
                         selected={Boolean(props.selected)}
-                        theme={props.theme.canvas.background === "#f0f0f0" ? "light" : "dark"}
+                        theme={props.theme.mode}
                         canvasTheme={props.theme}
                         host={getActivePluginHost(ownerPluginId)}
                         data={props.node.metadata?.pluginData ?? {}}
@@ -345,10 +342,26 @@ function TextContent({ node, theme, projectId, readOnly, isEditingContent, texta
     const textStyle = { fontSize: `${fontSize}px`, lineHeight: `${Math.round(fontSize * 1.65)}px`, color: theme.node.text, boxSizing: "border-box" } as CSSProperties;
     const richTextHTML = useMemo(() => canvasRichTextHTML(node.metadata?.richText), [node.metadata?.richText]);
     const hasReversePromptBar = Boolean(node.metadata?.videoReversePrompt?.factIR);
+    const isStyleBoard = node.metadata?.workflowKind === "styleboard";
 
     return (
-        <div className={`flex h-full w-full flex-col overflow-hidden ${hasReversePromptBar ? "pt-0" : "pt-10"}`}>
+        <div className={`flex h-full w-full flex-col overflow-hidden ${hasReversePromptBar ? "pt-0" : isStyleBoard ? "pt-4" : "pt-10"}`}>
             {hasReversePromptBar ? <CanvasReversePromptBar node={node} theme={theme} projectId={projectId} readOnly={readOnly} /> : null}
+            {isStyleBoard ? (
+                <div className="mb-2 flex shrink-0 items-center gap-1.5 px-4">
+                    <span
+                        className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[var(--fs-label)] font-medium leading-4"
+                        style={{
+                            borderColor: theme.toolbar.border,
+                            background: theme.toolbar.panel,
+                            color: theme.node.muted,
+                        }}
+                    >
+                        <Palette className="size-3 shrink-0" aria-hidden="true" />
+                        <span>全画布自动生效 · 无需连线</span>
+                    </span>
+                </div>
+            ) : null}
             <div className="min-h-0 flex-1 overflow-hidden">
             {isEditingContent ? (
                 <CanvasResourceMentionTextarea
@@ -713,7 +726,7 @@ export function InactiveVideoPreview({ node, theme, onPlay, hoverEnabled = true,
                 loading="lazy"
                 decoding="async"
                 draggable={false}
-                className="pointer-events-none size-full select-none object-contain"
+                className="canvas-node-media-reveal pointer-events-none size-full select-none object-contain"
                 onLoadError={serverPosterUrl ? () => {
                     setFailedServerPoster({ sourceKey, url: serverPosterUrl });
                 } : undefined}
@@ -830,7 +843,7 @@ function ImageContent({ node, theme, scale = 1, isBatchRoot, batchCount, batchPr
                                 </button>
                             </div>
                         </div>
-                    ) : url ? <img src={url} alt={node.title} loading="lazy" decoding="async" draggable={false} onDragStart={(event) => event.preventDefault()} onError={fail} onLoad={(event) => fitToImage(event.currentTarget)} style={liveColorGradeFilter ? { filter: liveColorGradeFilter } : undefined} className={`pointer-events-none block h-full w-full select-none ${node.metadata?.freeResize ? "object-fill" : "object-contain"}`} /> : <div role="status" aria-label="正在加载图片" className="grid size-full place-items-center" style={{ background: theme.node.fill, color: theme.node.muted }}><span data-canvas-live-scale style={{ transform: "scale(var(--canvas-live-inverse-scale, 1))" }}>{loading ? <LoaderCircle className="size-5 animate-spin" /> : <ImageIcon className="size-5" />}</span></div>}
+                    ) : url ? <img src={url} alt={node.title} loading="lazy" decoding="async" draggable={false} onDragStart={(event) => event.preventDefault()} onError={fail} onLoad={(event) => fitToImage(event.currentTarget)} style={liveColorGradeFilter ? { filter: liveColorGradeFilter } : undefined} className={`canvas-node-media-reveal pointer-events-none block h-full w-full select-none ${node.metadata?.freeResize ? "object-fill" : "object-contain"}`} /> : <div role="status" aria-label="正在加载图片" className="grid size-full place-items-center" style={{ background: theme.node.fill, color: theme.node.muted }}><span data-canvas-live-scale style={{ transform: "scale(var(--canvas-live-inverse-scale, 1))" }}>{loading ? <LoaderCircle className="size-5 animate-spin" /> : <ImageIcon className="size-5" />}</span></div>}
                     {node.metadata?.providerAsset && !compactStatus ? (
                         <span
                             className="pointer-events-none absolute bottom-2 left-2 max-w-[calc(100%-16px)] truncate rounded-[var(--r-sm)] bg-black/80 px-2 py-0.5 text-[var(--fs-label)] font-medium text-white"

@@ -423,11 +423,11 @@
 .canvas-assistant-autoconfirm-menu {
     display: flex;
     flex-direction: column;
-    gap: 4px;
-    width: min(268px, calc(100vw - 40px));
+    gap: 2px;
+    width: min(228px, calc(100vw - 40px));
 }
 .canvas-assistant-launchpad-menu-anchor .canvas-assistant-autoconfirm-menu {
-    width: min(268px, calc(100cqw - 90px));
+    max-width: calc(100cqw - 90px);
 }
 
 :is(.canvas-assistant-autoconfirm-menu, .canvas-assistant-model-effort-menu, .studio-style-popover) {
@@ -449,8 +449,9 @@
     justify-content: space-between;
     gap: 8px;
     margin-top: 4px;
-    padding: 8px 4px 2px;
-    border-top: 1px solid var(--border);
+    padding: 8px 10px 2px;
+    border-top: 1px solid var(--workspace-overlay-divider, var(--border));
+    flex-wrap: wrap;
     font-size: 12px;
 }
 .canvas-assistant-edit-scope-label,
@@ -512,33 +513,17 @@
     justify-content: space-between;
     gap: 8px;
     width: 100%;
-    padding: 6px 8px;
     border: 0;
-    border-radius: var(--r-sm);
     background: transparent;
     color: var(--foreground);
-    font-size: 12px;
-    line-height: 18px;
+    font-weight: 500;
     text-align: left;
-    cursor: pointer;
-    transition: background-color 120ms ease;
 }
-.canvas-assistant-autoconfirm-option:hover:not(:disabled) { background: var(--surface-hover); }
-.canvas-assistant-autoconfirm-option:disabled { opacity: 0.45; cursor: not-allowed; }
-.canvas-assistant-autoconfirm-option[aria-pressed="true"] { background: var(--control-selected-bg); font-weight: 500; }
-.canvas-assistant-mode-copy {
-    display: flex;
-    flex-direction: column;
-    gap: 1px;
-    min-width: 0;
-}
-.canvas-assistant-mode-title {
+.canvas-assistant-autoconfirm-option:disabled { opacity: 0.45; }
+.canvas-assistant-autoconfirm-option > svg { flex: none; }
+.canvas-assistant-autoconfirm-option[aria-expanded="true"] > .lucide-chevron-down { transform: rotate(180deg); }
+.canvas-assistant-budget-summary {
     font-size: 12px;
-    line-height: 17px;
-    color: var(--foreground);
-}
-.canvas-assistant-autoconfirm-option-desc {
-    font-size: 11px;
     color: var(--muted-foreground);
     font-variant-numeric: tabular-nums;
 }
@@ -714,13 +699,13 @@
 }
 
 .dark .canvas-assistant-composer[data-variant="studio"] {
-    --canvas-editor-placeholder-opacity: 0.7;
-    border-color: #ffffff36;
-    background: #151515;
+    --canvas-editor-placeholder-opacity: 0.76;
+    border-color: var(--ui-edge);
+    background: var(--ui-panel);
 }
 
 .dark .canvas-assistant-composer[data-studio-launchpad="true"] {
-    background: #151515e6;
+    background: color-mix(in srgb, var(--ui-panel) 90%, transparent);
 }
 
 .canvas-assistant-composer[data-variant="studio"]:focus-within {
@@ -728,23 +713,23 @@
 }
 
 .dark .canvas-assistant-composer[data-variant="studio"]:is(:has(.canvas-assistant-input:focus-within), [data-node-drop-active="true"]) {
-    border-color: #ffffffa6;
+    border-color: var(--ui-focus);
 }
 
 .dark .canvas-assistant-composer[data-variant="studio"][data-node-drop-active="true"] {
-    background: #242424;
+    background: var(--ui-hover);
 }
 
 .canvas-assistant-composer[data-variant="studio"] > .canvas-assistant-composer-main {
     display: flex;
     flex-direction: column;
     min-width: 0;
-    gap: 10px;
+    gap: 7px;
 }
 
 .canvas-assistant-composer[data-variant="studio"] .canvas-assistant-input {
     position: relative;
-    min-height: var(--assistant-composer-input-min, 62px);
+    min-height: var(--assistant-composer-input-min, 52px);
 }
 
 .canvas-assistant-studio-add {
@@ -754,9 +739,17 @@
     width: 28px;
     height: 28px;
     padding: 0;
+    border: 0;
     border-radius: 50%;
     background: var(--surface-hover, var(--muted));
     color: var(--user-ink-muted, var(--muted-foreground));
+    cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease;
+}
+
+.canvas-assistant-studio-add[data-active="true"] {
+    background: color-mix(in srgb, var(--primary) 18%, transparent);
+    color: var(--primary);
 }
 
 .canvas-assistant-studio-add:is(:hover:not(:disabled), [aria-expanded="true"]) {
@@ -782,8 +775,14 @@
 
 .canvas-assistant-composer[data-variant="studio"] .canvas-assistant-context {
     margin: 0;
-    padding: 0 2px;
+    padding: 2px 2px 0;
     background: transparent;
+    opacity: 0.66;
+    transition: opacity 140ms ease;
+}
+
+.canvas-assistant-composer[data-variant="studio"] .canvas-assistant-context:hover {
+    opacity: 1;
 }
 
 .canvas-assistant-composer[data-variant="studio"] .canvas-assistant-composer-actions {
@@ -817,10 +816,10 @@
 }
 
 .dark .canvas-assistant-composer[data-variant="studio"] .canvas-assistant-send.ant-btn:not(:disabled) {
-    --user-action-bg: #f5f5f5;
-    --user-action-bg-hover: #e8e8e8;
-    --user-action-bg-active: #d9d9d9;
-    --user-action-foreground: #171717;
+    --user-action-bg: var(--ui-ink);
+    --user-action-bg-hover: var(--ui-action-hover);
+    --user-action-bg-active: var(--ui-action-pressed);
+    --user-action-foreground: var(--ui-inverse);
     border-color: transparent;
     background: var(--user-action-bg);
     color: var(--user-action-foreground);

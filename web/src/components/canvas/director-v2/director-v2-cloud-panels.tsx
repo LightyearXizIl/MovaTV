@@ -1,18 +1,17 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Box, Clapperboard, Film, Layers, Loader2, Sparkles } from "lucide-react";
+import { Box, Cloud, Cpu, Film, Loader2, RefreshCw, Sparkles } from "lucide-react";
 
 import type { CanvasTheme } from "@/lib/canvas-theme";
-import type { DirectorStageSpec, StageProp } from "@/lib/director-v2/types";
+import { STAGE_TEMPLATES } from "@/lib/director-v2/presets";
+import { templatePropsFor } from "@/lib/director-v2/compiler";
+import type { DirectorStageSpec, ReconstructionMode, StageProp } from "@/lib/director-v2/types";
 import { useConfigStore } from "@/stores/use-config-store";
 import {
-    applyMultiCutPreset,
     CLOUD_HY3D_MODELS,
     CLOUD_PREVIS_MODELS,
     generateDirectorCloud3DProp,
-    MULTI_CUT_PRESETS,
     type CloudHy3DModelId,
     type CloudPrevisModelId,
-    type MultiCutPresetId,
 } from "@/services/api/director-cloud";
 
 export type DirectorCloudImageOption = {
@@ -22,60 +21,55 @@ export type DirectorCloudImageOption = {
     url?: string;
 };
 
-type DirectorV2CloudPanelsProps = {
-    projectId: string;
-    spec: DirectorStageSpec;
-    theme: CanvasTheme;
-    imageOptions: DirectorCloudImageOption[];
-    exportSequence: boolean;
-    readOnly?: boolean;
-    onToggleExportSequence: (next: boolean) => void;
-    onChangeSpec: (next: DirectorStageSpec) => void;
-    onAppendProp?: (prop: StageProp) => void;
-    onCreateCloudPrevisDraft?: (model: CloudPrevisModelId) => void;
+export type DirectorCloudPropController = {
+    hy3dModel: CloudHy3DModelId;
+    setHy3dModel: (model: CloudHy3DModelId) => void;
+    propInputMode: "prompt" | "image";
+    setPropInputMode: (mode: "prompt" | "image") => void;
+    propPrompt: string;
+    setPropPrompt: (prompt: string) => void;
+    propImageNodeId: string;
+    setPropImageNodeId: (nodeId: string) => void;
+    enablePbr: boolean;
+    setEnablePbr: (next: boolean) => void;
+    generatingProp: boolean;
+    confirmingProp: boolean;
+    setConfirmingProp: (next: boolean) => void;
+    propNotice: string | null;
+    propError: string | null;
+    handleGenerateProp: () => Promise<void>;
 };
 
-export function DirectorV2CloudPanels({
+export function useDirectorCloudProp({
     projectId,
     spec,
-    theme,
     imageOptions,
-    exportSequence,
-    readOnly = false,
-    onToggleExportSequence,
+    readOnly,
     onChangeSpec,
     onAppendProp,
-    onCreateCloudPrevisDraft,
-}: DirectorV2CloudPanelsProps) {
-    const channels = useConfigStore((s) => s.config.channels);
-    const catalogPrevisIds = useMemo(() => {
-        const ids = new Set<string>();
-        for (const ch of channels || []) {
-            for (const m of ch.models || []) {
-                const raw = typeof m === "string" ? m : String((m as { id?: string })?.id || "");
-                const clean = raw.includes("/") ? raw.slice(raw.lastIndexOf("/") + 1) : raw;
-                if (clean.toLowerCase().includes("previs")) ids.add(clean);
-            }
-        }
-        return ids;
-    }, [channels]);
-    const previsModelOptions = useMemo(() => {
-        if (catalogPrevisIds.size === 0) return CLOUD_PREVIS_MODELS;
-        const matched = CLOUD_PREVIS_MODELS.filter((m) => catalogPrevisIds.has(m.id));
-        return matched.length > 0 ? matched : CLOUD_PREVIS_MODELS;
-    }, [catalogPrevisIds]);
-
-    const [previsModel, setPrevisModel] = useState<CloudPrevisModelId>(previsModelOptions[0]?.id || "wand-vega-previs-1.0-flash");
-    const [hy3dModel, setHy3dModel] = useState<CloudHy3DModelId>("hy-3d-3.6-flash");
-    const [propInputMode, setPropInputMode] = useState<"prompt" | "image">("prompt");
-    const [propPrompt, setPropPrompt] = useState("");
-    const [propImageNodeId, setPropImageNodeId] = useState(spec.stage.sourceImageNodeId || imageOptions[0]?.nodeId || "");
+}: {
+    projectId: string;
+    spec: DirectorStageSpec;
+    imageOptions: DirectorCloudImageOption[];
+    readOnly: boolean;
+    onChangeSpec: (next: DirectorStageSpec) => void;
+    onAppendProp?: (prop: StageProp) => void;
+}): DirectorCloudPropController {
+    const [hy3dModel, setHy3dModelState] = useState<CloudHy3DModelId>("hy-3d-3.6-flash");
+    const [propInputMode, setPropInputModeState] = useState<"prompt" | "image">("prompt");
+    const [propPrompt, setPropPromptState] = useState("");
+    const [propImageNodeId, setPropImageNodeIdState] = useState(spec.stage.sourceImageNodeId || imageOptions[0]?.nodeId || "");
     const [enablePbr, setEnablePbr] = useState(false);
     const [generatingProp, setGeneratingProp] = useState(false);
     const [confirmingProp, setConfirmingProp] = useState(false);
     const [propNotice, setPropNotice] = useState<string | null>(null);
     const [propError, setPropError] = useState<string | null>(null);
+
     const mountedRef = useRef(true);
+    const specRef = useRef(spec);
+    specRef.current = spec;
+    const inFlightRef = useRef(false);
+
     useEffect(() => {
         mountedRef.current = true;
         return () => {
@@ -83,16 +77,25 @@ export function DirectorV2CloudPanels({
         };
     }, []);
 
-    const handleApplyPreset = (presetId: MultiCutPresetId) => {
-        if (readOnly) return;
-        onChangeSpec(applyMultiCutPreset(spec, presetId));
-        if (!exportSequence) onToggleExportSequence(true);
+    const setHy3dModel = (model: CloudHy3DModelId) => {
+        setHy3dModelState(model);
+        setConfirmingProp(false);
+    };
+    const setPropInputMode = (mode: "prompt" | "image") => {
+        setPropInputModeState(mode);
+        setConfirmingProp(false);
+    };
+    const setPropPrompt = (prompt: string) => {
+        setPropPromptState(prompt);
+        setConfirmingProp(false);
+    };
+    const setPropImageNodeId = (nodeId: string) => {
+        setPropImageNodeIdState(nodeId);
+        setConfirmingProp(false);
     };
 
-    const selectedHy3dMeta = CLOUD_HY3D_MODELS.find((m) => m.id === hy3dModel) || CLOUD_HY3D_MODELS[0];
-
     const handleGenerateProp = async () => {
-        if (readOnly) return;
+        if (readOnly || inFlightRef.current) return;
         const trimmedPrompt = propPrompt.trim();
         const chosenImage = propInputMode === "image" ? imageOptions.find((img) => img.nodeId === propImageNodeId) : undefined;
         if (propInputMode === "prompt" && !trimmedPrompt) {
@@ -108,12 +111,14 @@ export function DirectorV2CloudPanels({
             setConfirmingProp(true);
             return;
         }
+        inFlightRef.current = true;
         setConfirmingProp(false);
         setGeneratingProp(true);
         setPropError(null);
         setPropNotice(null);
         try {
-            const propName = trimmedPrompt ? trimmedPrompt.slice(0, 14) : chosenImage?.title || `3D道具 ${spec.props.length + 1}`;
+            const currentSpec = specRef.current;
+            const propName = trimmedPrompt ? trimmedPrompt.slice(0, 14) : chosenImage?.title || `3D道具 ${currentSpec.props.length + 1}`;
             const idemKey = `ui-hy3d-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
             const res = await generateDirectorCloud3DProp(
                 projectId,
@@ -128,8 +133,8 @@ export function DirectorV2CloudPanels({
                 },
                 idemKey,
             );
-            if (!mountedRef.current) return;
-            const nextIndex = spec.props.length;
+            const latestSpec = specRef.current;
+            const nextIndex = latestSpec.props.length;
             const nextProp: StageProp = {
                 id: `prop-${Date.now().toString(36).slice(-4)}`,
                 name: propName,
@@ -142,204 +147,531 @@ export function DirectorV2CloudPanels({
             if (onAppendProp) {
                 onAppendProp(nextProp);
             } else {
-                onChangeSpec({ ...spec, props: [...spec.props, nextProp] });
+                onChangeSpec({ ...latestSpec, props: [...latestSpec.props, nextProp] });
             }
+            if (!mountedRef.current) return;
             const costText =
                 typeof res.costCny === "number" && res.costCny > 0
                     ? `（消耗 ${res.creditsConsumed ?? "-"} 积分，¥${res.costCny.toFixed(2)}）`
                     : "";
             setPropNotice(`已挂入 3D 道具「${propName}」${costText}`);
-            setPropPrompt("");
+            setPropPromptState("");
         } catch (err) {
             if (!mountedRef.current) return;
             setPropError(err instanceof Error && err.message.trim() ? err.message.trim() : "混元 3D 道具生成失败");
         } finally {
+            inFlightRef.current = false;
             if (mountedRef.current) {
                 setGeneratingProp(false);
             }
         }
     };
 
+    return {
+        hy3dModel,
+        setHy3dModel,
+        propInputMode,
+        setPropInputMode,
+        propPrompt,
+        setPropPrompt,
+        propImageNodeId,
+        setPropImageNodeId,
+        enablePbr,
+        setEnablePbr,
+        generatingProp,
+        confirmingProp,
+        setConfirmingProp,
+        propNotice,
+        propError,
+        handleGenerateProp,
+    };
+}
+
+type DirectorV2ScenePopoverProps = {
+    spec: DirectorStageSpec;
+    theme?: CanvasTheme;
+    imageOptions: DirectorCloudImageOption[];
+    allowLocalEngine: boolean;
+    engineMode: ReconstructionMode;
+    reconstructing: boolean;
+    readOnly: boolean;
+    onChangeSpec: (next: DirectorStageSpec) => void;
+    onReconstruct: (mode: ReconstructionMode, sourceNodeId?: string) => void;
+};
+
+export function DirectorV2ScenePopover({
+    spec,
+    imageOptions,
+    allowLocalEngine,
+    engineMode,
+    reconstructing,
+    readOnly,
+    onChangeSpec,
+    onReconstruct,
+}: DirectorV2ScenePopoverProps) {
     return (
         <div
-            className="mb-2 flex flex-col gap-2 rounded-[var(--r-lg)] border px-3 py-2 text-[12px]"
-            style={{ background: theme.node.fill, borderColor: theme.node.stroke }}
+            data-testid="director-v2-scene-popover"
+            data-canvas-no-zoom="true"
+            onMouseDown={(e) => e.stopPropagation()}
+            onPointerDown={(e) => e.stopPropagation()}
+            className="director-glass-panel director-popover-down absolute top-full left-0 z-[var(--z-popover)] mt-2 flex w-[min(340px,100%)] flex-col gap-3 rounded-2xl p-3.5 text-[12px]"
         >
-            {/* Row 1: Multi-cut shot switcher + 3 presets + sequence toggle */}
-            <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="inline-flex items-center gap-1 font-medium opacity-70">
-                        <Clapperboard className="size-3.5" /> 多镜切换：
-                    </span>
-                    {spec.shots.map((shot, idx) => (
+            <div className="flex flex-col gap-1.5">
+                <div className="text-[11px] font-medium" style={{ color: "var(--director-hud-muted)" }}>
+                    内置场景模板
+                </div>
+                <div className="grid grid-cols-3 gap-1.5">
+                    {STAGE_TEMPLATES.map((t) => {
+                        const active = spec.stage.kind !== "metric_3d" && (spec.stage.templateId || "empty_studio") === t.id;
+                        return (
+                            <button
+                                key={t.id}
+                                type="button"
+                                aria-pressed={active}
+                                disabled={readOnly}
+                                onClick={() => {
+                                    if (readOnly) return;
+                                    onChangeSpec({
+                                        ...spec,
+                                        stage: { ...spec.stage, kind: "template", templateId: t.id },
+                                        props: templatePropsFor(t.id),
+                                    });
+                                }}
+                                className="director-btn-spring h-7 rounded-lg border px-2 text-[11px] font-medium disabled:opacity-45"
+                                style={{
+                                    borderColor: active ? "var(--director-primary-bg)" : "var(--director-glass-border)",
+                                    background: active ? "var(--director-primary-bg)" : "var(--director-chip-bg)",
+                                    color: active ? "var(--director-primary-fg)" : "var(--director-hud-text)",
+                                }}
+                            >
+                                {t.label}
+                            </button>
+                        );
+                    })}
+                </div>
+            </div>
+
+            <div
+                className="flex items-center justify-between gap-2 border-t pt-2.5"
+                style={{ borderColor: "var(--director-glass-border)" }}
+            >
+                <span className="text-[11px] font-medium" style={{ color: "var(--director-hud-muted)" }}>
+                    角色形态
+                </span>
+                <div
+                    className="flex items-center gap-0.5 rounded-xl p-0.5 text-[11px]"
+                    style={{ background: "var(--director-chip-bg)" }}
+                >
+                    {(
+                        [
+                            ["capsule", "色块胶囊"],
+                            ["mannequin", "写实人形"],
+                        ] as const
+                    ).map(([styleId, label]) => {
+                        const active = (spec.stage.actorStyle || "capsule") === styleId;
+                        return (
+                            <button
+                                key={styleId}
+                                type="button"
+                                aria-pressed={active}
+                                disabled={readOnly}
+                                onClick={() => {
+                                    if (readOnly) return;
+                                    onChangeSpec({ ...spec, stage: { ...spec.stage, actorStyle: styleId } });
+                                }}
+                                className="director-btn-spring inline-flex h-6 items-center rounded-lg px-2.5 font-medium disabled:opacity-45"
+                                style={{
+                                    background: active ? "var(--director-primary-bg)" : "transparent",
+                                    color: active ? "var(--director-primary-fg)" : "var(--director-hud-muted)",
+                                }}
+                            >
+                                {label}
+                            </button>
+                        );
+                    })}
+                </div>
+            </div>
+
+            <div
+                className="flex flex-col gap-2 border-t pt-2.5"
+                style={{ borderColor: "var(--director-glass-border)" }}
+            >
+                <div className="text-[11px] font-medium" style={{ color: "var(--director-hud-muted)" }}>
+                    单图 3D 空间重建
+                </div>
+                {allowLocalEngine ? (
+                    <div
+                        className="grid grid-cols-2 gap-1 rounded-xl p-0.5 text-[11px]"
+                        style={{ background: "var(--director-chip-bg)" }}
+                    >
                         <button
-                            key={shot.id}
                             type="button"
-                            onClick={() => onChangeSpec({ ...spec, activeShotId: shot.id })}
-                            className="inline-flex h-6 items-center rounded-[var(--r-sm)] border px-2 text-[11px] font-medium transition-colors"
+                            aria-pressed={engineMode === "cloud"}
+                            disabled={readOnly}
+                            onClick={() => {
+                                if (readOnly) return;
+                                onChangeSpec({ ...spec, stage: { ...spec.stage, reconstructionMode: "cloud" } });
+                            }}
+                            className="director-btn-spring inline-flex h-7 items-center justify-center gap-1 whitespace-nowrap rounded-lg px-2 font-medium disabled:opacity-45"
                             style={{
-                                borderColor: spec.activeShotId === shot.id ? "var(--director-accent)" : theme.node.stroke,
-                                background: spec.activeShotId === shot.id ? "var(--director-accent)" : "transparent",
-                                color: spec.activeShotId === shot.id ? "#ffffff" : theme.node.text,
+                                background: engineMode === "cloud" ? "var(--director-primary-bg)" : "transparent",
+                                color: engineMode === "cloud" ? "var(--director-primary-fg)" : "var(--director-hud-muted)",
                             }}
                         >
-                            {shot.name || `镜 ${idx + 1}`} · {shot.durationSec}s
+                            <Cloud className="size-3 shrink-0" />
+                            <span>云端 3D 重建（推荐）</span>
                         </button>
-                    ))}
-                </div>
-
-                <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="opacity-65">多镜模版：</span>
-                    {MULTI_CUT_PRESETS.map((preset) => (
-                        <button
-                            key={preset.id}
-                            type="button"
-                            title={preset.summary}
-                            onClick={() => handleApplyPreset(preset.id)}
-                            className="inline-flex h-6 items-center gap-1 rounded-[var(--r-sm)] border px-2 text-[11px] hover:border-[var(--director-accent)]"
-                            style={{ borderColor: theme.node.stroke }}
-                        >
-                            <Layers className="size-3 text-[var(--director-accent)]" />
-                            <span>{preset.label}</span>
-                        </button>
-                    ))}
-                    <label className="ml-1 inline-flex cursor-pointer items-center gap-1 text-[11px]">
-                        <input
-                            type="checkbox"
-                            checked={exportSequence}
-                            onChange={(e) => onToggleExportSequence(e.target.checked)}
-                            aria-label="导出连贯多镜头成片"
-                            className="accent-[var(--director-accent)]"
-                        />
-                        <span>连贯多镜导出</span>
-                    </label>
-                </div>
-            </div>
-
-            {/* Row 2: Cloud WAND-Vega-Previs + Cloud Hy3D 3.6 Prop Generator */}
-            <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-2" style={{ borderColor: theme.node.stroke }}>
-                <div className="flex flex-wrap items-center gap-1.5" data-testid="director-v2-previs-panel">
-                    <span className="inline-flex items-center gap-1 font-medium opacity-70">
-                        <Film className="size-3.5 text-[var(--director-accent)]" /> 云端一键预演：
-                    </span>
-                    <select
-                        aria-label="WAND 预演模型"
-                        value={previsModel}
-                        onChange={(e) => setPrevisModel(e.target.value as CloudPrevisModelId)}
-                        className="h-7 rounded border bg-transparent px-1.5 text-[11px]"
-                        style={{ borderColor: theme.node.stroke }}
-                    >
-                        {previsModelOptions.map((m) => (
-                            <option key={m.id} value={m.id}>
-                                {m.label}（{m.badge}）
-                            </option>
-                        ))}
-                    </select>
-                    {onCreateCloudPrevisDraft ? (
                         <button
                             type="button"
+                            aria-pressed={engineMode === "local"}
                             disabled={readOnly}
-                            onClick={() => onCreateCloudPrevisDraft(previsModel)}
-                            className="inline-flex h-7 items-center gap-1 rounded-[var(--r-sm)] border px-2.5 text-[11px] font-medium hover:border-[var(--director-accent)] disabled:opacity-40"
-                            style={{ borderColor: theme.node.stroke }}
+                            onClick={() => {
+                                if (readOnly) return;
+                                onChangeSpec({ ...spec, stage: { ...spec.stage, reconstructionMode: "local" } });
+                            }}
+                            className="director-btn-spring inline-flex h-7 items-center justify-center gap-1 whitespace-nowrap rounded-lg px-2 font-medium disabled:opacity-45"
+                            style={{
+                                background: engineMode === "local" ? "var(--director-primary-bg)" : "transparent",
+                                color: engineMode === "local" ? "var(--director-primary-fg)" : "var(--director-hud-muted)",
+                            }}
                         >
-                            <Sparkles className="size-3 text-[var(--director-accent)]" />
-                            <span>创建 WAND Previs 草稿</span>
+                            <Cpu className="size-3 shrink-0" />
+                            <span>本地免费深度</span>
                         </button>
-                    ) : null}
-                </div>
-
-                <div className="flex flex-wrap items-center gap-1.5" data-testid="director-v2-hy3d-panel">
-                    <span className="inline-flex items-center gap-1 font-medium opacity-70">
-                        <Box className="size-3.5 text-[var(--director-accent)]" /> 混元 3D 道具：
+                    </div>
+                ) : (
+                    <span
+                        data-testid="director-v2-web-cloud-badge"
+                        className="inline-flex h-7 w-fit items-center gap-1 rounded-lg border px-2.5 text-[11px] font-medium"
+                        style={{ borderColor: "var(--director-glass-border)" }}
+                    >
+                        <Cloud className="size-3" />
+                        云端 3D 重建
                     </span>
-                    <select
-                        aria-label="混元 3D 模型"
-                        value={hy3dModel}
-                        onChange={(e) => setHy3dModel(e.target.value as CloudHy3DModelId)}
-                        className="h-7 rounded border bg-transparent px-1.5 text-[11px]"
-                        style={{ borderColor: theme.node.stroke }}
-                    >
-                        {CLOUD_HY3D_MODELS.map((m) => (
-                            <option key={m.id} value={m.id}>
-                                {m.label} · {m.priceHint}
-                            </option>
-                        ))}
-                    </select>
-                    <button
-                        type="button"
-                        onClick={() => setPropInputMode(propInputMode === "prompt" ? "image" : "prompt")}
-                        className="h-7 rounded border px-2 text-[11px]"
-                        style={{ borderColor: theme.node.stroke }}
-                    >
-                        {propInputMode === "prompt" ? "文字生成" : "参考图生成"}
-                    </button>
-                    {propInputMode === "prompt" ? (
-                        <input
-                            value={propPrompt}
-                            onChange={(e) => setPropPrompt(e.target.value)}
-                            placeholder="如：纽约黄色复古出租车"
-                            aria-label="混元 3D 道具描述"
-                            className="h-7 w-40 rounded border bg-transparent px-2 text-[11px] outline-none focus:border-[var(--director-accent)]"
-                            style={{ borderColor: theme.node.stroke }}
-                        />
-                    ) : (
-                        <select
-                            aria-label="道具参考图片"
-                            value={propImageNodeId}
-                            onChange={(e) => setPropImageNodeId(e.target.value)}
-                            className="h-7 max-w-[140px] rounded border bg-transparent px-1.5 text-[11px]"
-                            style={{ borderColor: theme.node.stroke }}
+                )}
+
+                {imageOptions.length > 0 ? (
+                    <div className="flex flex-col gap-2">
+                        <div
+                            className="flex max-h-24 flex-wrap gap-1 overflow-y-auto"
+                            role="group"
+                            aria-label="选择实景参考图"
                         >
-                            {imageOptions.length === 0 ? <option value="">无可用图片节点</option> : null}
-                            {imageOptions.map((img) => (
-                                <option key={img.nodeId} value={img.nodeId}>
-                                    {img.title || img.nodeId}
-                                </option>
-                            ))}
-                        </select>
-                    )}
-                    <label className="inline-flex cursor-pointer items-center gap-1 text-[11px]">
-                        <input
-                            type="checkbox"
-                            checked={enablePbr}
-                            onChange={(e) => setEnablePbr(e.target.checked)}
-                            aria-label="开启 PBR 材质"
-                            className="accent-[var(--director-accent)]"
-                        />
-                        <span>PBR</span>
-                    </label>
-                    <button
-                        type="button"
-                        disabled={readOnly || generatingProp}
-                        onClick={() => void handleGenerateProp()}
-                        className="inline-flex h-7 items-center gap-1 rounded-[var(--r-sm)] px-2.5 text-[11px] font-medium text-white disabled:opacity-50"
-                        style={{ background: confirmingProp ? "#d97706" : "var(--director-accent)" }}
-                    >
-                        {generatingProp ? <Loader2 className="size-3 animate-spin" /> : <Box className="size-3" />}
-                        <span>
-                            {generatingProp
-                                ? "生成中…"
-                                : confirmingProp
-                                  ? `确认付费生成（${selectedHy3dMeta.priceHint}）`
-                                  : "生成 3D 道具"}
-                        </span>
-                    </button>
-                    {confirmingProp ? (
+                            {imageOptions.map((img) => {
+                                const selected = spec.stage.sourceImageNodeId === img.nodeId;
+                                return (
+                                    <button
+                                        key={img.nodeId}
+                                        type="button"
+                                        aria-pressed={selected}
+                                        disabled={readOnly}
+                                        onClick={() => {
+                                            if (readOnly) return;
+                                            onChangeSpec({
+                                                ...spec,
+                                                stage: {
+                                                    ...spec.stage,
+                                                    sourceImageNodeId: selected ? undefined : img.nodeId,
+                                                    sourceImageTitle: selected ? undefined : img.title,
+                                                },
+                                            });
+                                        }}
+                                        className="director-btn-spring h-7 max-w-[160px] truncate rounded-lg border px-2 text-[11px] font-medium disabled:opacity-45"
+                                        style={{
+                                            borderColor: selected ? "var(--director-primary-bg)" : "var(--director-glass-border)",
+                                            background: selected ? "var(--director-primary-bg)" : "var(--director-chip-bg)",
+                                            color: selected ? "var(--director-primary-fg)" : "var(--director-hud-text)",
+                                        }}
+                                        title={img.title || img.nodeId}
+                                    >
+                                        {img.title || img.nodeId}
+                                    </button>
+                                );
+                            })}
+                        </div>
                         <button
                             type="button"
-                            onClick={() => setConfirmingProp(false)}
-                            className="h-7 rounded border px-2 text-[11px] opacity-75 hover:opacity-100"
-                            style={{ borderColor: theme.node.stroke }}
+                            disabled={readOnly || reconstructing || !spec.stage.sourceImageNodeId}
+                            onClick={() => {
+                                if (readOnly) return;
+                                onReconstruct(engineMode, spec.stage.sourceImageNodeId);
+                            }}
+                            className="director-btn-spring inline-flex h-7 w-full items-center justify-center gap-1 rounded-full border px-2.5 text-[11px] font-medium disabled:opacity-40"
+                            style={{
+                                borderColor: "var(--director-glass-border-strong)",
+                                background: "var(--director-chip-bg)",
+                            }}
                         >
+                            <RefreshCw className={`size-3 ${reconstructing ? "animate-spin" : ""}`} />
+                            <span>{reconstructing ? "重建中…" : "用选中实景图重建 3D"}</span>
+                        </button>
+                    </div>
+                ) : (
+                    <div className="text-[11px]" style={{ color: "var(--director-hud-muted)" }}>
+                        画布添加实景参考图后，可在此一键重建 3D 空间。
+                    </div>
+                )}
+            </div>
+        </div>
+    );
+}
+
+export function formatPrevisTier(model: { id: CloudPrevisModelId; label: string; badge: string }): { title: string; sub: string } {
+    switch (model.id) {
+        case "wand-vega-previs-1.0-flash":
+            return { title: "标准", sub: "性价比" };
+        case "wand-vega-previs-1.0-pro":
+            return { title: "精细", sub: "高精调度" };
+        case "wand-vega-previs-1.0-lite":
+            return { title: "轻量", sub: "省积分" };
+        default:
+            return { title: model.badge || "标准", sub: "" };
+    }
+}
+
+export function formatPropTierTitle(id: CloudHy3DModelId, fallbackLabel: string): string {
+    if (id === "hy-3d-3.6-flash") return "标准快速";
+    if (id === "hy-3d-3.6") return "精细模型";
+    return fallbackLabel;
+}
+
+export function useAvailablePrevisModels() {
+    const channels = useConfigStore((s) => s.config.channels);
+    const catalogPrevisIds = useMemo(() => {
+        const ids = new Set<string>();
+        for (const ch of channels || []) {
+            for (const m of ch.models || []) {
+                const raw = typeof m === "string" ? m : String((m as { id?: string })?.id || "");
+                const clean = raw.includes("/") ? raw.slice(raw.lastIndexOf("/") + 1) : raw;
+                if (clean.toLowerCase().includes("previs")) ids.add(clean);
+            }
+        }
+        return ids;
+    }, [channels]);
+    return useMemo(() => {
+        if (catalogPrevisIds.size === 0) return CLOUD_PREVIS_MODELS;
+        const matched = CLOUD_PREVIS_MODELS.filter((m) => catalogPrevisIds.has(m.id));
+        return matched.length > 0 ? matched : CLOUD_PREVIS_MODELS;
+    }, [catalogPrevisIds]);
+}
+
+type DirectorV2CloudPopoverProps = {
+    theme?: CanvasTheme;
+    imageOptions: DirectorCloudImageOption[];
+    readOnly?: boolean;
+    propController: DirectorCloudPropController;
+    onCreateCloudPrevisDraft?: (model: CloudPrevisModelId) => void;
+};
+
+export function DirectorV2CloudPopover({
+    imageOptions,
+    readOnly = false,
+    propController,
+    onCreateCloudPrevisDraft,
+}: DirectorV2CloudPopoverProps) {
+    const previsModelOptions = useAvailablePrevisModels();
+
+    const [previsModel, setPrevisModel] = useState<CloudPrevisModelId>(previsModelOptions[0]?.id || "wand-vega-previs-1.0-flash");
+    const selectedHy3dMeta = CLOUD_HY3D_MODELS.find((m) => m.id === propController.hy3dModel) || CLOUD_HY3D_MODELS[0];
+
+    return (
+        <div
+            data-testid="director-v2-cloud-popover"
+            data-canvas-no-zoom="true"
+            onMouseDown={(e) => e.stopPropagation()}
+            onPointerDown={(e) => e.stopPropagation()}
+            className="director-glass-panel director-popover-down absolute top-full right-0 z-[var(--z-popover)] mt-2 flex w-[min(368px,100%)] flex-col gap-3 rounded-2xl p-3.5 text-[12px]"
+        >
+            {/* 3D Prop Generator */}
+            <div className="flex flex-col gap-2" data-testid="director-v2-hy3d-panel">
+                <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold">
+                        <Box className="size-3.5" /> 3D 道具
+                    </span>
+                    <button
+                        type="button"
+                        disabled={readOnly || propController.generatingProp}
+                        onClick={() => propController.setPropInputMode(propController.propInputMode === "prompt" ? "image" : "prompt")}
+                        className="director-btn-spring h-6 rounded-full border px-2.5 text-[11px] font-medium disabled:opacity-40"
+                        style={{ borderColor: "var(--director-glass-border)", background: "var(--director-chip-bg)" }}
+                    >
+                        {propController.propInputMode === "prompt" ? "切换参考图" : "切换文字"}
+                    </button>
+                </div>
+
+                <div className="grid grid-cols-2 gap-1.5" role="group" aria-label="3D 道具档位">
+                    {CLOUD_HY3D_MODELS.map((m) => {
+                        const active = propController.hy3dModel === m.id;
+                        return (
+                            <button
+                                key={m.id}
+                                type="button"
+                                aria-pressed={active}
+                                disabled={readOnly || propController.generatingProp}
+                                onClick={() => propController.setHy3dModel(m.id)}
+                                title={m.label}
+                                className="director-btn-spring flex flex-col items-start rounded-xl border px-2.5 py-1.5 text-left text-[11px] disabled:opacity-45"
+                                style={{
+                                    borderColor: active ? "var(--director-primary-bg)" : "var(--director-glass-border)",
+                                    background: active ? "var(--director-chip-hover)" : "var(--director-chip-bg)",
+                                }}
+                            >
+                                <span className="font-semibold">{formatPropTierTitle(m.id, m.label)}</span>
+                                <span style={{ color: "var(--director-hud-muted)" }}>{m.priceHint}</span>
+                            </button>
+                        );
+                    })}
+                </div>
+
+                <div className="flex flex-col gap-2">
+                    {propController.propInputMode === "prompt" ? (
+                        <input
+                            value={propController.propPrompt}
+                            disabled={readOnly || propController.generatingProp}
+                            onChange={(e) => propController.setPropPrompt(e.target.value)}
+                            placeholder="如：复古咖啡赛车机车"
+                            aria-label="3D 道具描述"
+                            className="h-8 w-full rounded-xl border bg-transparent px-2.5 text-[12px] outline-none focus:border-[var(--director-glass-border-strong)] disabled:opacity-45"
+                            style={{ borderColor: "var(--director-glass-border)", background: "var(--director-chip-bg)" }}
+                        />
+                    ) : imageOptions.length === 0 ? (
+                        <div className="text-[11px]" style={{ color: "var(--director-hud-muted)" }}>
+                            画布暂无可用图片节点
+                        </div>
+                    ) : (
+                        <div className="flex max-h-20 flex-wrap gap-1 overflow-y-auto" role="group" aria-label="道具参考图片">
+                            {imageOptions.map((img) => {
+                                const selected = propController.propImageNodeId === img.nodeId;
+                                return (
+                                    <button
+                                        key={img.nodeId}
+                                        type="button"
+                                        aria-pressed={selected}
+                                        disabled={readOnly || propController.generatingProp}
+                                        onClick={() => propController.setPropImageNodeId(img.nodeId)}
+                                        className="director-btn-spring h-7 max-w-[160px] truncate rounded-lg border px-2 text-[11px] font-medium disabled:opacity-45"
+                                        style={{
+                                            borderColor: selected ? "var(--director-primary-bg)" : "var(--director-glass-border)",
+                                            background: selected ? "var(--director-primary-bg)" : "var(--director-chip-bg)",
+                                            color: selected ? "var(--director-primary-fg)" : "var(--director-hud-text)",
+                                        }}
+                                    >
+                                        {img.title || img.nodeId}
+                                    </button>
+                                );
+                            })}
+                        </div>
+                    )}
+
+                    <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                            <button
+                                type="button"
+                                role="switch"
+                                aria-checked={propController.enablePbr}
+                                aria-label="开启精细质感贴图"
+                                title="开启 PBR 材质贴图，增强表面反光细节"
+                                disabled={readOnly || propController.generatingProp}
+                                onClick={() => propController.setEnablePbr(!propController.enablePbr)}
+                                className="director-switch disabled:opacity-45"
+                            >
+                                <span className="director-switch-knob" />
+                            </button>
+                            <span className="text-[11px]" title="开启 PBR 材质贴图，增强表面反光细节">精细质感贴图</span>
+                        </div>
+
+                        <button
+                            type="button"
+                            disabled={readOnly || propController.generatingProp}
+                            onClick={() => void propController.handleGenerateProp()}
+                            className="director-btn-spring inline-flex h-7 shrink-0 items-center gap-1 rounded-full px-3 text-[11px] font-semibold disabled:opacity-45"
+                            style={{
+                                background: propController.confirmingProp ? "#d97706" : "var(--director-primary-bg)",
+                                color: propController.confirmingProp ? "#ffffff" : "var(--director-primary-fg)",
+                            }}
+                        >
+                            {propController.generatingProp ? <Loader2 className="size-3 animate-spin" /> : <Box className="size-3" />}
+                            <span>
+                                {propController.generatingProp
+                                    ? "生成中…"
+                                    : propController.confirmingProp
+                                      ? `确认生成（${selectedHy3dMeta.priceHint}）`
+                                      : "生成 3D 道具"}
+                            </span>
+                        </button>
+                    </div>
+                </div>
+
+                {propController.confirmingProp ? (
+                    <div className="flex items-center justify-between gap-2 rounded-xl bg-amber-500/12 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300">
+                        <span>将调用 {selectedHy3dMeta.label}（{selectedHy3dMeta.priceHint}），再次点击确认扣费。</span>
+                        <button type="button" onClick={() => propController.setConfirmingProp(false)} className="shrink-0 underline">
                             取消
                         </button>
-                    ) : null}
-                </div>
+                    </div>
+                ) : null}
+                {propController.propNotice ? <div className="text-[11px] text-emerald-700 dark:text-emerald-400">{propController.propNotice}</div> : null}
+                {propController.propError ? <div className="text-[11px] text-red-600 dark:text-red-400">{propController.propError}</div> : null}
             </div>
 
-            {propNotice ? <div className="text-[11px] text-emerald-500">{propNotice}</div> : null}
-            {propError ? <div className="text-[11px] text-amber-500">{propError}</div> : null}
+            {/* AI Dynamic Previs */}
+            <div
+                className="flex flex-col gap-2 border-t pt-2.5"
+                style={{ borderColor: "var(--director-glass-border)" }}
+                data-testid="director-v2-previs-panel"
+            >
+                <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold">
+                        <Film className="size-3.5" /> AI 动态预演
+                    </span>
+                    <span className="text-[11px]" style={{ color: "var(--director-hud-muted)" }}>
+                        复杂动作 / 大动态
+                    </span>
+                </div>
+                <div className="grid grid-cols-3 gap-1" role="group" aria-label="AI 动态预演档位">
+                    {previsModelOptions.map((m) => {
+                        const active = previsModel === m.id;
+                        const tier = formatPrevisTier(m);
+                        return (
+                            <button
+                                key={m.id}
+                                type="button"
+                                aria-pressed={active}
+                                disabled={readOnly}
+                                onClick={() => setPrevisModel(m.id)}
+                                title={m.label}
+                                className="director-btn-spring flex flex-col items-center rounded-xl border px-1.5 py-1.5 text-[11px] disabled:opacity-45"
+                                style={{
+                                    borderColor: active ? "var(--director-primary-bg)" : "var(--director-glass-border)",
+                                    background: active ? "var(--director-chip-hover)" : "var(--director-chip-bg)",
+                                }}
+                            >
+                                <span className="font-semibold">{tier.title}</span>
+                                <span style={{ color: "var(--director-hud-muted)" }}>{tier.sub}</span>
+                            </button>
+                        );
+                    })}
+                </div>
+                {onCreateCloudPrevisDraft ? (
+                    <button
+                        type="button"
+                        disabled={readOnly}
+                        onClick={() => {
+                            if (readOnly) return;
+                            onCreateCloudPrevisDraft(previsModel);
+                        }}
+                        className="director-btn-spring inline-flex h-7 w-full items-center justify-center gap-1 rounded-full border px-2.5 text-[11px] font-medium hover:border-[var(--director-glass-border-strong)] disabled:opacity-40"
+                        style={{
+                            borderColor: "var(--director-glass-border-strong)",
+                            background: "var(--director-chip-bg)",
+                        }}
+                    >
+                        <Sparkles className="size-3" />
+                        <span>生成动态预演草稿</span>
+                    </button>
+                ) : null}
+            </div>
         </div>
     );
 }

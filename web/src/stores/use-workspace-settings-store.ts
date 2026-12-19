@@ -15,11 +15,13 @@ import {
     setTaskCompletionSoundPreset,
     setTaskCompletionSoundVolume,
 } from "@/lib/task-completion-sound";
-import { scopedLocalStorage } from "@/lib/user-scope";
+import { getActiveUserScope, scopedLocalStorage } from "@/lib/user-scope";
 import {
+    DEFAULT_ASSISTANT_DEFAULT_AUTO_BUDGET_CNY,
     DEFAULT_CLOUD_SYNC_CONCURRENCY,
     DEFAULT_TASK_WORKER_CONCURRENCY,
     getWorkspaceSettings,
+    normalizeAssistantDefaultAutoBudgetCny,
     normalizeCloseWindowBehavior,
     normalizeCloudSyncConcurrency,
     normalizeTaskWorkerConcurrency,
@@ -40,6 +42,7 @@ import { useThemeStore } from "@/stores/use-theme-store";
 
 const AGENT_FOLLOW_STORAGE_KEY = "beeftv_canvas_agent_follow";
 const VIDEO_DEFAULT_AUDIO_STORAGE_KEY = "beeftv.videoDefaultAudio";
+const SHOW_HOME_SHOWCASE_STORAGE_KEY = "beeftv.showHomeShowcase";
 const AUTO_DOWNLOAD_UPDATES_STORAGE_KEY = "beeftv.autoDownloadUpdates";
 const CLOSE_WINDOW_BEHAVIOR_STORAGE_KEY = "beeftv.closeWindowBehavior";
 
@@ -68,6 +71,14 @@ function writeLocalVideoDefaultAudio(value: VideoDefaultAudioPreference): void {
     scopedLocalStorage.setItem(VIDEO_DEFAULT_AUDIO_STORAGE_KEY, value);
 }
 
+function readLocalShowHomeShowcase(): boolean {
+    return scopedLocalStorage.getItem(SHOW_HOME_SHOWCASE_STORAGE_KEY) !== "0";
+}
+
+function writeLocalShowHomeShowcase(value: boolean): void {
+    scopedLocalStorage.setItem(SHOW_HOME_SHOWCASE_STORAGE_KEY, value ? "1" : "0");
+}
+
 export function readInitialWorkspacePreferences(): WorkspacePreferences {
     const theme = useThemeStore.getState().preference;
     return {
@@ -78,6 +89,8 @@ export function readInitialWorkspacePreferences(): WorkspacePreferences {
         taskWorkerConcurrency: DEFAULT_TASK_WORKER_CONCURRENCY,
         cloudSyncConcurrency: DEFAULT_CLOUD_SYNC_CONCURRENCY,
         videoDefaultAudio: readLocalVideoDefaultAudio(),
+        showHomeShowcase: readLocalShowHomeShowcase(),
+        assistantDefaultAutoBudgetCny: DEFAULT_ASSISTANT_DEFAULT_AUTO_BUDGET_CNY,
         autoDownloadEnabled: getAutoDownloadGeneratedMedia(),
         autoDownloadCustomDir: "",
         autoDownloadUpdates: readLocalAutoDownloadUpdates(),
@@ -109,6 +122,10 @@ function applyPreferencesToLocalCaches(prefs: WorkspacePreferences): void {
     }
     if (readLocalVideoDefaultAudio() !== prefs.videoDefaultAudio) {
         writeLocalVideoDefaultAudio(prefs.videoDefaultAudio);
+    }
+    const nextShowHomeShowcase = prefs.showHomeShowcase !== false;
+    if (readLocalShowHomeShowcase() !== nextShowHomeShowcase) {
+        writeLocalShowHomeShowcase(nextShowHomeShowcase);
     }
     if (getAutoDownloadGeneratedMedia() !== prefs.autoDownloadEnabled) {
         setAutoDownloadGeneratedMedia(prefs.autoDownloadEnabled);
@@ -190,6 +207,7 @@ function buildOneTimeUpgradeMigrationPatch(): WorkspaceSettingsPatch | null {
         patch.taskCompletionSoundVolume = local.taskCompletionSoundVolume;
     }
     if (local.videoDefaultAudio !== "model") patch.videoDefaultAudio = local.videoDefaultAudio;
+    if (local.showHomeShowcase === false) patch.showHomeShowcase = false;
     if (local.autoDownloadEnabled) patch.autoDownloadEnabled = true;
     if (local.canvasMinimap) patch.canvasMinimap = true;
     if (local.canvasSnapToGrid) patch.canvasSnapToGrid = true;
@@ -201,6 +219,7 @@ function buildOneTimeUpgradeMigrationPatch(): WorkspaceSettingsPatch | null {
 }
 
 type WorkspaceSettingsStore = {
+    failedSettings: ReadonlySet<keyof WorkspaceSettingsPatch>;
     loaded: boolean;
     revision: number;
     preferences: WorkspacePreferences;
@@ -229,6 +248,7 @@ function webViewToSettingsSnapshot(view: WebPreferencesView): WorkspaceSettingsS
             taskCompletionSoundPreset: normalizeTaskCompletionSoundPreset(w.taskCompletionSoundPreset ?? base.taskCompletionSoundPreset),
             taskCompletionSoundVolume: normalizeTaskCompletionSoundVolume(w.taskCompletionSoundVolume ?? base.taskCompletionSoundVolume),
             videoDefaultAudio: w.videoDefaultAudio === "on" || w.videoDefaultAudio === "off" || w.videoDefaultAudio === "model" ? w.videoDefaultAudio : base.videoDefaultAudio,
+            showHomeShowcase: w.showHomeShowcase ?? base.showHomeShowcase,
             canvasMinimap: w.canvasMinimap ?? base.canvasMinimap,
             canvasSnapToGrid: w.canvasSnapToGrid ?? base.canvasSnapToGrid,
             canvasShowConnections: w.canvasShowConnections ?? base.canvasShowConnections,
@@ -257,8 +277,18 @@ export function resetWorkspaceSettingsMigrationForTests(): void {
     lastWebPreferencesPayload = null;
 }
 
+// Save in click order. Overlay unsaved edits even when an SSE snapshot arrives mid-save.
+const pending = new Map<Partial<WorkspacePreferences>, WorkspaceSettingsPatch>();
+let saveTail = Promise.resolve();
+let initialPreferences: WorkspacePreferences | undefined;
+
+function withPending(base: WorkspacePreferences): WorkspacePreferences {
+    return pending.size ? Object.assign({}, base, ...pending.keys()) : base;
+}
+
 export const useWorkspaceSettingsStore = create<WorkspaceSettingsStore>()((set, get) => ({
     loaded: false,
+    failedSettings: new Set(),
     revision: 0,
     preferences: readInitialWorkspacePreferences(),
     autoDownload: null,
@@ -272,6 +302,10 @@ export const useWorkspaceSettingsStore = create<WorkspaceSettingsStore>()((set, 
         }
         const normalizedPrefs: WorkspacePreferences = {
             ...snapshot.preferences,
+            showHomeShowcase: snapshot.preferences.showHomeShowcase !== false,
+            assistantDefaultAutoBudgetCny: normalizeAssistantDefaultAutoBudgetCny(
+                snapshot.preferences.assistantDefaultAutoBudgetCny,
+            ),
             autoDownloadUpdates: snapshot.preferences.autoDownloadUpdates !== false,
             closeWindowBehavior: normalizeCloseWindowBehavior(snapshot.preferences.closeWindowBehavior),
             taskCompletionSoundPreset: normalizeTaskCompletionSoundPreset(snapshot.preferences.taskCompletionSoundPreset),
@@ -283,12 +317,13 @@ export const useWorkspaceSettingsStore = create<WorkspaceSettingsStore>()((set, 
             ...snapshot,
             preferences: normalizedPrefs,
         };
-        applyPreferencesToLocalCaches(normalizedPrefs);
+        const visible = withPending(normalizedPrefs);
+        applyPreferencesToLocalCaches(visible);
         syncDefaultModelsToConfigStore(prev.loaded ? prev.snapshot : null, normalizedSnapshot);
         set({
             loaded: true,
             revision: normalizedSnapshot.revision,
-            preferences: normalizedPrefs,
+            preferences: visible,
             autoDownload: normalizedSnapshot.autoDownload,
             backendAutoDownload: Boolean(normalizedSnapshot.autoDownload?.backendManaged),
             snapshot: normalizedSnapshot,
@@ -335,9 +370,8 @@ export const useWorkspaceSettingsStore = create<WorkspaceSettingsStore>()((set, 
     },
 
     updateSettings: async (patch) => {
-        const previous = get().preferences;
-        const optimistic: WorkspacePreferences = {
-            ...previous,
+        const scope = getActiveUserScope();
+        const changes: Partial<WorkspacePreferences> = {
             ...(patch.theme !== undefined ? { theme: patch.theme } : {}),
             ...(patch.taskCompletionSound !== undefined ? { taskCompletionSound: patch.taskCompletionSound } : {}),
             ...(patch.taskCompletionSoundPreset !== undefined ? { taskCompletionSoundPreset: patch.taskCompletionSoundPreset } : {}),
@@ -351,6 +385,10 @@ export const useWorkspaceSettingsStore = create<WorkspaceSettingsStore>()((set, 
                 ? { cloudSyncConcurrency: normalizeCloudSyncConcurrency(patch.cloudSyncConcurrency) }
                 : {}),
             ...(patch.videoDefaultAudio !== undefined ? { videoDefaultAudio: patch.videoDefaultAudio } : {}),
+            ...(patch.showHomeShowcase !== undefined ? { showHomeShowcase: patch.showHomeShowcase } : {}),
+            ...(patch.assistantDefaultAutoBudgetCny !== undefined
+                ? { assistantDefaultAutoBudgetCny: normalizeAssistantDefaultAutoBudgetCny(patch.assistantDefaultAutoBudgetCny) }
+                : {}),
             ...(patch.autoDownloadEnabled !== undefined ? { autoDownloadEnabled: patch.autoDownloadEnabled } : {}),
             ...(patch.autoDownloadDirectory !== undefined ? { autoDownloadCustomDir: patch.autoDownloadDirectory } : {}),
             ...(patch.autoDownloadUpdates !== undefined ? { autoDownloadUpdates: patch.autoDownloadUpdates } : {}),
@@ -365,46 +403,62 @@ export const useWorkspaceSettingsStore = create<WorkspaceSettingsStore>()((set, 
             ...(patch.canvasMediaPerformance !== undefined ? { canvasMediaPerformance: patch.canvasMediaPerformance } : {}),
             ...(patch.localWhisperBaseUrl !== undefined ? { localWhisperBaseUrl: patch.localWhisperBaseUrl } : {}),
         };
-        applyPreferencesToLocalCaches(optimistic);
-        set({ preferences: optimistic });
-        if (isWebWorkspaceMode()) {
-            try {
-                const payload: WebSafePreferencesPayload = {
-                    schemaVersion: lastWebPreferencesPayload?.schemaVersion || 1,
-                    workspace: {
-                        ...(lastWebPreferencesPayload?.workspace || {}),
-                        theme: optimistic.theme,
-                        taskCompletionSound: optimistic.taskCompletionSound,
-                        taskCompletionSoundPreset: optimistic.taskCompletionSoundPreset,
-                        taskCompletionSoundVolume: optimistic.taskCompletionSoundVolume,
-                        videoDefaultAudio: optimistic.videoDefaultAudio,
-                        canvasMinimap: optimistic.canvasMinimap,
-                        canvasSnapToGrid: optimistic.canvasSnapToGrid,
-                        canvasShowConnections: optimistic.canvasShowConnections,
-                        canvasWheelBehavior: optimistic.canvasWheelBehavior,
-                        canvasAgentFollow: optimistic.canvasAgentFollow,
-                    },
-                    assistant: lastWebPreferencesPayload?.assistant || { instructions: "", prompts: [] },
-                };
-                const savedView = await putWebPreferences({ baseRevision: get().revision, force: true, preferences: payload });
-                const savedSnapshot = webViewToSettingsSnapshot(savedView);
-                get().applySnapshot(savedSnapshot, { allowRevisionReset: true });
-                return savedSnapshot;
-            } catch {
-                applyPreferencesToLocalCaches(previous);
-                set({ preferences: previous });
-                return null;
+        if (!pending.size) initialPreferences = get().preferences;
+        pending.set(changes, patch);
+        const keys = Object.keys(patch) as (keyof WorkspaceSettingsPatch)[];
+        const failedSettings = new Set(get().failedSettings);
+        for (const key of keys) failedSettings.delete(key);
+        const visible = { ...get().preferences, ...changes };
+        applyPreferencesToLocalCaches(visible);
+        set({ preferences: visible, failedSettings });
+
+        const save = async () => {
+            if (scope !== getActiveUserScope()) return null;
+            if (!isWebWorkspaceMode()) return patchWorkspaceSettings(patch);
+            const optimistic = { ...(get().snapshot?.preferences ?? initialPreferences), ...changes };
+            const payload: WebSafePreferencesPayload = {
+                schemaVersion: lastWebPreferencesPayload?.schemaVersion || 1,
+                workspace: {
+                    ...(lastWebPreferencesPayload?.workspace || {}),
+                    theme: optimistic.theme,
+                    taskCompletionSound: optimistic.taskCompletionSound,
+                    taskCompletionSoundPreset: optimistic.taskCompletionSoundPreset,
+                    taskCompletionSoundVolume: optimistic.taskCompletionSoundVolume,
+                    videoDefaultAudio: optimistic.videoDefaultAudio,
+                    showHomeShowcase: optimistic.showHomeShowcase !== false,
+                    canvasMinimap: optimistic.canvasMinimap,
+                    canvasSnapToGrid: optimistic.canvasSnapToGrid,
+                    canvasShowConnections: optimistic.canvasShowConnections,
+                    canvasWheelBehavior: optimistic.canvasWheelBehavior,
+                    canvasAgentFollow: optimistic.canvasAgentFollow,
+                },
+                assistant: lastWebPreferencesPayload?.assistant || { instructions: "", prompts: [] },
+            };
+            const savedView = await putWebPreferences({ baseRevision: get().revision, force: true, preferences: payload });
+            return scope === getActiveUserScope() ? webViewToSettingsSnapshot(savedView) : null;
+        };
+        const commit = async () => {
+            const saved = await save().catch(() => null);
+            pending.delete(changes);
+            if (scope !== getActiveUserScope()) return null;
+            if (saved && (!get().loaded || saved.revision >= get().revision)) {
+                get().applySnapshot(saved);
+            } else {
+                const preferences = withPending(get().snapshot?.preferences ?? initialPreferences ?? get().preferences);
+                applyPreferencesToLocalCaches(preferences);
+                const failures = new Set(get().failedSettings);
+                if (!saved) {
+                    for (const key of keys) {
+                        if (![...pending.values()].some(next => key in next)) failures.add(key);
+                    }
+                }
+                set({ preferences, failedSettings: failures });
             }
-        }
-        try {
-            const saved = await patchWorkspaceSettings(patch);
-            get().applySnapshot(saved);
+            if (!pending.size) initialPreferences = undefined;
             return saved;
-        } catch {
-            // Roll back optimistic state when backend rejects the update so UI stays truthful.
-            applyPreferencesToLocalCaches(previous);
-            set({ preferences: previous });
-            return null;
-        }
+        };
+        const result = saveTail.then(commit);
+        saveTail = result.then(() => undefined, () => undefined);
+        return result;
     },
 }));

@@ -3,14 +3,50 @@ import { renderToStaticMarkup } from "react-dom/server";
 
 import { DirectorLegacyCard } from "@/components/canvas/director-v2/director-legacy-card";
 import { DirectorNodeCard } from "@/components/canvas/director-v2/director-node-card";
-import { DirectorV2Workbench } from "@/components/canvas/director-v2/director-v2-workbench";
+import { DirectorV2ActorBar } from "@/components/canvas/director-v2/director-v2-actor-bar";
+import {
+    DirectorV2CloudPopover,
+    DirectorV2ScenePopover,
+    type DirectorCloudPropController,
+} from "@/components/canvas/director-v2/director-v2-cloud-panels";
+import { DirectorV2ExportPopover } from "@/components/canvas/director-v2/director-v2-export-popover";
+import { DirectorV2ShotInspector } from "@/components/canvas/director-v2/director-v2-shot-inspector";
+import { DirectorV2ShotPreview } from "@/components/canvas/director-v2/director-v2-shot-preview";
+import { DirectorV2StatusChips, DirectorV2ViewfinderHud } from "@/components/canvas/director-v2/director-v2-viewfinder-hud";
+import {
+    DirectorV2Workbench,
+    resolveDirectorEscapeAction,
+    syncExportSequenceForShotCount,
+} from "@/components/canvas/director-v2/director-v2-workbench";
 import { applyMultiCutPreset, buildCloudPrevisPrompt } from "@/services/api/director-cloud";
-import { defaultStageSpec } from "@/lib/director-v2/compiler";
+import { compileDirectorStage, defaultStageSpec } from "@/lib/director-v2/compiler";
 import { canvasThemes } from "@/lib/canvas-theme";
 import { CanvasNodeType, type CanvasNodeData } from "@/types/canvas";
 
+function makeStubCloudPropController(overrides?: Partial<DirectorCloudPropController>): DirectorCloudPropController {
+    return {
+        hy3dModel: "hy-3d-3.6-flash",
+        setHy3dModel: () => {},
+        propInputMode: "prompt",
+        setPropInputMode: () => {},
+        propPrompt: "",
+        setPropPrompt: () => {},
+        propImageNodeId: "",
+        setPropImageNodeId: () => {},
+        enablePbr: false,
+        setEnablePbr: () => {},
+        generatingProp: false,
+        confirmingProp: false,
+        setConfirmingProp: () => {},
+        propNotice: null,
+        propError: null,
+        handleGenerateProp: async () => {},
+        ...overrides,
+    };
+}
+
 describe("director-v2 UI components", () => {
-    test("DirectorNodeCard renders cloud reconstruction badge and two-step export action", () => {
+    test("DirectorNodeCard renders cloud reconstruction badge, two-step export action, and total multi-shot duration", () => {
         const spec = defaultStageSpec("街头片场");
         spec.stage.kind = "metric_3d";
         spec.stage.reconstructionMode = "cloud";
@@ -36,8 +72,21 @@ describe("director-v2 UI components", () => {
         expect(html).toContain("云端 3D 重建");
         expect(html).toContain("街头片场");
         expect(html).toContain("1 角色");
+        expect(html).toContain("5s · 24fps");
         expect(html).toContain("进入 3D 片场");
         expect(html).toContain("生成首帧+视频");
+
+        const multiSpec = applyMultiCutPreset(defaultStageSpec("多镜动作"), "three_cam_chase");
+        const multiHtml = renderToStaticMarkup(
+            <DirectorNodeCard
+                node={node}
+                spec={multiSpec}
+                theme={canvasThemes.light}
+                onOpen={() => {}}
+                onExportDrafts={() => {}}
+            />,
+        );
+        expect(multiHtml).toContain("3 镜 · 8s");
     });
 
     test("DirectorLegacyCard renders read-only notice and create V2 button", () => {
@@ -57,9 +106,10 @@ describe("director-v2 UI components", () => {
         expect(html).toContain("新建新版 3D 导演片场");
     });
 
-    test("DirectorV2Workbench isolates keyboard scope and shows cloud-default + local-free engine selector", () => {
+    test("DirectorV2Workbench renders full-bleed floating glass HUD with zero native selects/checkboxes/ranges on default view", () => {
         const spec = defaultStageSpec("夜景追踪");
-        const html = renderToStaticMarkup(
+        spec.cast = [{ id: "a1", name: "主角", colorTag: "violet", bodyPreset: "standard_male", position: [0, 0, 0], facing: "camera", pose: "stand" }];
+        const htmlOpen = renderToStaticMarkup(
             <DirectorV2Workbench
                 open
                 spec={spec}
@@ -72,39 +122,118 @@ describe("director-v2 UI components", () => {
                 onExportDrafts={() => {}}
             />,
         );
-        expect(html).toContain('data-director-workbench="true"');
-        expect(html).toContain('data-canvas-keyboard-scope="director-workbench"');
-        expect(html).toContain("云端 3D 重建（推荐）");
-        expect(html).toContain("本地免费深度");
-        expect(html).toContain("自由环绕");
-        expect(html).toContain('data-testid="director-v2-keyframe-strip"');
-        expect(html).toContain("首帧 0s");
-        expect(html).toContain("导出精修首帧+视频草稿");
-    });
+        expect(htmlOpen).toContain('data-director-workbench="true"');
+        expect(htmlOpen).toContain('data-director-theme="dark"');
+        expect(htmlOpen).toContain('data-canvas-keyboard-scope="director-workbench"');
+        expect(htmlOpen).toContain("absolute inset-0");
+        expect(htmlOpen).not.toContain("fixed inset-0");
+        expect(htmlOpen).not.toContain('aria-label="收起右侧助手栏"');
+        expect(htmlOpen).not.toContain('aria-label="展开右侧助手栏"');
+        expect(htmlOpen).toContain("环绕");
+        expect(htmlOpen).toContain('data-testid="director-v2-keyframe-strip"');
+        expect(htmlOpen).toContain("首帧 0s");
+        expect(htmlOpen).toContain("导出草稿");
+        expect(htmlOpen).toContain("1 角色");
+        expect(htmlOpen).toContain("镜头参数");
+        expect(htmlOpen).not.toContain("助手改镜");
+        expect(htmlOpen).not.toContain("助手同屏");
+        expect(htmlOpen).not.toContain("AI 助手");
+        expect(htmlOpen).not.toContain(">实景<");
+        expect(htmlOpen).toContain('role="slider"');
+        // Zero native form controls anywhere on initial screen
+        expect(htmlOpen).not.toContain("<select");
+        expect(htmlOpen).not.toContain('type="range"');
+        expect(htmlOpen).not.toContain('type="checkbox"');
+        // Contextual drawers and popovers stay closed by default
+        expect(htmlOpen).not.toContain('data-testid="director-v2-scene-popover"');
+        expect(htmlOpen).not.toContain('data-testid="director-v2-cloud-popover"');
+        expect(htmlOpen).not.toContain('data-testid="director-v2-export-popover"');
+        expect(htmlOpen).not.toContain('data-testid="director-v2-shot-inspector"');
+        expect(htmlOpen).not.toContain('data-testid="director-v2-actor-bar"');
 
-    test("DirectorV2Workbench in Web Edition locks to cloud engine without local fallback UI", () => {
-        const spec = defaultStageSpec("网页版片场");
-        const html = renderToStaticMarkup(
+        const reconstructedSpec = {
+            ...spec,
+            stage: { ...spec.stage, kind: "metric_3d" as const, sourceImageNodeId: "img-1" },
+        };
+        const htmlClosed = renderToStaticMarkup(
             <DirectorV2Workbench
                 open
-                spec={spec}
+                spec={reconstructedSpec}
                 theme={canvasThemes.light}
-                imageOptions={[{ nodeId: "img-1", title: "参考空镜" }]}
-                allowLocalEngine={false}
+                imageOptions={[{ nodeId: "img-1", title: "参考空镜", url: "data:image/png;base64,AA" }]}
                 onClose={() => {}}
                 onChangeSpec={() => {}}
                 onReconstruct={() => {}}
                 onExportDrafts={() => {}}
             />,
         );
-        expect(html).toContain('data-testid="director-v2-web-cloud-badge"');
-        expect(html).toContain("云端 3D 重建");
-        expect(html).not.toContain("本地免费深度");
-        expect(html).toContain("自由环绕");
-        expect(html).toContain("导出精修首帧+视频草稿");
+        expect(htmlClosed).toContain('data-director-theme="light"');
+        expect(htmlClosed).not.toContain('aria-label="展开右侧助手栏"');
+        expect(htmlClosed).toContain("实景");
+        expect(htmlClosed).not.toContain("助手同屏");
     });
 
-    test("DirectorV2Workbench renders multi-cut presets, WAND Previs draft action, and Hy3D prop panel", () => {
+    test("DirectorV2ScenePopover shows desktop cloud/local engines, Web Edition lock, and enforces readOnly disabled controls", () => {
+        const spec = defaultStageSpec("夜景追踪");
+        const desktopHtml = renderToStaticMarkup(
+            <DirectorV2ScenePopover
+                spec={spec}
+                theme={canvasThemes.dark}
+                imageOptions={[{ nodeId: "img-1", title: "参考空镜" }]}
+                allowLocalEngine
+                engineMode="cloud"
+                reconstructing={false}
+                readOnly={false}
+                onChangeSpec={() => {}}
+                onReconstruct={() => {}}
+            />,
+        );
+        expect(desktopHtml).toContain('data-testid="director-v2-scene-popover"');
+        expect(desktopHtml).toContain("w-[min(340px,100%)]");
+        expect(desktopHtml).toContain("云端 3D 重建（推荐）");
+        expect(desktopHtml).toContain("本地免费深度");
+        expect(desktopHtml).toContain("色块胶囊");
+        expect(desktopHtml).toContain("写实人形");
+        expect(desktopHtml).not.toContain("高幅人形");
+        expect(desktopHtml).toContain("参考空镜");
+        expect(desktopHtml).not.toContain("<select");
+
+        const webHtml = renderToStaticMarkup(
+            <DirectorV2ScenePopover
+                spec={spec}
+                theme={canvasThemes.light}
+                imageOptions={[{ nodeId: "img-1", title: "参考空镜" }]}
+                allowLocalEngine={false}
+                engineMode="cloud"
+                reconstructing={false}
+                readOnly={false}
+                onChangeSpec={() => {}}
+                onReconstruct={() => {}}
+            />,
+        );
+        expect(webHtml).toContain('data-testid="director-v2-web-cloud-badge"');
+        expect(webHtml).toContain("云端 3D 重建");
+        expect(webHtml).not.toContain("本地免费深度");
+
+        const readOnlyHtml = renderToStaticMarkup(
+            <DirectorV2ScenePopover
+                spec={spec}
+                theme={canvasThemes.light}
+                imageOptions={[{ nodeId: "img-1", title: "参考空镜" }]}
+                allowLocalEngine
+                engineMode="cloud"
+                reconstructing={false}
+                readOnly
+                onChangeSpec={() => {}}
+                onReconstruct={() => {}}
+            />,
+        );
+        expect(readOnlyHtml).toMatch(/<button[^>]*disabled=""[^>]*>.*?云端 3D 重建（推荐）/);
+        expect(readOnlyHtml).toMatch(/<button[^>]*disabled=""[^>]*>.*?本地免费深度/);
+        expect(readOnlyHtml).toMatch(/<button[^>]*disabled=""[^>]*>参考空镜<\/button>/);
+    });
+
+    test("DirectorV2CloudPopover renders plain-language 3D prop & dynamic previs panels, switch control, and readOnly protection", () => {
         const base = defaultStageSpec("多机位追逐");
         const multiSpec = applyMultiCutPreset(base, "three_cam_chase");
         expect(multiSpec.shots).toHaveLength(3);
@@ -114,45 +243,223 @@ describe("director-v2 UI components", () => {
         expect(previsPrompt).toContain("镜头3");
 
         const html = renderToStaticMarkup(
-            <DirectorV2Workbench
-                open
-                projectId="proj-1"
-                spec={multiSpec}
-                theme={canvasThemes.dark}
+            <DirectorV2CloudPopover
+                theme={canvasThemes.light}
                 imageOptions={[{ nodeId: "img-1", title: "纽约街景" }]}
-                onClose={() => {}}
-                onChangeSpec={() => {}}
-                onReconstruct={() => {}}
-                onExportDrafts={() => {}}
+                propController={makeStubCloudPropController({
+                    confirmingProp: true,
+                    propNotice: "已挂入 3D 道具",
+                })}
                 onCreateCloudPrevisDraft={() => {}}
             />,
         );
-        expect(html).toContain("三机位追逐");
-        expect(html).toContain("过肩正反打");
-        expect(html).toContain("俯拍切近景");
-        expect(html).toContain("创建 WAND Previs 草稿");
-        expect(html).toContain("生成 3D 道具");
-        expect(html).toContain("连贯多镜导出");
+        expect(html).toContain('data-testid="director-v2-cloud-popover"');
+        expect(html).toContain("w-[min(368px,100%)]");
+        expect(html).toContain('data-testid="director-v2-previs-panel"');
+        expect(html).toContain('data-testid="director-v2-hy3d-panel"');
+        expect(html).toContain("3D 道具");
+        expect(html).toContain("AI 动态预演");
+        expect(html).toContain("生成动态预演草稿");
+        expect(html).toContain("标准快速");
+        expect(html).toContain("精细质感贴图");
+        expect(html).not.toContain(">云端 WAND 动态预演");
+        expect(html).not.toContain(">混元 3D 道具");
+        expect(html).toContain("¥1.20–¥3.60");
+        expect(html).toContain("¥3.00–¥9.00");
+        expect(html).toContain('role="switch"');
+        expect(html).not.toContain("<select");
+        expect(html).toContain("text-amber-700 dark:text-amber-300");
+        expect(html).toContain("text-emerald-700 dark:text-emerald-400");
+
+        const readOnlyHtml = renderToStaticMarkup(
+            <DirectorV2CloudPopover
+                theme={canvasThemes.light}
+                imageOptions={[{ nodeId: "img-1", title: "纽约街景" }]}
+                readOnly
+                propController={makeStubCloudPropController()}
+                onCreateCloudPrevisDraft={() => {}}
+            />,
+        );
+        expect(readOnlyHtml).toMatch(/<input[^>]*disabled=""[^>]*aria-label="3D 道具描述"/);
+        expect(readOnlyHtml).toMatch(/<button[^>]*role="switch"[^>]*disabled=""/);
     });
 
-    test("DirectorV2Workbench disables mutating and paid actions when readOnly is true", () => {
-        const spec = defaultStageSpec("只读片场");
+    test("DirectorV2ExportPopover, DirectorV2ShotInspector, and DirectorV2ActorBar render custom cinema controls and readOnly guards", () => {
+        const exportHtml = renderToStaticMarkup(
+            <DirectorV2ExportPopover
+                shotCount={3}
+                totalDurationSec={8}
+                exportSequence
+                exporting={false}
+                readOnly={false}
+                previsModel="wand-vega-previs-1.0-flash"
+                onChangePrevisModel={() => {}}
+                onToggleExportSequence={() => {}}
+                onExportLocalDrafts={() => {}}
+                onCreateCloudPrevisDraft={() => {}}
+            />,
+        );
+        expect(exportHtml).toContain('data-testid="director-v2-export-popover"');
+        expect(exportHtml).toContain("3 镜连贯 · 共 8s");
+        expect(exportHtml).toContain("立即导出到画布");
+        expect(exportHtml).toContain("AI 动态预演");
+        expect(exportHtml).toContain("生成动态预演草稿");
+        expect(exportHtml).not.toContain("助手全包");
+
+        const multiSpec = applyMultiCutPreset(defaultStageSpec("三镜追逐"), "three_cam_chase");
+        const inspectorHtml = renderToStaticMarkup(
+            <DirectorV2ShotInspector
+                shot={multiSpec.shots[0]}
+                shotCount={multiSpec.shots.length}
+                readOnly
+                onUpdateShot={() => {}}
+                onApplyPreset={() => {}}
+                onRemoveShot={() => {}}
+                onClose={() => {}}
+            />,
+        );
+        expect(inspectorHtml).toContain('data-testid="director-v2-shot-inspector"');
+        expect(inspectorHtml).toContain("24mm");
+        expect(inspectorHtml).toContain("85mm");
+        expect(inspectorHtml).toContain("三机位追逐");
+        expect(inspectorHtml).toMatch(/<button[^>]*disabled=""[^>]*>.*24mm/);
+        expect(inspectorHtml).toMatch(/<button[^>]*disabled=""[^>]*>大远景<\/button>/);
+
+        const compiled = compileDirectorStage({
+            ...multiSpec,
+            cast: [{ id: "a1", name: "红衣主角", colorTag: "violet", bodyPreset: "standard_male", position: [0, 0, 0], facing: "camera", pose: "stand" }],
+        });
+        const actorHtml = renderToStaticMarkup(
+            <DirectorV2ActorBar
+                cast={compiled.cast}
+                selectedActor={compiled.cast[0]}
+                readOnly={false}
+                onSelectActor={() => {}}
+                onAddActor={() => {}}
+                onUpdateSelectedActor={() => {}}
+                onRemoveSelectedActor={() => {}}
+                onClose={() => {}}
+            />,
+        );
+        expect(actorHtml).toContain('data-testid="director-v2-actor-bar"');
+        expect(actorHtml).toContain("红衣主角");
+        expect(actorHtml).toContain('aria-label="角色颜色 violet"');
+        expect(actorHtml).toContain("#8b5cf6");
+        expect(actorHtml).toContain("姿态：自然站立");
+        expect(actorHtml).toContain('aria-label="角色向左移"');
+        expect(actorHtml).toContain('aria-label="角色向前移"');
+        expect(actorHtml).toContain("看镜头");
+    });
+
+    test("DirectorV2Workbench respects readOnly mode on dock controls and error banner", () => {
+        const multiSpec = applyMultiCutPreset(defaultStageSpec("只读片场"), "three_cam_chase");
+        multiSpec.stage.sourceImageNodeId = "img-1";
+        multiSpec.cast = [{ id: "a1", name: "主角", colorTag: "blue", bodyPreset: "standard_male", position: [0, 0, 0], facing: "camera", pose: "stand" }];
         const html = renderToStaticMarkup(
             <DirectorV2Workbench
                 open
-                readOnly
-                projectId="proj-1"
-                spec={spec}
+                spec={multiSpec}
                 theme={canvasThemes.light}
                 imageOptions={[{ nodeId: "img-1", title: "参考图" }]}
+                reconstructError="云端重建超时"
+                allowLocalEngine
+                readOnly
                 onClose={() => {}}
                 onChangeSpec={() => {}}
                 onReconstruct={() => {}}
                 onExportDrafts={() => {}}
-                onCreateCloudPrevisDraft={() => {}}
             />,
         );
         expect(html).toContain("只读预览");
-        expect(html).not.toContain("导出精修首帧+视频草稿");
+        expect(html).not.toContain("一键改用本地免费深度");
+        expect(html).toMatch(/<input[^>]*disabled=""[^>]*aria-label="片场名称"[^>]*value="只读片场"/);
+    });
+
+    test("resolveDirectorEscapeAction protects IME, higher overlays, all popovers, and side-by-side Agent focus", () => {
+        expect(
+            resolveDirectorEscapeAction({
+                defaultPrevented: false,
+                isComposing: true,
+                hasHigherOverlay: false,
+                focusOutsideWorkbench: false,
+                openPopover: "cloud",
+            }),
+        ).toBe("ignore");
+        expect(
+            resolveDirectorEscapeAction({
+                defaultPrevented: false,
+                isComposing: false,
+                hasHigherOverlay: true,
+                focusOutsideWorkbench: false,
+                openPopover: "scene",
+            }),
+        ).toBe("ignore");
+        expect(
+            resolveDirectorEscapeAction({
+                defaultPrevented: false,
+                isComposing: false,
+                hasHigherOverlay: false,
+                focusOutsideWorkbench: true,
+                openPopover: "scene",
+            }),
+        ).toBe("ignore");
+        for (const pop of ["scene", "cloud", "export", "shot", "actor"] as const) {
+            expect(
+                resolveDirectorEscapeAction({
+                    defaultPrevented: false,
+                    isComposing: false,
+                    hasHigherOverlay: false,
+                    focusOutsideWorkbench: false,
+                    openPopover: pop,
+                }),
+            ).toBe("close_popover");
+        }
+        expect(
+            resolveDirectorEscapeAction({
+                defaultPrevented: false,
+                isComposing: false,
+                hasHigherOverlay: false,
+                focusOutsideWorkbench: false,
+                openPopover: null,
+            }),
+        ).toBe("close_workbench");
+    });
+
+    test("syncExportSequenceForShotCount auto-enables on 1->N transition and preserves manual opt-out across multi-shot edits", () => {
+        expect(syncExportSequenceForShotCount(false, 1, 3)).toBe(true);
+        expect(syncExportSequenceForShotCount(true, 3, 1)).toBe(false);
+        expect(syncExportSequenceForShotCount(false, 3, 4)).toBe(false);
+        expect(syncExportSequenceForShotCount(true, 3, 2)).toBe(true);
+    });
+
+    test("DirectorV2StatusChips, DirectorV2ViewfinderHud, and DirectorV2ShotPreview enforce adaptive contrast and drawer telemetry hiding", () => {
+        const chipsHtml = renderToStaticMarkup(
+            <DirectorV2StatusChips
+                agentSyncedNotice
+                warnings={[{ level: "warn", code: "crowded", message: "角色站位过近" }]}
+            />,
+        );
+        expect(chipsHtml).toContain("助手已同步更新画面");
+        expect(chipsHtml).toContain("text-emerald-600 dark:text-emerald-400");
+        expect(chipsHtml).toContain("角色站位过近");
+        expect(chipsHtml).toContain("text-amber-700 dark:text-amber-300");
+
+        const shot = defaultStageSpec("对比检查").shots[0];
+        const hudVisible = renderToStaticMarkup(
+            <DirectorV2ViewfinderHud cameraView="camera" activeShot={shot} playheadSec={1.5} hideBottomTelemetry={false} />,
+        );
+        expect(hudVisible).toContain("mm");
+
+        const hudHidden = renderToStaticMarkup(
+            <DirectorV2ViewfinderHud cameraView="camera" activeShot={shot} playheadSec={1.5} hideBottomTelemetry />,
+        );
+        expect(hudHidden).not.toContain("mm");
+
+        const stripHtml = renderToStaticMarkup(
+            <DirectorV2ShotPreview thumbs={{}} playheadSec={0} durationSec={4} onJumpToTime={() => {}} />,
+        );
+        expect(stripHtml).toContain('data-canvas-no-zoom="true"');
+        expect(stripHtml).toContain("var(--director-chip-bg)");
+        expect(stripHtml).not.toContain("bg-neutral-900");
     });
 });

@@ -1,18 +1,19 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { App, Button, Input, Select } from "antd";
+import { App, Button, Input, Segmented, Select, type InputRef } from "antd";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { assetFolderQueryKey, assetLibraryQueryKey, assetPickerQueryKey } from "@/components/assets/asset-view-session";
+import { EntityCardFields, useEntityTabs } from "@/components/assets/entity-card-fields";
 import { EntityCardRepresentationsSection, EntityCategoryGlyph } from "@/components/assets/entity-card-representations-section";
 import { EntityCardVersionLockBar } from "@/components/assets/entity-card-version-lock-bar";
 import { EntityCardVoiceSection } from "@/components/assets/entity-card-voice-section";
+import { useEntityCardDrafts } from "@/components/assets/use-entity-card-drafts";
 import { AppModal } from "@/components/ui/product/app-modal";
 import { usePersonalAssetLibrary } from "@/hooks/use-personal-asset-library";
 import { createClientId } from "@/lib/client-id";
 import {
     ENTITY_CATEGORIES,
     ENTITY_CATEGORY_META,
-    ENTITY_REPRESENTATION_ROLES,
     MAX_ENTITY_REPRESENTATIONS,
     applyEntityDefinitionDraftField,
     buildEntityDefinitionDraft,
@@ -22,6 +23,8 @@ import {
     entityCardIsProjectExclusive,
     entityCardRepresentations,
     entityCardVersion,
+    preferredEntityRepresentation,
+    withEntityPrimary,
     hasEntityCardCoreContentChanged,
     normalizeEntityCategory,
     type EntityCardInitialDraft,
@@ -32,6 +35,8 @@ import { saveUnifiedEntityCardAsset } from "@/services/workspace-asset-repositor
 import { useAssetStore } from "@/stores/use-asset-store";
 import type { AudioAsset, EntityAsset, EntityCategory, EntityRepresentation, EntityVoiceBinding, ImageAsset } from "@/stores/asset-types";
 import { CanvasNodeType, type CanvasNodeData } from "@/types/canvas";
+
+import "./entity-card-modal.css";
 
 type Props = {
     open: boolean;
@@ -85,7 +90,7 @@ export function EntityCardModal({
 
     const imageUploadInputRef = useRef<HTMLInputElement>(null);
     const draftEntityIdRef = useRef<string>("");
-    const initializedSessionKeyRef = useRef<string>("");
+    const sessionRef = useRef<{ key: string; active: boolean } | null>(null);
     const initialDraftDefRef = useRef<DefinitionDraft>({});
     const unlockedFromLockedRef = useRef<boolean>(false);
     const assetRef = useRef(asset);
@@ -93,18 +98,22 @@ export function EntityCardModal({
     initialDraftRef.current = initialDraft;
     assetRef.current = asset;
 
-    const [category, setCategory] = useState<EntityCategory>(initialCategory);
-    const [title, setTitle] = useState("");
-    const [tagsInput, setTagsInput] = useState("");
-    const [folderId, setFolderId] = useState("");
-    const [projectName, setProjectName] = useState("");
-    const [definition, setDefinition] = useState<DefinitionDraft>({});
-    const [representations, setRepresentations] = useState<EntityRepresentation[]>([]);
-    const [selectedRepId, setSelectedRepId] = useState<string | null>(null);
-    const [voice, setVoice] = useState<EntityVoiceBinding>({});
-    const [locked, setLocked] = useState(false);
-    const [projectExclusive, setProjectExclusive] = useState(false);
+    const { category, draft, resetDrafts, selectCategory, update } = useEntityCardDrafts(initialCategory, initialFolderId, defaultProjectName);
+    const { title, tags, folderId, projectName, definition, selectedRepId, voice, locked, projectExclusive } = draft;
+    // Merely viewing a legacy card must not change its stored roles or version.
+    const representations = useMemo(() => withEntityPrimary(draft.representations, category), [draft.representations, category]);
+    const setRepresentations = (change: (items: EntityRepresentation[]) => EntityRepresentation[]) =>
+        update(current => {
+            const items = withEntityPrimary(current.representations, category);
+            return { representations: withEntityPrimary(change(items), category) };
+        });
+    const setSelectedRepId = (id: string | null) => update({ selectedRepId: id });
+    const setVoice = (value: EntityVoiceBinding) => update({ voice: value });
     const [uploadingImages, setUploadingImages] = useState(false);
+    const nameRef = useRef<InputRef>(null);
+    const { formRef, activeTab, setActiveTab, switchTab } = useEntityTabs();
+    const [missingName, setMissingName] = useState(false);
+    const [uploadingVoice, setUploadingVoice] = useState(false);
     const [saving, setSaving] = useState(false);
 
     const foldersQuery = useQuery({
@@ -144,73 +153,73 @@ export function EntityCardModal({
         [canvasNodes],
     );
 
+    useEffect(() => {
+        if (sessionRef.current) sessionRef.current.active = true;
+        return () => {
+            if (sessionRef.current) sessionRef.current.active = false;
+        };
+    }, []);
     const assetIdKey = mode === "edit" ? asset?.id || "" : "new";
     useEffect(() => {
         if (!open) {
-            initializedSessionKeyRef.current = "";
+            sessionRef.current = null;
             return;
         }
         const draftKey = initialDraft?.representation?.storageKey || initialDraft?.representation?.url || initialDraft?.title || "";
         const sessionKey = `${mode}:${assetIdKey}:${initialCategory}:${initialFolderId}:${defaultProjectName}:${draftKey}`;
-        if (initializedSessionKeyRef.current === sessionKey) return;
-        initializedSessionKeyRef.current = sessionKey;
+        if (sessionRef.current?.key === sessionKey) return;
+        sessionRef.current = { key: sessionKey, active: true };
 
+        setMissingName(false);
+        setActiveTab("basic");
+        setUploadingImages(false);
+        setUploadingVoice(false);
         const targetAsset = assetRef.current;
         if (mode === "edit" && targetAsset) {
             draftEntityIdRef.current = targetAsset.id;
             const nextCategory = normalizeEntityCategory(targetAsset.category);
             const nextReps = entityCardRepresentations(targetAsset);
-            setCategory(nextCategory);
-            setTitle(targetAsset.title || "");
-            setTagsInput((targetAsset.tags || []).join("、"));
-            setFolderId(targetAsset.folderId || "");
-            setProjectName(typeof targetAsset.metadata?.projectName === "string" ? targetAsset.metadata.projectName : "");
             const initialDef = buildEntityDefinitionDraft(targetAsset.data?.definition);
             initialDraftDefRef.current = initialDef;
             unlockedFromLockedRef.current = false;
-            setDefinition(initialDef);
-            setRepresentations(nextReps);
-            setSelectedRepId(nextReps[0]?.id || null);
             const defVoiceLang = stringField(targetAsset.data?.definition, "voiceLanguage");
             const defVoiceAge = stringField(targetAsset.data?.definition, "voiceAge");
             const defVoiceTimbre = stringField(targetAsset.data?.definition, "voiceTimbre");
-            setVoice({
-                ...(defVoiceLang ? { language: defVoiceLang } : {}),
-                ...(defVoiceAge ? { voiceAge: defVoiceAge } : {}),
-                ...(defVoiceTimbre ? { timbre: defVoiceTimbre } : {}),
-                ...(targetAsset.data?.voice || {}),
+            resetDrafts(nextCategory, {
+                title: targetAsset.title || "",
+                tags: targetAsset.tags ?? [],
+                folderId: targetAsset.folderId || "",
+                projectName: typeof targetAsset.metadata?.projectName === "string" ? targetAsset.metadata.projectName : "",
+                definition: initialDef,
+                representations: nextReps,
+                selectedRepId: preferredEntityRepresentation(nextReps)?.id || null,
+                voice: {
+                    ...(defVoiceLang ? { language: defVoiceLang } : {}),
+                    ...(defVoiceAge ? { voiceAge: defVoiceAge } : {}),
+                    ...(defVoiceTimbre ? { timbre: defVoiceTimbre } : {}),
+                    ...(targetAsset.data?.voice || {}),
+                },
+                locked: entityCardIsLocked(targetAsset),
+                projectExclusive: entityCardIsProjectExclusive(targetAsset),
             });
-            setLocked(entityCardIsLocked(targetAsset));
-            setProjectExclusive(entityCardIsProjectExclusive(targetAsset));
             return;
         }
         const draft = initialDraftRef.current;
         draftEntityIdRef.current = createClientId();
-        setCategory(initialCategory);
-        setTitle(draft?.title || "");
-        setTagsInput("");
-        setFolderId(initialFolderId && !initialFolderId.startsWith("builtin:") && initialFolderId !== "all" && initialFolderId !== "uncategorized" ? initialFolderId : "");
-        setProjectName(defaultProjectName);
         const initialCreateDef = { ...buildEntityDefinitionDraft(null), ...(draft?.definition || {}) };
         initialDraftDefRef.current = initialCreateDef;
         unlockedFromLockedRef.current = false;
-        setDefinition(initialCreateDef);
-        setRepresentations([]);
-        setSelectedRepId(null);
-        setVoice({});
-        setLocked(false);
-        setProjectExclusive(false);
+        resetDrafts(initialCategory, { title: draft?.title || "", definition: initialCreateDef });
         if (draft?.representation) {
             void ensurePersistableImageRep(draft.representation);
         }
     }, [open, mode, assetIdKey, initialCategory, initialFolderId, defaultProjectName, initialDraft?.representation?.storageKey, initialDraft?.representation?.url, initialDraft?.title]);
 
     const activeRep = useMemo(
-        () => representations.find((item) => item.id === selectedRepId) || representations[0] || null,
+        () => representations.find((item) => item.id === selectedRepId) || preferredEntityRepresentation(representations) || null,
         [representations, selectedRepId],
     );
     const remainingSlots = Math.max(0, MAX_ENTITY_REPRESENTATIONS - representations.length);
-    const currentVersion = mode === "edit" ? entityCardVersion(asset) : 1;
     const contentLocked = mode === "edit" && locked;
     const referencedShotCount = useMemo(
         () => (mode === "edit" && asset ? countCanvasShotsReferencingEntity(asset.id, canvasNodes) : 0),
@@ -218,22 +227,52 @@ export function EntityCardModal({
     );
 
     const handleCategoryChange = (nextCategory: EntityCategory) => {
-        setCategory(nextCategory);
-        const validRoles = new Set(ENTITY_REPRESENTATION_ROLES[nextCategory].map((item) => item.value));
-        const fallbackRole = ENTITY_REPRESENTATION_ROLES[nextCategory][1]?.value || "primary";
-        setRepresentations((current) =>
-            current.map((item) => (validRoles.has(item.role) ? item : { ...item, role: item.role === "primary" ? "primary" : fallbackRole })),
-        );
+        setActiveTab("basic");
+        selectCategory(nextCategory);
+        setMissingName(false);
     };
 
     const appendRepresentation = (rep: Omit<EntityRepresentation, "id" | "role"> & { role?: string }) => {
+        // Generate the ID once, outside React's replayable state updater.
+        const id = `rep-${createClientId().slice(0, 8)}`;
         setRepresentations((current) => {
             if (current.length >= MAX_ENTITY_REPRESENTATIONS) return current;
             const role = rep.role || (current.length === 0 ? "primary" : category === "character" ? "front" : "angle");
-            const created: EntityRepresentation = { ...rep, id: `rep-${createClientId().slice(0, 8)}`, role };
-            setSelectedRepId(created.id);
-            return [...current, created];
+            return [...current, { ...rep, id, role }];
         });
+        setSelectedRepId(id);
+    };
+
+    const uploadImages = async (files: File[], source?: Partial<EntityRepresentation>) => {
+        if (!files.length) return;
+        const session = sessionRef.current;
+        const stillOpen = () => session?.active && session === sessionRef.current;
+        const allowed = files.slice(0, source ? 1 : remainingSlots);
+        setUploadingImages(true);
+        try {
+            for (const file of allowed) {
+                const resource = await uploadResourceFile(file, "image");
+                if (!stillOpen()) return;
+                appendRepresentation({
+                    url: resourceFileUrl(resource.id),
+                    storageKey: resourceStorageKey(resource.id),
+                    resourceId: resource.id,
+                    width: resource.width || source?.width,
+                    height: resource.height || source?.height,
+                    role: source?.role,
+                    label: source?.label,
+                });
+            }
+            if (files.length > allowed.length) {
+                message.warning(`最多添加 ${MAX_ENTITY_REPRESENTATIONS} 张，本次已添加前 ${allowed.length} 张`);
+            } else if (!source) {
+                message.success(`已添加 ${allowed.length} 张参考图`);
+            }
+        } catch (error) {
+            if (stillOpen()) message.error(error instanceof Error ? error.message : "上传参考图失败");
+        } finally {
+            if (stillOpen()) setUploadingImages(false);
+        }
     };
 
     const ensurePersistableImageRep = async (input: {
@@ -260,23 +299,11 @@ export function EntityCardModal({
         const rawUrl = (input.url || "").trim();
         if (!rawUrl) return;
         if (rawUrl.startsWith("data:")) {
-            setUploadingImages(true);
             try {
                 const file = dataUrlToFile(rawUrl, (input.label || "entity-ref").replace(/[^\w\u4e00-\u9fa5-]+/g, "_"));
-                const uploaded = await uploadResourceFile(file, "image");
-                appendRepresentation({
-                    url: resourceFileUrl(uploaded.id),
-                    storageKey: resourceStorageKey(uploaded.id),
-                    resourceId: uploaded.id,
-                    width: uploaded.width || input.width,
-                    height: uploaded.height || input.height,
-                    role: input.role,
-                    label: input.label,
-                });
+                await uploadImages([file], input);
             } catch (error) {
                 message.error(error instanceof Error ? error.message : "上传参考图失败");
-            } finally {
-                setUploadingImages(false);
             }
             return;
         }
@@ -289,33 +316,11 @@ export function EntityCardModal({
         });
     };
 
-    const handleUploadFiles = async (files: File[]) => {
-        if (!files.length) return;
-        const allowed = files.slice(0, remainingSlots);
-        if (!allowed.length) {
-            message.warning(`最多只能添加 ${MAX_ENTITY_REPRESENTATIONS} 张参考图`);
-            return;
-        }
-        setUploadingImages(true);
-        try {
-            let added = 0;
-            for (const file of allowed) {
-                const resource = await uploadResourceFile(file, "image");
-                appendRepresentation({
-                    url: resourceFileUrl(resource.id),
-                    storageKey: resourceStorageKey(resource.id),
-                    resourceId: resource.id,
-                    width: resource.width,
-                    height: resource.height,
-                });
-                added += 1;
-            }
-            if (added) message.success(`已添加 ${added} 张参考图`);
-        } catch (error) {
-            message.error(error instanceof Error ? error.message : "上传参考图失败");
-        } finally {
-            setUploadingImages(false);
-        }
+    const handleUploadFiles = (files: File[]) => {
+        if (uploadingImages || contentLocked || saving) return;
+        const images = files.filter((file) => !file.type || file.type.startsWith("image/"));
+        if (images.length !== files.length) message.warning("只能添加图片，已跳过其他文件");
+        void uploadImages(images);
     };
 
     const handlePickLibraryImage = async (img: ImageAsset) => {
@@ -347,46 +352,47 @@ export function EntityCardModal({
     };
 
     const handleSetPrimary = (repId: string) => {
-        setRepresentations((current) => {
-            const target = current.find((item) => item.id === repId);
-            if (!target) return current;
-            const others = current.filter((item) => item.id !== repId).map((item) =>
-                item.role === "primary" ? { ...item, role: category === "character" ? "front" : "angle" } : item,
-            );
-            return [{ ...target, role: "primary" }, ...others];
+        update(current => ({ representations: withEntityPrimary(current.representations, category, repId), selectedRepId: repId }));
+    };
+
+    const handleMoveRep = (id: string, targetId: string) => {
+        setRepresentations(current => {
+            const from = current.findIndex(item => item.id === id);
+            const to = current.findIndex(item => item.id === targetId);
+            if (from < 0 || to < 0 || from === to) return current;
+            const next = [...current];
+            next.splice(to, 0, ...next.splice(from, 1));
+            return next;
         });
-        setSelectedRepId(repId);
+        setSelectedRepId(id);
     };
 
     const handleRemoveRep = (repId: string) => {
-        setRepresentations((current) => {
-            const next = current.filter((item) => item.id !== repId);
-            if (selectedRepId === repId) setSelectedRepId(next[0]?.id || null);
-            return next;
-        });
+        setRepresentations(current => current.filter(item => item.id !== repId));
+        if (selectedRepId === repId) setSelectedRepId(null);
     };
 
-    const updateActiveRep = (patch: Partial<EntityRepresentation>) => {
+    const updateActiveLabel = (label: string) => {
         if (!activeRep) return;
-        setRepresentations((current) => current.map((item) => (item.id === activeRep.id ? { ...item, ...patch } : item)));
+        setRepresentations(current => current.map(item => item.id === activeRep.id ? { ...item, label } : item));
     };
 
     const updateDef = (key: string, value: string) => {
-        setDefinition((current) => ({ ...current, [key]: value }));
+        update({ definition: { ...definition, [key]: value } });
     };
 
     const handleSave = async () => {
+        if (saving || uploadingImages || uploadingVoice) return;
         const trimmedTitle = title.trim();
         if (!trimmedTitle) {
-            message.warning(`请先填写${ENTITY_CATEGORY_META[category].label}名称`);
+            setMissingName(true);
+            setActiveTab("basic");
+            // Wait for the name field to be visible when validation switches tabs.
+            requestAnimationFrame(() => nameRef.current?.focus());
             return;
         }
         setSaving(true);
         try {
-            const tags = tagsInput
-                .split(/[、,，\s]+/)
-                .map((item) => item.trim())
-                .filter(Boolean);
             const aliases = (definition.aliasesText || "")
                 .split(/[、,，]+/)
                 .map((item) => item.trim())
@@ -404,21 +410,16 @@ export function EntityCardModal({
                     value,
                 });
             setDefField("consistencyPrompt", definition.consistencyPrompt || "");
-            delete nextDefinition.voiceLanguage;
-            delete nextDefinition.voiceAge;
-            delete nextDefinition.voiceTimbre;
-
+            if (aliases.length || rawExistingDef?.aliases) {
+                nextDefinition.aliases = aliases;
+            }
             if (category === "character") {
-                setDefField("role", definition.role || "");
-                const baselineAliases = (initialDraftDefRef.current.aliasesText || "").trim();
-                if (mode === "create" || (rawExistingDef && "aliases" in rawExistingDef) || (definition.aliasesText || "").trim() !== baselineAliases) {
-                    nextDefinition.aliases = aliases;
+                delete nextDefinition.voiceLanguage;
+                delete nextDefinition.voiceAge;
+                delete nextDefinition.voiceTimbre;
+                for (const key of ["role", "appearance", "physique", "clothing", "personality", "props"]) {
+                    setDefField(key, definition[key] || "");
                 }
-                setDefField("appearance", definition.appearance || "");
-                setDefField("physique", definition.physique || "");
-                setDefField("clothing", definition.clothing || "");
-                setDefField("personality", definition.personality || "");
-                setDefField("props", definition.props || "");
                 if (voice.language?.trim()) nextDefinition.voiceLanguage = voice.language.trim();
                 if (voice.voiceAge?.trim()) nextDefinition.voiceAge = voice.voiceAge.trim();
                 if (voice.timbre?.trim()) nextDefinition.voiceTimbre = voice.timbre.trim();
@@ -451,7 +452,7 @@ export function EntityCardModal({
                   }
                 : undefined;
 
-            const normalizedReps = representations.slice(0, MAX_ENTITY_REPRESENTATIONS);
+            const normalizedReps = draft.representations.slice(0, MAX_ENTITY_REPRESENTATIONS);
             const cover = entityCardCover({ coverUrl: "", data: { definition: nextDefinition, representations: normalizedReps } });
             const trimmedProjectName = projectName.trim();
             const nextMetadata: Record<string, unknown> = {
@@ -542,7 +543,7 @@ export function EntityCardModal({
                     ]);
                     onSaved?.(unlockedSaved);
                     const detail = relockError instanceof Error ? relockError.message : "重新锁定失败";
-                    message.error(`修改已保存为 v${entityCardVersion(unlockedSaved)}，但自动重新锁定失败（${detail}），请手动点击「锁定定稿」`);
+                    message.error(`修改已保存，但自动重新锁定失败（${detail}），请手动点击「锁定定稿」`);
                     onClose();
                     return;
                 }
@@ -557,9 +558,7 @@ export function EntityCardModal({
             const label = ENTITY_CATEGORY_META[category].label;
             message.success(
                 mode === "edit"
-                    ? coreChanged
-                        ? `${label}已升版至 v${nextVersion}${referencedShotCount > 0 ? `（画布中 ${referencedShotCount} 个旧镜头将显示升版提醒）` : ""}`
-                        : `${label}已更新`
+                    ? `${label}已更新${coreChanged && referencedShotCount > 0 ? `，请检查引用此卡的 ${referencedShotCount} 个镜头` : ""}`
                     : `${label}已创建`,
             );
             onSaved?.(savedAsset);
@@ -572,252 +571,200 @@ export function EntityCardModal({
     };
 
     const meta = ENTITY_CATEGORY_META[category];
+    const uploading = uploadingImages || uploadingVoice;
+    const create = mode === "create";
+    const lockedFields = contentLocked || saving;
+    const character = category === "character";
+    const showLockInFooter = locked && activeTab !== "assets";
+    const versionBar = (
+        <EntityCardVersionLockBar
+            mode={mode}
+            character={character}
+            locked={locked}
+            projectExclusive={projectExclusive}
+            compact={showLockInFooter}
+            disabled={saving || uploading}
+            onToggleLocked={(nextLocked) => {
+                if (!nextLocked && !create && asset && entityCardIsLocked(asset)) {
+                    unlockedFromLockedRef.current = true;
+                }
+                update({ locked: nextLocked });
+            }}
+            onToggleProjectExclusive={value => update({ projectExclusive: value })}
+        />
+    );
+    const filing = (
+        <>
+            <div className="entity-row">
+                <label className="entity-field">
+                    归属文件夹
+                    <Select
+                        value={folderId}
+                        options={folderOptions}
+                        loading={foldersQuery.isLoading}
+                        disabled={saving || foldersQuery.isError}
+                        aria-label="归属文件夹"
+                        onChange={(val) => update({ folderId: val || "" })}
+                    />
+                </label>
+                <label className="entity-field">
+                    所属项目
+                    <Input disabled={saving} placeholder="例如，霓虹雨夜第一季" value={projectName} onChange={(e) => update({ projectName: e.target.value })} />
+                </label>
+            </div>
+            {foldersQuery.isError && (
+                <div role="alert">文件夹加载失败 <Button type="link" onClick={() => void foldersQuery.refetch()}>重试</Button></div>
+            )}
+            <label className="entity-field">
+                标签
+                <Select<string[]>
+                    mode="tags"
+                    aria-label="标签"
+                    placeholder="输入标签，按回车添加"
+                    open={false}
+                    suffixIcon={null}
+                    disabled={saving}
+                    value={tags}
+                    onChange={value => update({ tags: value })}
+                />
+            </label>
+            {!showLockInFooter && versionBar}
+        </>
+    );
 
     return (
         <AppModal
+            stageDocked
             open={open}
-            title={null}
-            footer={null}
-            destroyOnHidden
+            variant="form"
+            className="entity-editor"
+            title={create ? (
+                <Segmented<EntityCategory>
+                    aria-label="主体卡类型"
+                    value={category}
+                    disabled={saving || uploading}
+                    onChange={handleCategoryChange}
+                    options={ENTITY_CATEGORIES.map((item) => ({
+                        value: item,
+                        label: ENTITY_CATEGORY_META[item].label,
+                        icon: <EntityCategoryGlyph category={item} />,
+                    }))}
+                />
+            ) : `编辑${meta.label}`}
+            footer={
+                <>
+                    {showLockInFooter && versionBar}
+                    {!locked && referencedShotCount > 0 && (
+                        <span className="entity-version">{referencedShotCount} 个镜头已引用，修改后请检查关联镜头</span>
+                    )}
+                    <Button type="text" disabled={saving} onClick={onClose}>取消</Button>
+                    <Button type="primary" disabled={uploading} loading={saving} onClick={() => void handleSave()}>
+                        {uploading ? "上传中…" : create ? `创建${meta.label}` : "保存修改"}
+                    </Button>
+                </>
+            }
             closable={!saving}
             mask={{ closable: !saving }}
             keyboard={!saving}
-            width="min(1120px, calc(100vw - 32px))"
+            width="min(804px, calc(100vw - 32px))"
             onCancel={() => { if (!saving) onClose(); }}
-            flush
         >
             <input
                 ref={imageUploadInputRef}
                 type="file"
                 accept="image/*"
                 multiple
-                className="hidden"
+                hidden
                 onChange={(event) => {
                     const files = Array.from(event.currentTarget.files || []);
                     event.currentTarget.value = "";
-                    void handleUploadFiles(files);
+                    handleUploadFiles(files);
                 }}
             />
-            <div className="flex h-[min(760px,calc(100dvh-48px))] min-h-0 flex-col overflow-hidden bg-background text-foreground">
-                <div className="grid min-h-0 flex-1 grid-rows-[minmax(260px,42%)_minmax(0,1fr)] md:grid-cols-[minmax(0,1.15fr)_minmax(380px,1fr)] md:grid-rows-1">
-                    <EntityCardRepresentationsSection
-                        category={category}
-                        readOnly={contentLocked}
-                        title={title}
-                        representations={representations}
-                        activeRep={activeRep}
-                        uploadingImages={uploadingImages}
-                        remainingSlots={remainingSlots}
-                        imageUploadInputRef={imageUploadInputRef}
-                        libraryImageAssets={libraryImageAssets}
-                        canvasImageNodes={canvasImageNodes}
-                        onSelectRep={setSelectedRepId}
-                        onUpdateActiveRep={updateActiveRep}
-                        onSetPrimary={handleSetPrimary}
-                        onRemoveRep={handleRemoveRep}
-                        onPickLibraryImage={handlePickLibraryImage}
-                        onPickCanvasImage={handlePickCanvasImage}
-                    />
+            <div data-agent-quote-source={`${meta.label}「${title.trim() || "未命名主体卡"}」`}
+                data-agent-quote-kind="entity" data-agent-quote-entity-id={asset?.id || ""}
+                className="entity-layout" data-locked={locked} key={assetIdKey + category} onPaste={event => {
+                if (lockedFields || uploadingImages) return;
+                const files = Array.from(event.clipboardData.files).filter(file => file.type.startsWith("image/"));
+                if (!files.length) return;
+                event.preventDefault();
+                event.stopPropagation();
+                handleUploadFiles(files);
+            }}>
+                <EntityCardRepresentationsSection
+                    category={category}
+                    readOnly={contentLocked || saving}
+                    onDropFiles={handleUploadFiles}
+                    title={title}
+                    representations={representations}
+                    activeRep={activeRep}
+                    uploadingImages={uploadingImages}
+                    remainingSlots={remainingSlots}
+                    imageUploadInputRef={imageUploadInputRef}
+                    libraryImageAssets={libraryImageAssets}
+                    canvasImageNodes={canvasImageNodes}
+                    onSelectRep={setSelectedRepId}
+                    onChangeLabel={updateActiveLabel}
+                    onSetPrimary={handleSetPrimary}
+                    onMoveRep={handleMoveRep}
+                    onRemoveRep={handleRemoveRep}
+                    onPickLibraryImage={handlePickLibraryImage}
+                    onPickCanvasImage={handlePickCanvasImage}
+                />
 
-                    <aside className="thin-scrollbar min-h-0 overflow-y-auto px-5 py-5 pr-12">
-                        <header className="mb-4 space-y-3 border-b border-border pb-4">
-                            <div className="flex items-center gap-2">
-                                {mode === "create" ? (
-                                    <div className="inline-flex rounded-lg border border-border bg-foreground/[.03] p-0.5" role="radiogroup" aria-label="主体卡类型">
-                                        {ENTITY_CATEGORIES.map((item) => (
-                                            <button
-                                                key={item}
-                                                type="button"
-                                                role="radio"
-                                                aria-checked={category === item}
-                                                onClick={() => handleCategoryChange(item)}
-                                                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition ${category === item ? "bg-background text-foreground shadow-sm" : "text-[var(--user-ink-muted)] hover:text-foreground"}`}
-                                            >
-                                                <EntityCategoryGlyph category={item} className="size-3.5" />
-                                                <span>{ENTITY_CATEGORY_META[item].label}</span>
-                                            </button>
-                                        ))}
-                                    </div>
-                                ) : (
-                                    <span className="inline-flex items-center gap-1.5 rounded-md border border-border bg-foreground/[.04] px-2.5 py-1 text-xs font-semibold">
-                                        <EntityCategoryGlyph category={category} className="size-3.5" />
-                                        <span>{meta.label}</span>
-                                    </span>
-                                )}
-                            </div>
-                            <EntityCardVersionLockBar
-                                mode={mode}
-                                version={currentVersion}
-                                locked={locked}
-                                projectExclusive={projectExclusive}
-                                referencedShotCount={referencedShotCount}
-                                disabled={saving}
-                                onToggleLocked={(nextLocked) => {
-                                    if (!nextLocked && mode === "edit" && asset && entityCardIsLocked(asset)) {
-                                        unlockedFromLockedRef.current = true;
-                                    }
-                                    setLocked(nextLocked);
-                                }}
-                                onToggleProjectExclusive={setProjectExclusive}
-                            />
-                            <label className="grid gap-1">
-                                <span className="text-xs font-medium text-[var(--user-ink-muted)]">名称（必填）</span>
+                <div className="entity-form thin-scrollbar" ref={formRef}>
+                    <EntityCardFields
+                        category={category}
+                        definition={definition}
+                        onChange={updateDef}
+                        readOnly={lockedFields}
+                        activeTab={activeTab}
+                        onTabChange={switchTab}
+                        initial={mode === "edit" || initialCategory === category ? initialDraftDefRef.current : {}}
+                        filing={filing}
+                        character={character ? {
+                            voice,
+                            voiceBusy: uploadingVoice,
+                            onVoiceChange: setVoice,
+                            audio: (
+                                <EntityCardVoiceSection
+                                    open={open}
+                                    visible={activeTab === "basic"}
+                                    uploadingSample={uploadingVoice}
+                                    value={voice}
+                                    libraryAudioAssets={libraryAudioAssets}
+                                    canvasAudioNodes={canvasAudioNodes}
+                                    readOnly={lockedFields}
+                                    onUploadingChange={setUploadingVoice}
+                                    onChange={setVoice}
+                                />
+                            ),
+                        } : undefined}
+                        nameField={
+                            <label className="entity-field">
+                                <span className="flex items-center">
+                                    {meta.shortLabel}名称
+                                    {missingName ? <span className="ml-auto" role="alert">请填写{meta.shortLabel}名称</span> : <span className="entity-required">必填</span>}
+                                </span>
                                 <Input
+                                    ref={nameRef}
                                     autoFocus
-                                    disabled={contentLocked}
+                                    required
+                                    disabled={lockedFields}
                                     placeholder={meta.placeholderTitle}
                                     value={title}
                                     maxLength={80}
-                                    onChange={(event) => setTitle(event.target.value)}
+                                    status={missingName ? "error" : undefined}
+                                    aria-invalid={missingName}
+                                    onChange={(event) => {
+                                        update({ title: event.target.value });
+                                        if (event.target.value.trim()) setMissingName(false);
+                                    }}
                                 />
                             </label>
-                            <div className="grid gap-2.5 sm:grid-cols-2">
-                                <label className="grid gap-1">
-                                    <span className="text-xs text-[var(--user-ink-muted)]">归属文件夹</span>
-                                    <Select
-                                        size="small"
-                                        value={folderId}
-                                        options={folderOptions}
-                                        aria-label="归属文件夹"
-                                        onChange={(val) => setFolderId(val || "")}
-                                    />
-                                </label>
-                                <label className="grid gap-1">
-                                    <span className="text-xs text-[var(--user-ink-muted)]">所属项目 / 剧集名</span>
-                                    <Input
-                                        size="small"
-                                        placeholder="例如：霓虹雨夜第一季"
-                                        value={projectName}
-                                        onChange={(event) => setProjectName(event.target.value)}
-                                    />
-                                </label>
-                            </div>
-                            <label className="grid gap-1">
-                                <span className="text-xs text-[var(--user-ink-muted)]">标签（顿号或逗号分隔）</span>
-                                <Input
-                                    size="small"
-                                    placeholder="例如：主角、现代、雨夜"
-                                    value={tagsInput}
-                                    onChange={(event) => setTagsInput(event.target.value)}
-                                />
-                            </label>
-                        </header>
-
-                        <fieldset disabled={contentLocked} className="m-0 min-w-0 space-y-4 border-0 p-0">
-                            {category === "character" ? (
-                                <>
-                                    <div className="grid gap-2.5 sm:grid-cols-2">
-                                        <label className="grid gap-1">
-                                            <span className="text-xs font-medium text-[var(--user-ink-muted)]">剧情身份</span>
-                                            <Input size="small" placeholder="例如：女主 / 刑警" value={definition.role || ""} onChange={(e) => updateDef("role", e.target.value)} />
-                                        </label>
-                                        <label className="grid gap-1">
-                                            <span className="text-xs font-medium text-[var(--user-ink-muted)]">别名（便于搜索）</span>
-                                            <Input size="small" placeholder="例如：晚晚、林警官" value={definition.aliasesText || ""} onChange={(e) => updateDef("aliasesText", e.target.value)} />
-                                        </label>
-                                    </div>
-                                    <label className="grid gap-1">
-                                        <span className="text-xs font-medium text-[var(--user-ink-muted)]">外貌特征</span>
-                                        <Input.TextArea rows={2} placeholder="年龄、五官、发型、标志性细节（如左眼角泪痣、银框眼镜）" value={definition.appearance || ""} onChange={(e) => updateDef("appearance", e.target.value)} />
-                                    </label>
-                                    <div className="grid gap-2.5 sm:grid-cols-2">
-                                        <label className="grid gap-1">
-                                            <span className="text-xs font-medium text-[var(--user-ink-muted)]">体型姿态</span>
-                                            <Input size="small" placeholder="例如：168cm、修长挺拔" value={definition.physique || ""} onChange={(e) => updateDef("physique", e.target.value)} />
-                                        </label>
-                                        <label className="grid gap-1">
-                                            <span className="text-xs font-medium text-[var(--user-ink-muted)]">性格气质</span>
-                                            <Input size="small" placeholder="例如：冷静克制、警惕" value={definition.personality || ""} onChange={(e) => updateDef("personality", e.target.value)} />
-                                        </label>
-                                    </div>
-                                    <label className="grid gap-1">
-                                        <span className="text-xs font-medium text-[var(--user-ink-muted)]">固定服装造型</span>
-                                        <Input.TextArea rows={2} placeholder="服装款式、材质与配色（跨镜头锁定穿搭）" value={definition.clothing || ""} onChange={(e) => updateDef("clothing", e.target.value)} />
-                                    </label>
-                                    <label className="grid gap-1">
-                                        <span className="text-xs font-medium text-[var(--user-ink-muted)]">标志道具</span>
-                                        <Input size="small" placeholder="例如：黑色折叠伞、旧怀表" value={definition.props || ""} onChange={(e) => updateDef("props", e.target.value)} />
-                                    </label>
-                                    <label className="grid gap-1">
-                                        <span className="text-xs font-medium text-[var(--user-ink-muted)]">一致性提示词</span>
-                                        <Input.TextArea rows={2} placeholder="引用该角色卡时自动注入的一致性约束" value={definition.consistencyPrompt || ""} onChange={(e) => updateDef("consistencyPrompt", e.target.value)} />
-                                    </label>
-
-                                    <EntityCardVoiceSection
-                                        open={open}
-                                        value={voice}
-                                        libraryAudioAssets={libraryAudioAssets}
-                                        canvasAudioNodes={canvasAudioNodes}
-                                        readOnly={contentLocked}
-                                        onChange={setVoice}
-                                    />
-                                </>
-                            ) : category === "environment" ? (
-                                <>
-                                    <label className="grid gap-1">
-                                        <span className="text-xs font-medium text-[var(--user-ink-muted)]">空间与环境描述</span>
-                                        <Input.TextArea rows={3} placeholder="空间格局、天气、地面材质与整体视觉基调" value={definition.description || ""} onChange={(e) => updateDef("description", e.target.value)} />
-                                    </label>
-                                    <div className="grid gap-2.5 sm:grid-cols-2">
-                                        <label className="grid gap-1">
-                                            <span className="text-xs font-medium text-[var(--user-ink-muted)]">光影与时段</span>
-                                            <Input size="small" placeholder="例如：深夜暴雨、青橙霓虹反光" value={definition.lighting || ""} onChange={(e) => updateDef("lighting", e.target.value)} />
-                                        </label>
-                                        <label className="grid gap-1">
-                                            <span className="text-xs font-medium text-[var(--user-ink-muted)]">氛围与色彩</span>
-                                            <Input size="small" placeholder="例如：冷蓝阴影、悬疑潮湿" value={definition.atmosphere || ""} onChange={(e) => updateDef("atmosphere", e.target.value)} />
-                                        </label>
-                                    </div>
-                                    <label className="grid gap-1">
-                                        <span className="text-xs font-medium text-[var(--user-ink-muted)]">建筑与关键陈设</span>
-                                        <Input.TextArea rows={2} placeholder="玻璃橱窗、货架、收银台、门牌等跨镜头固定元素" value={definition.architecture || ""} onChange={(e) => updateDef("architecture", e.target.value)} />
-                                    </label>
-                                    <label className="grid gap-1">
-                                        <span className="text-xs font-medium text-[var(--user-ink-muted)]">一致性提示词</span>
-                                        <Input.TextArea rows={2} placeholder="引用该场景卡时自动注入的一致性约束" value={definition.consistencyPrompt || ""} onChange={(e) => updateDef("consistencyPrompt", e.target.value)} />
-                                    </label>
-                                </>
-                            ) : (
-                                <>
-                                    <label className="grid gap-1">
-                                        <span className="text-xs font-medium text-[var(--user-ink-muted)]">外观与特征</span>
-                                        <Input.TextArea rows={3} placeholder="造型结构、花纹、铭文与关键视觉辨识点" value={definition.description || ""} onChange={(e) => updateDef("description", e.target.value)} />
-                                    </label>
-                                    <div className="grid gap-2.5 sm:grid-cols-2">
-                                        <label className="grid gap-1">
-                                            <span className="text-xs font-medium text-[var(--user-ink-muted)]">材质与质感</span>
-                                            <Input size="small" placeholder="例如：做旧黄铜、细微划痕" value={definition.material || ""} onChange={(e) => updateDef("material", e.target.value)} />
-                                        </label>
-                                        <label className="grid gap-1">
-                                            <span className="text-xs font-medium text-[var(--user-ink-muted)]">尺寸比例</span>
-                                            <Input size="small" placeholder="例如：掌心大小、直径 5cm" value={definition.sizeScale || ""} onChange={(e) => updateDef("sizeScale", e.target.value)} />
-                                        </label>
-                                    </div>
-                                    <label className="grid gap-1">
-                                        <span className="text-xs font-medium text-[var(--user-ink-muted)]">使用方式与状态</span>
-                                        <Input size="small" placeholder="例如：可掀盖露出破裂表盘" value={definition.usage || ""} onChange={(e) => updateDef("usage", e.target.value)} />
-                                    </label>
-                                    <label className="grid gap-1">
-                                        <span className="text-xs font-medium text-[var(--user-ink-muted)]">一致性提示词</span>
-                                        <Input.TextArea rows={2} placeholder="引用该道具卡时自动注入的一致性约束" value={definition.consistencyPrompt || ""} onChange={(e) => updateDef("consistencyPrompt", e.target.value)} />
-                                    </label>
-                                </>
-                            )}
-                        </fieldset>
-                    </aside>
+                        }
+                    />
                 </div>
-
-                <footer className="flex shrink-0 items-center justify-between gap-3 border-t border-border bg-background px-5 py-3">
-                    <span className="text-xs text-[var(--user-ink-muted)]">
-                        保存后可在资产库、任意画布以及提示词 @ 菜单中直接引用
-                    </span>
-                    <div className="flex items-center gap-2">
-                        <Button disabled={saving} onClick={onClose}>取消</Button>
-                        <Button type="primary" loading={saving} onClick={() => void handleSave()}>
-                            {mode === "edit" ? "保存修改" : `创建${meta.label}`}
-                        </Button>
-                    </div>
-                </footer>
             </div>
         </AppModal>
     );

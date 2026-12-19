@@ -28,7 +28,7 @@ func TestServiceDefaultsPatchReloadAndBroadcast(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Get() err = %v", err)
 	}
-	if initial.Revision != 0 || initial.Preferences.Theme != "dark" || initial.Preferences.VideoDefaultAudio != "model" || initial.Preferences.AutoDownloadEnabled || initial.Preferences.TaskCompletionSoundPreset != "chime" || initial.Preferences.TaskCompletionSoundVolume != DefaultTaskCompletionSoundVolume {
+	if initial.Revision != 0 || initial.Preferences.Theme != "dark" || initial.Preferences.VideoDefaultAudio != "model" || !initial.Preferences.ShowHomeShowcase || initial.Preferences.AutoDownloadEnabled || initial.Preferences.TaskCompletionSoundPreset != "chime" || initial.Preferences.TaskCompletionSoundVolume != DefaultTaskCompletionSoundVolume {
 		t.Fatalf("unexpected initial snapshot: %+v", initial)
 	}
 	wantDefault := filepath.Join(downloadsDir, DefaultAutoDownloadSubdirName)
@@ -41,8 +41,10 @@ func TestServiceDefaultsPatchReloadAndBroadcast(t *testing.T) {
 		TaskCompletionSound:       boolPtr(true),
 		TaskCompletionSoundPreset: stringPtr("bell"),
 		TaskCompletionSoundVolume: intPtr(45),
-		VideoDefaultAudio:         stringPtr("on"),
-		AutoDownloadEnabled:       boolPtr(true),
+		VideoDefaultAudio:             stringPtr("on"),
+		ShowHomeShowcase:              boolPtr(false),
+		AssistantDefaultAutoBudgetCny: intPtr(50),
+		AutoDownloadEnabled:           boolPtr(true),
 		AutoDownloadCustomDir:     stringPtr(customDir),
 		CanvasMinimap:             boolPtr(true),
 		CanvasSnapToGrid:          boolPtr(true),
@@ -54,8 +56,14 @@ func TestServiceDefaultsPatchReloadAndBroadcast(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Update() err = %v", err)
 	}
-	if updated.Revision != 1 || updated.Preferences.Theme != "light" || updated.Preferences.TaskCompletionSoundPreset != "bell" || updated.Preferences.TaskCompletionSoundVolume != 45 || updated.Preferences.VideoDefaultAudio != "on" || !updated.Preferences.AutoDownloadEnabled || updated.AutoDownload.Directory != customDir {
+	if updated.Revision != 1 || updated.Preferences.Theme != "light" || updated.Preferences.TaskCompletionSoundPreset != "bell" || updated.Preferences.TaskCompletionSoundVolume != 45 || updated.Preferences.VideoDefaultAudio != "on" || updated.Preferences.ShowHomeShowcase || updated.Preferences.AssistantDefaultAutoBudgetCny != 50 || !updated.Preferences.AutoDownloadEnabled || updated.AutoDownload.Directory != customDir {
 		t.Fatalf("unexpected updated snapshot: %+v", updated)
+	}
+	if _, err := svc.Update(Patch{AssistantDefaultAutoBudgetCny: intPtr(-1)}); err == nil {
+		t.Fatal("expected negative assistantDefaultAutoBudgetCny to fail validation")
+	}
+	if _, err := svc.Update(Patch{AssistantDefaultAutoBudgetCny: intPtr(10001)}); err == nil {
+		t.Fatal("expected >10000 assistantDefaultAutoBudgetCny to fail validation")
 	}
 	if _, err := svc.Update(Patch{TaskCompletionSoundPreset: stringPtr("invalid-tone")}); err == nil {
 		t.Fatal("expected invalid taskCompletionSoundPreset to fail validation")
@@ -110,8 +118,8 @@ func TestServiceDefaultsPatchReloadAndBroadcast(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(legacyDir, PreferencesFileName), []byte(`{"revision":2,"preferences":{"theme":"light","taskCompletionSound":true,"taskCompletionSoundPreset":"glass"}}`), 0o600); err != nil {
 		t.Fatalf("write legacy prefs err = %v", err)
 	}
-	if legacySnap, err := NewService(legacyDir).Get(); err != nil || legacySnap.Preferences.TaskCompletionSoundVolume != DefaultTaskCompletionSoundVolume {
-		t.Fatalf("expected legacy file missing taskCompletionSoundVolume to default to %d, got snap=%+v err=%v", DefaultTaskCompletionSoundVolume, legacySnap, err)
+	if legacySnap, err := NewService(legacyDir).Get(); err != nil || legacySnap.Preferences.TaskCompletionSoundVolume != DefaultTaskCompletionSoundVolume || !legacySnap.Preferences.ShowHomeShowcase {
+		t.Fatalf("expected legacy file missing fields to inherit defaults, got snap=%+v err=%v", legacySnap, err)
 	}
 }
 
@@ -293,24 +301,24 @@ func TestServiceTaskWorkerConcurrencyValidationAndPersistence(t *testing.T) {
 	if got := svc.TaskWorkerConcurrency(); got != DefaultTaskWorkerConcurrency {
 		t.Fatalf("default TaskWorkerConcurrency = %d, want %d", got, DefaultTaskWorkerConcurrency)
 	}
-	for _, invalid := range []int{-5, 0, 101, 999} {
+	for _, invalid := range []int{-5, 0, 301, 999} {
 		v := invalid
 		if _, err := svc.Update(Patch{TaskWorkerConcurrency: &v}); !errors.Is(err, ErrValidation) {
 			t.Fatalf("expected ErrValidation for %d, got %v", invalid, err)
 		}
 	}
-	v50 := 50
-	snap, err := svc.Update(Patch{TaskWorkerConcurrency: &v50})
+	v300 := 300
+	snap, err := svc.Update(Patch{TaskWorkerConcurrency: &v300})
 	if err != nil {
-		t.Fatalf("update TaskWorkerConcurrency=50 failed: %v", err)
+		t.Fatalf("update TaskWorkerConcurrency=300 failed: %v", err)
 	}
-	if snap.Preferences.TaskWorkerConcurrency != 50 || svc.TaskWorkerConcurrency() != 50 {
-		t.Fatalf("persisted TaskWorkerConcurrency = %d / %d, want 50", snap.Preferences.TaskWorkerConcurrency, svc.TaskWorkerConcurrency())
+	if snap.Preferences.TaskWorkerConcurrency != 300 || svc.TaskWorkerConcurrency() != 300 {
+		t.Fatalf("persisted TaskWorkerConcurrency = %d / %d, want 300", snap.Preferences.TaskWorkerConcurrency, svc.TaskWorkerConcurrency())
 	}
 	// Reloading from disk keeps persisted value.
 	reloaded := NewService(dataDir)
-	if got := reloaded.TaskWorkerConcurrency(); got != 50 {
-		t.Fatalf("reloaded TaskWorkerConcurrency = %d, want 50", got)
+	if got := reloaded.TaskWorkerConcurrency(); got != 300 {
+		t.Fatalf("reloaded TaskWorkerConcurrency = %d, want 300", got)
 	}
 }
 

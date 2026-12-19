@@ -92,7 +92,7 @@ export function useCanvasNodeClick({
             const targetNodeId = pickTargetId || (altClick ? activeDialogId : null);
             if (targetNodeId && targetNodeId !== node.id) {
                 const targetNode = nodesRef.current.find((item) => item.id === targetNodeId);
-                if (targetNode && (canOpenCanvasNodePromptPanel(targetNode) || targetNode.type === CanvasNodeType.Text || targetNode.type === CanvasNodeType.Config)) {
+                if (targetNode && (canOpenCanvasNodePromptPanel(targetNode) || targetNode.type === CanvasNodeType.Config)) {
                     (onPickConnect ?? getCanvasPickConnectHandler(projectId))?.(targetNodeId, node.id);
                     setToolbarNodeId(null);
                     setDialogNodeId(targetNodeId);
@@ -112,10 +112,10 @@ export function useCanvasNodeClick({
             if (node.type === CanvasNodeType.Drawing) {
                 setDialogNodeId(null);
                 setDrawingNodeId(node.id);
-            } else if (node.type === CanvasNodeType.Script) {
+            } else if (node.type === CanvasNodeType.Script || node.type === CanvasNodeType.Upscale) {
                 setDialogNodeId(null);
             } else if (node.type === CanvasNodeType.Text) {
-                setDialogNodeId(node.id);
+                setDialogNodeId(canOpenCanvasNodePromptPanel(node) ? node.id : null);
             } else if (isFrameNode(node)) {
                 setDialogNodeId(null);
             } else if (getPluginCanvasNodeOwner(node.type)) {
@@ -137,11 +137,11 @@ export function useCanvasNodeClick({
                     setToolbarNodeId(node.id);
                 }
             } else {
-                // 选择参考媒体时保留当前工作流配置面板，避免点击图片后配置“返回/消失”。
-                // 没有工作流配置面板时，媒体节点仍按原逻辑打开自己的面板。
+                // 选择参考媒体时保留当前工作流配置面板；非生成载体（如技能卡、表格、调色等）不误弹提示词面板。
                 setDialogNodeId((current) => {
                     const currentNode = current ? nodesRef.current.find((item) => item.id === current) : undefined;
-                    return currentNode?.type === CanvasNodeType.Config ? current : node.id;
+                    if (currentNode?.type === CanvasNodeType.Config) return current;
+                    return canOpenCanvasNodePromptPanel(node) ? node.id : null;
                 });
             }
         },

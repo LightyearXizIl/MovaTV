@@ -7,11 +7,19 @@ export function useWorkspaceButtonFeedback(enabled: boolean) {
         const reduced = window.matchMedia("(prefers-reduced-motion: reduce)");
         const animations = new Set<Animation>();
         const clicked = (event: MouseEvent) => {
-            if (reduced.matches || !(event.target instanceof Element)) return;
+            if (reduced.matches || document.documentElement?.classList?.contains("no-motion") || !(event.target instanceof Element)) return;
             const button = event.target.closest<HTMLElement>('button, [role="button"]');
-            if (!button || button.matches(':disabled, [aria-disabled="true"], .ant-btn-loading') || !button.closest(".app-product-workspace, .ant-popover, .ant-dropdown, .ant-modal, .ant-drawer")) return;
+            if (
+                !button
+                || button.matches(':disabled, [aria-disabled="true"], .ant-btn-loading, .canvas-assistant-resize, [data-canvas-drag-handle], [data-node-handle]')
+                || !button.closest(".app-user-workspace, .ant-popover, .ant-dropdown, .ant-modal, .ant-drawer")
+            ) return;
             if (typeof button.animate === "function") {
-                const press = button.animate([{ scale: ".98" }, { scale: "1" }], { duration: 180, easing: "cubic-bezier(.16,1,.3,1)" });
+                // 弹层会在点击时和入场结束后各测量一次按钮。保持外框不动，只让内部图标缩放。
+                const press = button.animate([{ opacity: 0.8, offset: 0 }], {
+                    duration: 180,
+                    easing: "cubic-bezier(.16,1,.3,1)",
+                });
                 animations.add(press);
                 press.onfinish = press.oncancel = () => animations.delete(press);
             }

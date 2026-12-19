@@ -72,7 +72,7 @@ test("square reference images have corner controls, uncropped previews and inser
         expect(edge.corner).not.toEqual(edge.image);
         expect(await insertWide.innerText()).toBe("1");
         expect(badge!.x - box!.x).toBeCloseTo(3, 0);
-        expect(badge!.y - box!.y).toBeCloseTo(3, 0);
+        expect(box!.y + box!.height - (badge!.y + badge!.height)).toBeCloseTo(3, 0);
         expect(removeBox!.x + removeBox!.width).toBeCloseTo(box!.x + box!.width - 3, 0);
         expect(removeBox!.y - box!.y).toBeCloseTo(3, 0);
         expect(await removeWide.evaluate(element => getComputedStyle(element).opacity)).toBe("1");
@@ -880,6 +880,10 @@ test("常规与放大生成框都把规格放在摄像机和生成按钮之间",
         await panel.getByRole("button", { name: "放大编辑提示词" }).click();
         const dialog = page.getByRole("dialog");
         await dialog.waitFor();
+        await dialog.evaluate(async (element) => {
+            const modal = element.closest(".ant-modal") ?? element;
+            await Promise.all(modal.getAnimations({ subtree: true }).map((animation) => animation.finished)).catch(() => undefined);
+        });
         await verifyOrder(dialog);
 
         const editor = dialog.getByRole("textbox", { name: "图片提示词" });
@@ -945,11 +949,13 @@ for (const [mode, label] of Object.entries({ image: "图片", video: "视频", a
             await menu.getByRole("button", { name: /默认供应商/ }).click();
             const supplier = menu.getByRole("menuitemradio", { name: "Fixture", checked: true });
             await supplier.waitFor();
+            const menuFontSize = await menu.evaluate(element => getComputedStyle(element).getPropertyValue("--menu-font-size").trim());
+            expect(menuFontSize).toMatch(/^\d+px$/);
             for (const item of [menu.getByText("默认供应商", { exact: true }), selected, supplier]) {
                 expect(await item.evaluate(element => {
                     const { fontSize, fontWeight } = getComputedStyle(element);
                     return { fontSize, fontWeight };
-                })).toEqual({ fontSize: "12px", fontWeight: "500" });
+                })).toEqual({ fontSize: menuFontSize, fontWeight: "500" });
             }
         } finally { await page.close(); }
     });

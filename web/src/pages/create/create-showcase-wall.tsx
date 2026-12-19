@@ -1,7 +1,8 @@
+import { useWorkspaceSwitchFade } from "@/hooks/use-workspace-switch-fade";
 import { Play } from "lucide-react";
-import { type CSSProperties, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-    SHOWCASE_CATEGORIES,
+    getVisibleShowcaseCategories,
     filterShowcaseCases,
     type CreateShowcaseCase,
     type ShowcaseCategory,
@@ -54,7 +55,7 @@ function ShowcaseCoverMedia({ item, previewActive }: { item: CreateShowcaseCase;
             <img
                 className="launchpad-showcase-poster"
                 src={item.posterUrl}
-                alt={item.title}
+                alt=""
                 loading="lazy"
                 decoding="async"
             />
@@ -80,26 +81,75 @@ export function CreateShowcaseWall({
     disabled?: boolean;
     onSelectCase: (item: CreateShowcaseCase, sourceEl: HTMLElement | null) => void;
 }) {
+    const visibleCategories = useMemo(() => getVisibleShowcaseCategories(cases), [cases]);
     const [category, setCategory] = useState<ShowcaseCategory>("全部");
     const [hoveredCaseId, setHoveredCaseId] = useState<string | null>(null);
     const cardRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+    const tabsContainerRef = useRef<HTMLDivElement | null>(null);
+    const tabRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+    const [indicator, setIndicator] = useState<{ left: number; top: number; width: number; height: number } | null>(null);
 
+    const activeCategory = visibleCategories.includes(category) ? category : "全部";
+
+    const gridRef = useWorkspaceSwitchFade(activeCategory);
     const visibleCases = useMemo(
-        () => filterShowcaseCases(cases, category),
-        [cases, category],
+        () => filterShowcaseCases(cases, activeCategory),
+        [cases, activeCategory],
     );
+
+    useLayoutEffect(() => {
+        const container = tabsContainerRef.current;
+        const activeTab = tabRefs.current[activeCategory];
+        if (!container || !activeTab) {
+            setIndicator(null);
+            return;
+        }
+        const update = () => {
+            const left = activeTab.offsetLeft;
+            const top = activeTab.offsetTop;
+            const width = activeTab.offsetWidth;
+            const height = activeTab.offsetHeight;
+            if (width > 0) {
+                setIndicator({ left, top, width, height });
+            }
+        };
+        update();
+        if (typeof ResizeObserver === "undefined") return;
+        const observer = new ResizeObserver(update);
+        observer.observe(container);
+        observer.observe(activeTab);
+        return () => observer.disconnect();
+    }, [activeCategory, visibleCategories.length]);
 
     if (!cases.length) return null;
 
     return (
         <section className="launchpad-showcase-wall" aria-label="案例墙">
             <div className="launchpad-showcase-head">
-                <div className="launchpad-showcase-tabs" role="tablist" aria-label="案例分类">
-                    {SHOWCASE_CATEGORIES.map((tab) => {
-                        const selected = category === tab;
+                <div
+                    ref={tabsContainerRef}
+                    className="launchpad-showcase-tabs"
+                    data-indicator-ready={indicator ? "true" : undefined}
+                    role="tablist"
+                    aria-label="案例分类"
+                >
+                    {indicator ? (
+                        <span
+                            className="launchpad-showcase-tab-indicator"
+                            aria-hidden="true"
+                            style={{
+                                width: `${indicator.width}px`,
+                                height: `${indicator.height}px`,
+                                transform: `translate3d(${indicator.left}px, ${indicator.top}px, 0)`,
+                            }}
+                        />
+                    ) : null}
+                    {visibleCategories.map((tab) => {
+                        const selected = activeCategory === tab;
                         return (
                             <button
                                 key={tab}
+                                ref={(el) => { tabRefs.current[tab] = el; }}
                                 type="button"
                                 role="tab"
                                 aria-selected={selected}
@@ -113,20 +163,16 @@ export function CreateShowcaseWall({
                 </div>
             </div>
 
-            <div className="launchpad-showcase-grid" key={category}>
-                {visibleCases.map((item, index) => {
+            <div className="launchpad-showcase-grid" ref={gridRef}>
+                {visibleCases.map((item) => {
                     const active = activeCaseId === item.id;
                     const previewActive = hoveredCaseId === item.id;
-                    const staggerStyle = {
-                        "--showcase-stagger": `${Math.min(index, 7) * 24}ms`,
-                    } as CSSProperties;
                     return (
                         <button
                             key={item.id}
                             ref={(el) => { cardRefs.current[item.id] = el; }}
                             type="button"
                             className="launchpad-showcase-card"
-                            style={staggerStyle}
                             data-active={active ? "true" : undefined}
                             data-preview={previewActive ? "true" : undefined}
                             disabled={disabled}

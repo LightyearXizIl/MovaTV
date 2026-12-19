@@ -151,8 +151,12 @@ func TestAssetEntityUpsertAndBindAndHydrate(t *testing.T) {
 		t.Fatalf("expected in-place update on node %s, got %#v", nodeID, updatedPayload)
 	}
 	updatedMeta := nodeMeta(h.node(t, nodeID))
-	if promptStr, _ := updatedMeta["characterPrompt"].(string); !strings.Contains(promptStr, "旧黄铜怀表") || !strings.Contains(promptStr, "米白色风衣") {
-		t.Fatalf("expected merged definition fields in prompt, got: %s", promptStr)
+	updatedDef, _ := updatedMeta["characterDefinition"].(map[string]any)
+	if updatedDef["props"] != "旧黄铜怀表" || updatedDef["clothing"] != "米白色风衣" {
+		t.Fatalf("expected merged definition fields preserved in metadata, got: %#v", updatedDef)
+	}
+	if promptStr, _ := updatedMeta["characterPrompt"].(string); !strings.Contains(promptStr, "26岁，齐肩黑发微卷") || strings.Contains(promptStr, "旧黄铜怀表") || strings.Contains(promptStr, "米白色风衣") {
+		t.Fatalf("expected streamlined characterPrompt with appearance only (no clothing/props pollution), got: %s", promptStr)
 	}
 
 	// 3. Updating an existing entity preserves folderId, status, voice.profileId, and unknown extension fields (DSH #2).
@@ -331,6 +335,7 @@ func TestAssetEntityUpsertAndBindAndHydrate(t *testing.T) {
 
 	audioInput := map[string]any{"prompt": "林晚说：你来晚了。", "config": map[string]any{}}
 	if err := operations.AppendProductionReferenceMedia(
+		"",
 		audioInput,
 		h.userID,
 		operations.GenerationTarget{Kind: "audio", ReferenceNodeIDs: []string{nodeID}},
@@ -353,6 +358,9 @@ func TestAssetEntityUpsertAndBindAndHydrate(t *testing.T) {
 	if strings.Contains(audioPrompt, "米白色风衣") || strings.Contains(audioPrompt, "齐肩黑发") {
 		t.Fatalf("audio prompt MUST NOT contain visual character appearance: %s", audioPrompt)
 	}
+	if cfg := audioInput["config"].(map[string]any); cfg["audioInstructions"] != "克制冷静，语速偏慢" {
+		t.Fatalf("expected single-speaker audio with voice sample to also receive compiled speaking style in audioInstructions, got %#v", cfg)
+	}
 
 	// 7a-multi. Two voice-sampled characters on a multi-ref audio target DO prepend voice binding lines.
 	multiVoiceNode2 := map[string]any{
@@ -361,6 +369,7 @@ func TestAssetEntityUpsertAndBindAndHydrate(t *testing.T) {
 	}
 	multiAudioInput := map[string]any{"prompt": "林晚：你来晚了。\n对方：路上堵车。", "config": map[string]any{}}
 	if err := operations.AppendProductionReferenceMedia(
+		"",
 		multiAudioInput,
 		h.userID,
 		operations.GenerationTarget{Kind: "audio", ReferenceNodeIDs: []string{nodeID, "char-voice-2"}},
@@ -381,6 +390,7 @@ func TestAssetEntityUpsertAndBindAndHydrate(t *testing.T) {
 	}
 	presetAudioInput := map[string]any{"prompt": "台词", "config": map[string]any{}}
 	if err := operations.AppendProductionReferenceMedia(
+		"",
 		presetAudioInput,
 		h.userID,
 		operations.GenerationTarget{Kind: "audio", ReferenceNodeIDs: []string{"preset-char-node"}},
@@ -437,6 +447,7 @@ func TestAssetEntityUpsertAndBindAndHydrate(t *testing.T) {
 	wrappedDomain := catalogDomainWrapper{Domain: domain, catalog: limitedCatalog}
 	limitedVideoInput := map[string]any{"prompt": "林晚抬头看雨"}
 	if err := operations.AppendProductionReferenceMedia(
+		"",
 		limitedVideoInput,
 		h.userID,
 		operations.GenerationTarget{Kind: "video", ModelKey: "beeftv::frame2-video", ReferenceNodeIDs: []string{nodeID}, Metadata: map[string]any{"videoEditOperation": "image_to_video"}},
@@ -452,13 +463,18 @@ func TestAssetEntityUpsertAndBindAndHydrate(t *testing.T) {
 	if auds, _ := limitedVideoInput["referenceAudios"].([]any); len(auds) != 0 {
 		t.Fatalf("expected 0-audio frame2-video to skip voice sample injection, got %#v", auds)
 	}
-	if !strings.Contains(limitedVideoInput["prompt"].(string), "米白色风衣") {
-		t.Fatalf("expected video prompt to include character card description, got: %s", limitedVideoInput["prompt"])
+	limitedPrompt := limitedVideoInput["prompt"].(string)
+	if !strings.Contains(limitedPrompt, "26岁，齐肩黑发微卷") || strings.Contains(limitedPrompt, "米白色风衣") || strings.Contains(limitedPrompt, "旧黄铜怀表") {
+		t.Fatalf("expected video prompt to include streamlined visual anchor without clothing/props noise, got: %s", limitedPrompt)
+	}
+	if !strings.Contains(limitedPrompt, "【角色声音：林晚】\n说话风格：克制冷静，语速偏慢") {
+		t.Fatalf("expected video prompt to include compiled speaking style, got: %s", limitedPrompt)
 	}
 
 	// 7d. reference_to_video with nil Metadata falls back to operationReferences (maxImages=2, maxAudios=1), NOT global 9!
 	refVideoInput := map[string]any{"prompt": "林晚抬头看雨"}
 	if err := operations.AppendProductionReferenceMedia(
+		"",
 		refVideoInput,
 		h.userID,
 		operations.GenerationTarget{Kind: "video", ModelKey: "beeftv::ref-video", ReferenceNodeIDs: []string{nodeID}},
@@ -474,13 +490,63 @@ func TestAssetEntityUpsertAndBindAndHydrate(t *testing.T) {
 	if auds, _ := refVideoInput["referenceAudios"].([]any); len(auds) != 1 {
 		t.Fatalf("expected ref-video to receive 1 voice audio, got %#v", auds)
 	}
-	if !strings.Contains(refVideoInput["prompt"].(string), "米白色风衣") {
-		t.Fatalf("expected ref-video prompt to include character card description, got: %s", refVideoInput["prompt"])
+	refVideoPrompt := refVideoInput["prompt"].(string)
+	if !strings.Contains(refVideoPrompt, "26岁，齐肩黑发微卷") || strings.Contains(refVideoPrompt, "米白色风衣") {
+		t.Fatalf("expected ref-video prompt to include streamlined visual anchor only, got: %s", refVideoPrompt)
+	}
+	if !strings.Contains(refVideoPrompt, "@图片1 为定妆主图、@图片2 为三视图") || !strings.Contains(refVideoPrompt, "音色参考 @音频1") {
+		t.Fatalf("expected ref-video prompt to include role-annotated bindings, got: %s", refVideoPrompt)
+	}
+	if !strings.Contains(refVideoPrompt, "【角色声音：林晚】\n说话风格：克制冷静，语速偏慢") {
+		t.Fatalf("expected ref-video prompt to include compiled speaking style, got: %s", refVideoPrompt)
+	}
+
+	// 7d-muted. Muted video (generateAudio=false) skips BOTH voice sample audio & speaking style injection.
+	mutedVideoInput := map[string]any{"prompt": "林晚无声走过"}
+	if err := operations.AppendProductionReferenceMedia(
+		"",
+		mutedVideoInput,
+		h.userID,
+		operations.GenerationTarget{Kind: "video", ModelKey: "beeftv::ref-video", ReferenceNodeIDs: []string{nodeID}, Metadata: map[string]any{"generateAudio": "false"}},
+		nodesMap,
+		lookupRes,
+		wrappedDomain,
+	); err != nil {
+		t.Fatalf("AppendProductionReferenceMedia muted video failed: %v", err)
+	}
+	if auds, _ := mutedVideoInput["referenceAudios"].([]any); len(auds) != 0 {
+		t.Fatalf("muted video MUST NOT inject referenceAudios, got: %#v", auds)
+	}
+	mutedPrompt := mutedVideoInput["prompt"].(string)
+	if strings.Contains(mutedPrompt, "【角色声音：") || strings.Contains(mutedPrompt, "音色参考 @音频") {
+		t.Fatalf("muted video MUST NOT inject speaking style or audio binding, got: %s", mutedPrompt)
+	}
+
+	// 7d-dedup. Multi-part voice style subsumption collapses cleanly without repeating subsumed traits.
+	dedupRes, err := h.execute(t, operations.ManualCaller(false), "asset.entity.upsert", "entity-voice-dedup", map[string]any{
+		"canvasId":         h.canvasID,
+		"expectedRevision": bindRes.Revision,
+		"placeOnCanvas":    true,
+		"category":         "character",
+		"title":            "去重角色",
+		"voice": map[string]any{
+			"language":     "普通话",
+			"timbre":       "低沉冷静",
+			"instructions": "普通话，低沉冷静，语速偏慢",
+		},
+	})
+	if err != nil {
+		t.Fatalf("dedup voice upsert failed: %v", err)
+	}
+	dedupNode := h.node(t, dedupRes.Result.(map[string]any)["nodeId"].(string))
+	if got := nodeMeta(dedupNode)["characterVoiceInstructions"]; got != "普通话，低沉冷静，语速偏慢" {
+		t.Fatalf("expected multi-part subsumed voice style without duplicate traits, got: %#v", got)
 	}
 
 	// 7d2. audio_to_video injects 0 images and 1 voice sample.
 	a2vInput := map[string]any{"prompt": "林晚独白"}
 	if err := operations.AppendProductionReferenceMedia(
+		"",
 		a2vInput,
 		h.userID,
 		operations.GenerationTarget{Kind: "video", ModelKey: "beeftv::ref-video", ReferenceNodeIDs: []string{nodeID}, Metadata: map[string]any{"videoEditOperation": "audio_to_video"}},
@@ -504,6 +570,7 @@ func TestAssetEntityUpsertAndBindAndHydrate(t *testing.T) {
 	}
 	legacyImgInput := map[string]any{"prompt": "镜头"}
 	if err := operations.AppendProductionReferenceMedia(
+		"",
 		legacyImgInput,
 		h.userID,
 		operations.GenerationTarget{Kind: "image", ReferenceNodeIDs: []string{"legacy-node"}},

@@ -23,10 +23,12 @@ const CANVAS_NODE_UPDATE = 'canvas.node.update';
 const REBASABLE_WRITES = new Set([
   'canvas.nodes.create',
   'canvas.edge.create',
+  'canvas.edges.create',
   CANVAS_NODE_UPDATE,
   'canvas.node.configure',
   'canvas.nodes.configure',
   'canvas.node.move',
+  'canvas.nodes.move',
   'canvas.video.extract_frames',
   'canvas.video.separate_audio',
   'canvas.video.add_label',
@@ -166,13 +168,20 @@ export function createOperationBridge({
           || apiPath === '/ops/workspace.cloud_sync.pull'
           || apiPath === '/ops/workspace.cloud_sync.restore'
           ? 600000
-          : apiPath.startsWith('/ops/canvas.video.') || apiPath.startsWith('/ops/canvas.media.') || apiPath.startsWith('/ops/canvas.image.')
+          : apiPath.startsWith('/ops/canvas.video.')
+            || apiPath.startsWith('/ops/canvas.media.')
+            || apiPath.startsWith('/ops/canvas.image.')
+            || apiPath === '/ops/director.export.pack'
+            || apiPath === '/ops/director.prop.generate_3d'
+            || apiPath === '/ops/director.stage.create'
             ? 185000
           : apiPath === '/ops/workspace.storage.cleanup'
             ? 120000
             : apiPath.startsWith('/ops/media.')
               ? 95000
-              : apiPath.startsWith('/ops/workspace.cloud_sync.') || apiPath === '/ops/workspace.storage.inspect'
+              : apiPath.startsWith('/ops/workspace.cloud_sync.')
+                || apiPath === '/ops/workspace.storage.inspect'
+                || apiPath === '/ops/canvas.generation.propose'
                 ? 60000
                 : apiPath === '/assistant/runtime/tool-precheck'
                   ? 45000

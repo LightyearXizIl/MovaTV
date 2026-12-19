@@ -259,6 +259,8 @@ func (s *operationSession) admitProductionTargets(userID, canvasID string, plan 
 	}
 	adapter := operationRenderDependencies{s: s, policy: policy}
 	deps := s.service.taskDependencies()
+	deps.Catalog = taskCatalogAdapter{s: s.service, readLocalConfig: s.readLocalModelConfig}
+	deps.Secrets = taskSecretsAdapter{s: s.service, readLocalConfig: s.readLocalModelConfig}
 	deps.Projects = adapter
 	deps.Policy = adapter
 	deps.Persist = adapter
@@ -327,7 +329,7 @@ func (s *operationSession) admitProductionTargets(userID, canvasID string, plan 
 		if meta["status"] == "loading" || meta["taskStatus"] == "queued" || meta["taskStatus"] == "running" || meta["generationSubmissionState"] == "submitting" {
 			return nil, operations.Conflict("production_node_changed", "素材节点已使用其他任务，请先检查当前结果", nil)
 		}
-		input, err := s.productionTaskInput(userID, target, nodes)
+		input, err := s.productionTaskInput(userID, canvasID, target, nodes)
 		if err != nil {
 			return nil, err
 		}
@@ -356,8 +358,12 @@ func (s *operationSession) admitProductionTargets(userID, canvasID string, plan 
 	return map[string]any{"canvasId": canvasID, "taskIds": taskIDs, "nodeIds": nodeIDs, "status": "submitted", "revision": revision, "authorized": true}, nil
 }
 
-func (s *operationSession) productionTaskInput(userID string, target operations.GenerationTarget, nodes map[string]map[string]any) (map[string]any, error) {
-	config, err := s.service.assistantGenerationConfigContext(s.ctx(), userID, target)
+func (s *operationSession) productionTaskInput(userID, canvasID string, target operations.GenerationTarget, nodes map[string]map[string]any) (map[string]any, error) {
+	body, err := s.readLocalModelConfigContext(s.ctx(), userID)
+	if err != nil {
+		return nil, err
+	}
+	config, err := operations.BuildGenerationTargetConfig(body, target)
 	if err != nil {
 		return nil, err
 	}
@@ -365,6 +371,7 @@ func (s *operationSession) productionTaskInput(userID string, target operations.
 	for key, value := range target.Metadata {
 		input["metadata"].(map[string]any)[key] = value
 	}
+	operations.ApplyProductionMaskRegionMetadata(input, config, target)
 	for _, key := range []string{"videoStartFrameNodeId", "videoEndFrameNodeId", "videoMiddleFrameNodeId"} {
 		if value := target.Parameters[key]; value != "" {
 			input["metadata"].(map[string]any)[key] = value
@@ -376,20 +383,5 @@ func (s *operationSession) productionTaskInput(userID string, target operations.
 			return resSvc.WithContext(s.ctx()).Resource(userID, id)
 		}
 	}
-	if err := operations.AppendProductionReferenceMedia(input, userID, target, nodes, lookupResource, s); err != nil {
-		return nil, err
-	}
-	return input, nil
-}
-
-func (s *Service) assistantGenerationConfigContext(ctx context.Context, userID string, target operations.GenerationTarget) (map[string]any, error) {
-	readCfg := s.ReadLocalModelConfig
-	if s.beefTV != nil && s.beefTV.IsWebMode() {
-		readCfg = func() ([]byte, error) { return s.beefTV.WebLocalModelConfigJSON(ctx, userID, "") }
-	}
-	body, err := readCfg()
-	if err != nil {
-		return nil, err
-	}
-	return operations.BuildGenerationTargetConfig(body, target)
+	return input, operations.AppendProductionReferenceMedia(canvasID, input, userID, target, nodes, lookupResource, s)
 }

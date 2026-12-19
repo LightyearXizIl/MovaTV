@@ -314,8 +314,9 @@ export function useCanvasGenerationRetry({
             try {
                 const promptOnly = retryMode === "video";
                 const retryAudioLimits = retryMode === "audio" ? audioModelReferenceLimits(generationConfig, generationConfig.model) : undefined;
+                const retryVideoAudioMuted = retryMode === "video" && generationConfig.videoGenerateAudio === "false" && sourceNode.metadata?.videoEditOperation !== "audio_to_video";
                 const includeRetryVoiceSamples = retryMode === "video"
-                    ? supportsVideoReferenceAudio(generationConfig)
+                    ? supportsVideoReferenceAudio(generationConfig) && !retryVideoAudioMuted
                     : Boolean(retryAudioLimits?.maxAudios);
                 rawContext = useStoredSource
                     ? null
@@ -327,8 +328,11 @@ export function useCanvasGenerationRetry({
                           domainProjectId,
                           retryMode,
                           includeRetryVoiceSamples,
-                          !promptOnly && retryMode !== "audio",
+                          retryMode !== "audio",
                           retryAudioLimits,
+                          undefined,
+                          undefined,
+                          { includeCharacterVoiceStyle: !retryVideoAudioMuted },
                       );
             } catch (error) {
                 const failure = generationFailureMetadata(error, retryPromptSource, sourceNodeReferenceImages(generationSourceNode));
@@ -385,9 +389,14 @@ export function useCanvasGenerationRetry({
                 ? buildBoundEntityVersionSnapshots(context.characterReferences, assets, nodesRef.current)
                 : [];
             let styleMetadata: Record<string, unknown> = { boundEntityVersions: boundEntityVersions.length ? boundEntityVersions : undefined };
-            if (node.type === CanvasNodeType.Image && !modelAllowsEmptyImagePrompt) {
+            const isVideoRetryStyleExempt =
+                node.type === CanvasNodeType.Video &&
+                (sourceNode?.metadata?.videoEditOperation === "draft_to_final"
+                    || Boolean(sourceNode?.metadata?.videoDraftTaskId));
+            if (Boolean(prompt) && !isVideoRetryStyleExempt && ((node.type === CanvasNodeType.Image && !modelAllowsEmptyImagePrompt) || node.type === CanvasNodeType.Video)) {
                 try {
-                    const runtime = resolveCanvasStyleExecution(nodesRef.current, sourceNode, prompt, generationConfig, "image");
+                    const styleMode = node.type === CanvasNodeType.Video ? "video" : "image";
+                    const runtime = resolveCanvasStyleExecution(nodesRef.current, sourceNode, prompt, generationConfig, styleMode);
                     if (runtime) {
                         mediaPrompt = runtime.prompt;
                         styleMetadata = { ...styleMetadata, styleProfileJson: runtime.profileJson, styleExecutionPlan: runtime.plan };
